@@ -20,8 +20,12 @@ with (source / (base + ".wasm")).open("rb") as wasm:
     if wasm.read(8) != b"\0asm\x01\0\0\0":
         raise SystemExit("Invalid WebAssembly header")
 payload = (source / (base + ".data")).read_bytes()
-if not all(marker in payload for marker in (b'(self.minimi, "Custom")', b'class MiniMi(', b'Deep sleep after')):
-    raise SystemExit("Missing embedded Custom editor")
+markers = (b'(self.mod_combos, "Mod Combos"), (self.minimi, "Custom")', b'class MiniMi(',
+           b'idle mode', b'deep sleep',
+           b'Automatically switch to USB', b'Experimental',
+           b'Global modifiers', b'Factory reset')
+if not all(marker in payload for marker in markers):
+    raise SystemExit("Missing embedded MiniMi++ editors")
 static = output / "static"
 static.mkdir(parents=True)
 for name in files:

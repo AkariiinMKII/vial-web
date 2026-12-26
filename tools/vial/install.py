@@ -13,31 +13,34 @@ window = root / "main_window.py"
 text = window.read_text()
 if "from editor.minimi import MiniMi" not in text:
     for before, after in [
-        ("from editor.qmk_settings import QmkSettings", "from editor.qmk_settings import QmkSettings\nfrom editor.minimi import MiniMi"),
-        ("self.qmk_settings = QmkSettings()", "self.qmk_settings = QmkSettings()\n        self.minimi = MiniMi()"),
-        ('(self.qmk_settings, "QMK Settings"),', '(self.minimi, "Custom"), (self.qmk_settings, "QMK Settings"),'),
-        ("self.qmk_settings, self.matrix_tester", "self.minimi, self.qmk_settings, self.matrix_tester"),
+        ("from editor.qmk_settings import QmkSettings", "from editor.qmk_settings import QmkSettings\nfrom editor.minimi import MiniMi, ModCombos"),
+        ("self.combobox_devices.addItem(dev.title())",
+         "self.combobox_devices.addItem(MiniMi.dropdown_title(dev))"),
+        ("self.qmk_settings = QmkSettings()", "self.qmk_settings = QmkSettings()\n        self.mod_combos = ModCombos()\n        self.minimi = MiniMi(self.combobox_devices)"),
+        ('(self.qmk_settings, "QMK Settings"),', '(self.mod_combos, "Mod Combos"), (self.minimi, "Custom"), (self.qmk_settings, "QMK Settings"),'),
+        ("self.qmk_settings, self.matrix_tester", "self.mod_combos, self.minimi, self.qmk_settings, self.matrix_tester"),
     ]:
         if text.count(before) != 1:
             raise SystemExit("Unsupported Vial GUI revision: " + before)
         text = text.replace(before, after)
-# Update checkouts that already have the editor installed.
-text = text.replace('(self.minimi, "MiniMi++")', '(self.minimi, "Custom")')
-# A paired but inactive profile can remain visible to HIDAPI after a channel switch.
-if not args.web and "MiniMi++ Bluetooth unavailable" not in text:
+# The desktop launcher reuses its patched checkout on every start.
+text = text.replace('(self.minimi, "Custom"), (self.mod_combos, "Mod Combos"),',
+                    '(self.mod_combos, "Mod Combos"), (self.minimi, "Custom"),')
+# HIDAPI can still list the inactive USB interface and paired Bluetooth profiles.
+if not args.web and "MiniMi++ connection unavailable" not in text:
     anchor = "        except ProtocolError:"
     if text.count(anchor) != 1:
         raise SystemExit("Unsupported Vial device selection revision")
     text = text.replace(anchor, """        except (RuntimeError, OSError):
             device = self.autorefresh.current_device
-            if not device or device.desc.get("product_string") != "MiniMi++ [BLE]":
+            if not device or not device.desc.get("minimi_transport"):
                 raise
             self.autorefresh.select_device(-1)
             self.rebuild()
             self.refresh_tabs()
-            QMessageBox.warning(self, "MiniMi++ Bluetooth unavailable",
-                                "Select this computer's Bluetooth channel on the keyboard, "
-                                "then click Refresh. You can also connect over USB.")
+            QMessageBox.warning(self, "MiniMi++ connection unavailable",
+                                "Select the active USB or Bluetooth output on the keyboard, "
+                                "then click Refresh and choose the matching device.")
             return
 """ + anchor)
 if "from editor.minimi import MiniMiLighting as RGBConfigurator" not in text:
@@ -49,7 +52,29 @@ compile(text, str(window), "exec")
 shutil.copyfile(Path(__file__).with_name("minimi.py"), root / "editor/minimi.py")
 window.write_text(text)
 if args.web:
-    # WebHID uses vial-gui's UID probe, not the desktop HIDAPI transport list.
+    # Keep channel-specific GAP names out of the Vial device title.
+    proxy = root / "hidproxy.py"
+    source = proxy.read_text()
+    if 'desc.update(manufacturer_string="AkaTech", product_string="MiniMi++")' not in source:
+        anchor = """            data = hid_send(dev, struct.pack("BB", CMD_VIA_VIAL_PREFIX, CMD_VIAL_GET_KEYBOARD_ID), retries=20)
+            uid = data[4:12]"""
+        if source.count(anchor) != 1:
+            raise SystemExit("Unsupported Vial Web UID probe")
+        source = source.replace(anchor, """            from editor.minimi import UID
+            mini = (desc.get("vendor_id"), desc.get("product_id")) == (0xA1CA, 0x323E)
+            try:
+                data = hid_send(dev, struct.pack("BB", CMD_VIA_VIAL_PREFIX, CMD_VIAL_GET_KEYBOARD_ID),
+                                retries=3 if mini else 20)
+            except RuntimeError:
+                if not mini:
+                    raise
+                vialglue.fatal_error("MiniMi++ did not respond. Reload Vial and choose the keyboard's active USB or Bluetooth output.")
+                return []
+            uid = data[4:12]
+            if mini and int.from_bytes(uid, "little") == UID:
+                desc.update(manufacturer_string="AkaTech", product_string="MiniMi++")""")
+        compile(source, str(proxy), "exec")
+        proxy.write_text(source)
     sys.exit(0)
 
 # Some Bluetooth HID stacks expose an address instead of the DIS serial marker.
@@ -73,7 +98,7 @@ if "def minimi_transport(" not in source:
     source = source.replace(loop, loop + '''
         transport = minimi_transport(dev)
         if transport:
-            dev = dict(dev, product_string="MiniMi++ [{}]".format(transport))
+            dev = dict(dev, product_string="MiniMi++", minimi_transport=transport)
             if transport == "BLE" and is_rawhid(dev, quiet):
                 filtered.append(VialKeyboard(dev))
                 continue''')

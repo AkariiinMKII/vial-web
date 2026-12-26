@@ -2,10 +2,13 @@
 
 ## MiniMi++
 
-This fork integrates the MiniMi++ Custom tab and lighting controls into Vial Web.
+This fork integrates the MiniMi++ Mod Combos and Custom tabs and lighting controls into Vial Web.
 The editor appears only for the matching keyboard UID. Use a WebHID browser
-and [firmware with MP v5](https://github.com/AkariiinMKII/zmk-minimi_pp).
-Custom contains Lock indicators, Layer indicators, Automation and Power in one scrollable view.
+and [firmware with MP v7](https://github.com/AkariiinMKII/zmk-minimi_pp).
+Custom contains Lock indicators, Layer indicators, Connectivity, Power and Experimental.
+Each Reset restores only its section in the form. Preview or save to apply.
+Power controls idle mode and deep sleep independently.
+Vial uses the active keyboard output. Reconnect to the matching device after switching outputs.
 
 The desktop launcher and WebAssembly build share the editor and pinned Vial GUI
 revision in [tools/vial](tools/vial/README.md). The web build patches its staged

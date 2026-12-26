@@ -99,14 +99,18 @@ body {
     Module.qtCanvasElements = [Module.canvas];
 
     function read_timeout() {
-        console.log("device read timed out!");
+        g_read_timeout = null;
         _vialglue_set_response_error();
     }
 
     function my_onmessage(e) {
         if (e.data.cmd == "write_device") {
-            g_device.sendReport(0, new Uint8Array(e.data.data));
-            g_read_timeout = setTimeout(read_timeout, 500);
+            const timer = g_read_timeout = setTimeout(read_timeout, 500);
+            g_device.sendReport(0, new Uint8Array(e.data.data)).catch(() => {
+                if (g_read_timeout !== timer) return;
+                clearTimeout(timer);
+                read_timeout();
+            });
         } else if (e.data.cmd == "unlock_start") {
             var u8 = new Uint8Array(e.data.data);
             var blob = new Blob([u8], {'type': 'image/png'});
@@ -213,6 +217,7 @@ body {
         await devices[0].open();
         devices[0].oninputreport = function(ev) {
             clearTimeout(g_read_timeout);
+            g_read_timeout = null;
             var ptr = _malloc(32);
             for (var i = 0; i < 32; ++i) {
                 setValue(ptr + i, ev.data.getUint8(i), "i8");
