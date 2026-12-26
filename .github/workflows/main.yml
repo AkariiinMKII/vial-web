@@ -1,25 +1,73 @@
-name: CI
+name: Vial Web CI and CD
 
-on: [push, pull_request, workflow_dispatch]
+on:
+  push:
+    branches: [dev, main]
+  pull_request:
+    branches: [dev, main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: vial-web-${{ github.ref }}
+  cancel-in-progress: true
 
 jobs:
-  build-linux:
-    runs-on: ubuntu-22.04
-
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 240
     steps:
-    - uses: actions/checkout@v4
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Fetch pinned upstream sources
+        run: |
+          git clone https://github.com/vial-kb/vial-gui.git
+          git -C vial-gui checkout --detach "$(cat tools/vial/revision.txt)"
+          git clone https://github.com/vial-kb/via-keymap-precompiled.git
+          git -C via-keymap-precompiled checkout --detach 3bcf423c970300722a04113de1d20c901b177e42
+      - name: Prepare Linux toolchain
+        run: |
+          ./docker-local.sh image
+          ./fetch-deps.sh
+          ./docker-local.sh check
+      - name: Compile dependencies and Vial Web
+        run: |
+          ./docker-local.sh deps
+          ./docker-local.sh build
+      - name: Verify and package static output
+        run: python3 tools/package.py src/build release
+      - uses: actions/upload-artifact@v4
+        with:
+          name: vial-web
+          path: release/
+          if-no-files-found: error
+          retention-days: 14
 
-    - name: Build
-      run: |
-        git clone https://github.com/vial-kb/vial-gui.git
-        git clone https://github.com/vial-kb/via-keymap-precompiled.git
-        ./fetch-emsdk.sh
-        ./fetch-deps.sh
-        ./build-deps.sh
-        cd src
-        ./build.sh
-
-    - uses: actions/upload-artifact@v4
-      with:
-        name: vial-web
-        path: src/build
+  deploy:
+    needs: build
+    if: github.event_name != 'pull_request' && (github.ref == 'refs/heads/dev' || github.ref == 'refs/heads/main') && vars.VERCEL_DEPLOY_ENABLED == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    environment: ${{ github.ref == 'refs/heads/main' && 'production' || 'preview' }}
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: vial-web
+          path: .vercel/output
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - run: npm install --global vercel@69.10.0
+      - name: Deploy verified build to Vercel
+        env:
+          VERCEL_TOKEN: ${{ secrets.VERCEL_TOKEN }}
+          VERCEL_ORG_ID: ${{ secrets.VERCEL_ORG_ID }}
+          VERCEL_PROJECT_ID: ${{ secrets.VERCEL_PROJECT_ID }}
+        run: |
+          : "${VERCEL_TOKEN:?}" "${VERCEL_ORG_ID:?}" "${VERCEL_PROJECT_ID:?}"
+          flags=()
+          if [[ "$GITHUB_REF" == refs/heads/main ]]; then flags+=(--prod); fi
+          vercel deploy --prebuilt --yes --token="$VERCEL_TOKEN" "${flags[@]}" >> "$GITHUB_STEP_SUMMARY"

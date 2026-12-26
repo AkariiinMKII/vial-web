@@ -4,3 +4,9 @@ deps
 build
 vial-gui
 via-keymap-precompiled
+/.vial-desktop/
+__pycache__/
+
+.DS_Store
+/release/
+/.vercel/

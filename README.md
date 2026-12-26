@@ -1,11 +1,49 @@
 # vial-web
 
-## Building
+## MiniMi++
+
+This fork integrates the MiniMi++ Custom tab and lighting controls into Vial Web.
+The editor appears only for the matching keyboard UID. Use a WebHID browser
+and [firmware with MP v5](https://github.com/AkariiinMKII/zmk-minimi_pp).
+Custom contains Lock indicators, Layer indicators, Automation and Power in one scrollable view.
+
+The desktop launcher and WebAssembly build share the editor and pinned Vial GUI
+revision in [tools/vial](tools/vial/README.md). The web build patches its staged
+Python files only. The desktop launcher uses a separate local checkout.
+
+## Docker development environment
+
+Use Docker Desktop with Linux containers. The pinned Emscripten 3.1.10 image
+is AMD64 only. The helper explicitly uses `linux/amd64` even on Apple Silicon.
+The target is still WebAssembly. Keep AMD64 emulation enabled on ARM hosts.
+
+From this checkout, clone and pin the two upstream repositories as shown below.
+Skip the clone commands for existing checkouts. To prepare the local toolchain:
+
+```sh
+./docker-local.sh image
+mkdir -p sources
+docker run --rm --platform linux/amd64 -v "$PWD:/work:ro" -v "$PWD/sources:/work/sources" vial-web-local:3.1.10 bash fetch-deps.sh
+./docker-local.sh check
+```
+
+The check verifies all six archives and the GUI revision, builds the required
+Emscripten ports, compiles a pthread WASM probe and tests the embedded editor
+installation. It does not publish a site or compile the full application.
+
+For a full build, run `./docker-local.sh deps` once to compile the pinned
+CPython, Qt and PyQt dependencies, then `./docker-local.sh build` to package
+Vial Web. The dependency step replaces the dependency tree in the Docker
+volume. The build step replaces `src/build`. Both use the same embedded
+Custom editor as the desktop client.
+
+## Linux build without Docker
 
 ```
-git clone https://github.com/vial-kb/vial-web.git
+git clone https://github.com/AkariiinMKII/vial-web.git
 cd vial-web
 git clone https://github.com/vial-kb/vial-gui.git
+git -C vial-gui checkout --detach "$(cat tools/vial/revision.txt)"
 git clone https://github.com/vial-kb/via-keymap-precompiled.git
 ./fetch-emsdk.sh
 ./fetch-deps.sh
@@ -13,3 +51,17 @@ git clone https://github.com/vial-kb/via-keymap-precompiled.git
 cd src
 ./build.sh
 ```
+
+## GitHub Actions deployment
+
+Pushes to dev and main, pull requests targeting either branch and manual runs
+compile the application and upload the verified Vercel Build Output v3 bundle
+as the vial-web artifact. Serve its static directory with the isolation headers
+from config.json so the Qt worker can use shared memory.
+
+For deployment, configure VERCEL_ORG_ID, VERCEL_PROJECT_ID and VERCEL_TOKEN as
+GitHub Actions secrets, then set the repository variable VERCEL_DEPLOY_ENABLED
+to true. The deploy job only uses the artifact from the same run. Dev deploys
+to Preview, main to Production. Pull requests never deploy. Configure approval
+rules on the production environment if needed. Disable duplicate Git-triggered
+builds on the Vercel project when using this workflow.
