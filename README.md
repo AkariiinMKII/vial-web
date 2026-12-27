@@ -57,14 +57,16 @@ cd src
 
 ## GitHub Actions deployment
 
-Pushes to dev and main, pull requests targeting either branch and manual runs
-compile the application and upload the verified Vercel Build Output v3 bundle
-as the vial-web artifact. Serve its static directory with the isolation headers
-from config.json so the Qt worker can use shared memory.
+Only pushes to main start automatic builds. Pull requests and pushes to other
+branches do not start a build. You can run the workflow manually on a selected
+branch. Each build uploads the verified Vercel Build Output v3 bundle as the
+vial-web artifact. Serve its static directory with the isolation headers from
+config.json so the Qt worker can use shared memory.
 
 For deployment, configure VERCEL_ORG_ID, VERCEL_PROJECT_ID and VERCEL_TOKEN as
 GitHub Actions secrets, then set the repository variable VERCEL_DEPLOY_ENABLED
-to true. The deploy job only uses the artifact from the same run. Dev deploys
-to Preview, main to Production. Pull requests never deploy. Configure approval
-rules on the production environment if needed. Disable duplicate Git-triggered
-builds on the Vercel project when using this workflow.
+to true. The deploy job only uses the artifact from the same run. Main deploys
+to Production. A manual run on dev can deploy to Preview. Other branches only
+build the artifact. Configure approval rules on the production environment if
+needed. Disable duplicate Git-triggered builds on the Vercel project when
+using this workflow.
