@@ -28,7 +28,7 @@ Preview 或 Save 后，从下次插入 USB 数据线起使用新设置。接线�
 
 ## 浏览器
 
-完整的 Vial Web 在构建时自动集成 Custom 标签页。打开构建后的站点，选择 Start Vial 并连接 MiniMi++。浏览器使用 WebHID，设备需向操作系统暴露 Raw HID 接口。浏览器授权框使用系统提供的名称。USB 为 `MiniMi++`，蓝牙为 `MiniMi++ CH1` 至 `MiniMi++ CH5`，主机可能缓存先前的名称。默认键位可直接选择前三个频道。连接后，Vial Web 根据 VID、PID 和 Vial UID 识别设备。只有设备下拉框会在 AkaTech MiniMi++ 后附加 [USB] 或 [BLE]。频道编号不改变 Vial 产品名或按键输出通道。
+完整的 Vial Web 在构建时自动集成 Custom 标签页。打开构建后的站点，选择 Start Vial 并连接 MiniMi++。浏览器使用 WebHID，设备需向操作系统暴露 Raw HID 接口。浏览器授权框使用系统提供的名称。USB 为 `MiniMi++`，蓝牙为 `MiniMi++ CH1` 至 `MiniMi++ CH3`，主机可能缓存先前的名称。三个频道均可通过默认键位直接选择，也可用 BT next 和 BT prev 循环切换。已连接的主机可保持在线，只有当前输出通道可收发按键配置。连接后，Vial Web 根据 VID、PID 和 Vial UID 识别设备。只有设备下拉框会在 AkaTech MiniMi++ 后附加 [USB] 或 [BLE]。频道编号不改变 Vial 产品名或按键输出通道。
 
 - `Read`获取当前生效的设置，包括临时应用的值。
 - `Load defaults`只更新表单。
