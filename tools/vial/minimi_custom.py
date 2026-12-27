@@ -1,8 +1,8 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
 from PyQt5.QtCore import Qt, QTimer
-from PyQt5.QtGui import QColor, QIcon, QPainter, QPixmap
+from PyQt5.QtGui import QColor, QIcon, QPainter, QPen, QPixmap
 from PyQt5.QtWidgets import (
-    QCheckBox, QComboBox, QFrame, QGridLayout, QHBoxLayout, QLabel, QPushButton, QSlider,
+    QCheckBox, QComboBox, QFrame, QGridLayout, QHBoxLayout, QLabel, QPushButton, QSlider, QToolButton,
     QVBoxLayout,
 )
 from editor.minimi_panel import MiniMiPanel, caption, indicator_grid, note
@@ -12,6 +12,24 @@ LOCKS = [(0, "Disabled"), (1, "Num Lock"), (2, "Caps Lock"), (4, "Scroll Lock"),
          (8, "Compose"), (16, "Kana")]
 COLORS = ["Red", "Orange", "Yellow", "Lime", "Green", "Teal", "Cyan", "Azure",
           "Blue", "Purple", "Magenta", "Rose", "White", "Black (off)"]
+
+
+def swap_icon(color):
+    # Draw both arrows without depending on a system icon theme or a symbol font.
+    pixmap = QPixmap(32, 32)
+    pixmap.setDevicePixelRatio(2)
+    pixmap.fill(Qt.transparent)
+    painter = QPainter(pixmap)
+    painter.setRenderHint(QPainter.Antialiasing)
+    painter.setPen(QPen(color, 1.5, Qt.SolidLine, Qt.RoundCap))
+    for _ in range(2):
+        painter.drawLine(2, 5, 14, 5)
+        painter.drawLine(11, 2, 14, 5)
+        painter.drawLine(11, 8, 14, 5)
+        painter.translate(16, 16)
+        painter.rotate(180)
+    painter.end()
+    return QIcon(pixmap)
 
 
 def color_picker():
@@ -133,8 +151,8 @@ class MiniMi(MiniMiPanel):
             (60, "1 min"), (120, "2 min"), (121, "3 min"), (122, "5 min"), (123, "10 min")])
         self.sleep_enabled, self.sleep_interval = timer(1, "deep sleep", [
             (n, "1 h" if n == 60 else f"{n} min") for n in (5, 10, 15, 20, 30, 60)])
-        grid.addWidget(note("Idle pauses background RGB and battery updates on USB and Bluetooth. "
-                            "Deep sleep applies on battery power only. Travel mode has its own 5-second timeout."),
+        grid.addWidget(note("Idle pauses background RGB and battery updates on USB and BLE.\n"
+                            "Deep sleep runs on battery only. Travel mode has its own 5 s timer."),
                        2, 0, 1, 4)
 
         experimental = self.section("Experimental")
@@ -153,6 +171,8 @@ class MiniMi(MiniMiPanel):
         summary.setHorizontalSpacing(8)
         summary.setVerticalSpacing(4)
         self.output, self.host, self.mapping = QLabel(), QLabel(), QLabel()
+        mapping_row = QHBoxLayout()
+        mapping_row.setSpacing(4)
         for col, (title, value) in enumerate([
             ("Connection", self.output), ("Detected host", self.host), ("Alt / GUI", self.mapping)
         ]):
@@ -162,14 +182,20 @@ class MiniMi(MiniMiPanel):
             font.setBold(True)
             value.setFont(font)
             value.setAccessibleName(title)
-            summary.addWidget(value, 1, col)
-        self.toggle_swap = QPushButton("Toggle")
+            if value is self.mapping:
+                mapping_row.addWidget(value)
+                summary.addLayout(mapping_row, 1, col)
+            else:
+                summary.addWidget(value, 1, col)
+        self.toggle_swap = QToolButton()
+        self.toggle_swap.setIcon(swap_icon(self.toggle_swap.palette().buttonText().color()))
         self.toggle_swap.setAccessibleName("Toggle Alt and GUI on the current output")
         self.toggle_swap.setToolTip("Toggle Alt and GUI without applying other edits.")
         self.toggle_swap.clicked.connect(lambda: self.exchange("Toggle"))
-        summary.addWidget(self.toggle_swap, 1, 3)
+        mapping_row.addWidget(self.toggle_swap)
+        mapping_row.addStretch()
         self.host_error = note("Host detection unavailable")
-        summary.addWidget(self.host_error, 2, 0, 1, 4)
+        summary.addWidget(self.host_error, 2, 0, 1, 3)
         layout.addLayout(summary)
         hint = caption("With Auto-swap on, switching outputs or reconnecting resets manual changes. "
                        "With it off, manual changes carry across outputs until restart. "
@@ -324,7 +350,8 @@ class MiniMi(MiniMiPanel):
             if self.device_list.currentText() != title:
                 self.device_list.setItemText(self.device_list.currentIndex(), title)
         self.host.setText(hosts[host])
-        self.mapping.setText("—" if host == 7 else "Swapped" if swapped else "Original")
+        mapping = "Swapped" if swapped else "Unswapped"
+        self.mapping.setText("—" if host == 7 else mapping)
 
     def exchange(self, action, section=None):
         writing = action in ("Preview", "Save")
