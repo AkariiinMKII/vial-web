@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
-UID = 0x4AAC8091BFB987CF
+MINIMI_VIAL_UID = 0x4AAC8091BFB987CF
 TIMEOUT_DISABLED = 0x80
 MP_VERSION = 7
 OPTIONS = slice(8, 25)
@@ -20,7 +20,7 @@ SECTION_FIELDS = {
 
 
 def is_minimi(device):
-    return getattr(getattr(device, "keyboard", None), "keyboard_id", None) == UID
+    return getattr(getattr(device, "keyboard", None), "keyboard_id", None) == MINIMI_VIAL_UID
 
 
 OPCODE = {"Read": 0, "Status": 0, "Defaults": 1, "Preview": 2, "Save": 3,

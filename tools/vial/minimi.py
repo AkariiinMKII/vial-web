@@ -4,9 +4,9 @@ from editor.rgb_configurator import RGBConfigurator
 from protocol.constants import CMD_VIA_LIGHTING_SAVE
 from editor.minimi_combos import ModCombos
 from editor.minimi_custom import MiniMi
-from editor.minimi_protocol import UID, is_minimi
+from editor.minimi_protocol import MINIMI_VIAL_UID, is_minimi
 
-__all__ = ["MiniMi", "ModCombos", "MiniMiLighting", "UID"]
+__all__ = ["MiniMi", "ModCombos", "MiniMiLighting", "MINIMI_VIAL_UID"]
 
 
 class MiniMiLighting(RGBConfigurator):

@@ -98,6 +98,27 @@ body {
     Module.canvas = document.getElementById("canvas");
     Module.qtCanvasElements = [Module.canvas];
 
+    let g_device = null;
+    let g_read_timeout = null;
+
+    async function closeDevice() {
+        const device = g_device;
+        if (!device) return;
+        g_device = null;
+        clearTimeout(g_read_timeout);
+        g_read_timeout = null;
+        device.oninputreport = null;
+        try {
+            if (device.opened) await device.close();
+        } catch (error) {
+            // The keyboard may already have disconnected to enter its bootloader.
+            console.warn("WebHID close failed", error);
+        } finally {
+            // The Qt worker owns one device session per page.
+            location.reload();
+        }
+    }
+
     function read_timeout() {
         g_read_timeout = null;
         _vialglue_set_response_error();
@@ -105,12 +126,15 @@ body {
 
     function my_onmessage(e) {
         if (e.data.cmd == "write_device") {
+            if (!g_device) return read_timeout();
             const timer = g_read_timeout = setTimeout(read_timeout, 500);
             g_device.sendReport(0, new Uint8Array(e.data.data)).catch(() => {
                 if (g_read_timeout !== timer) return;
                 clearTimeout(timer);
                 read_timeout();
             });
+        } else if (e.data.cmd == "close_device") {
+            closeDevice();
         } else if (e.data.cmd == "unlock_start") {
             var u8 = new Uint8Array(e.data.data);
             var blob = new Blob([u8], {'type': 'image/png'});

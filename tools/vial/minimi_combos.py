@@ -13,7 +13,7 @@ KEY_NAMES = (
     "Left-Ctrl Left-GUI Left-Alt Lower Space Raise Right-Alt Left Down Right"
 ).split()
 MOD_POSITIONS = (25, 36, 37, 38, 39, 43)
-TRIGGERS = [i for i in range(len(KEY_NAMES)) if i not in MOD_POSITIONS and i != 28]
+TRIGGER_POSITIONS = [i for i in range(len(KEY_NAMES)) if i not in MOD_POSITIONS and i != 28]
 COMBO_LABELS = (
     ("Battery level", "Shows the charge immediately. Hold to keep it visible."),
     ("Travel mode", "Locks input and turns off Bluetooth. Use the same combo to exit. "
@@ -28,10 +28,10 @@ class ModCombos(MiniMiPanel):
     def __init__(self):
         super().__init__()
         self.revision = None
-        self.pickers = []
-        self.sliders = []
-        self.enables = []
-        self.resets = []
+        self.key_pickers = []
+        self.hold_time_sliders = []
+        self.enable_checkboxes = []
+        self.reset_buttons = []
         self.loading = False
 
         def picker(title, positions):
@@ -40,7 +40,7 @@ class ModCombos(MiniMiPanel):
             for pos in positions:
                 field.addItem(KEY_NAMES[pos].replace("-", " "), pos)
             field.currentIndexChanged.connect(self.changed)
-            self.pickers.append(field)
+            self.key_pickers.append(field)
             return field
 
         def block(title, description, enable=None):
@@ -56,8 +56,8 @@ class ModCombos(MiniMiPanel):
             grid.addLayout(row, 0, first, 1, 4 - first)
             button.setAccessibleName(f"Reset {title}")
             button.setToolTip("Restore factory defaults for this section. Click Apply to save.")
-            button.clicked.connect(lambda checked, i=len(self.resets): self.reset_section(i))
-            self.resets.append(button)
+            button.clicked.connect(lambda checked, i=len(self.reset_buttons): self.reset_section(i))
+            self.reset_buttons.append(button)
             return grid
 
         grid = block("Global modifiers", "Hold both modifiers in either order, then press the trigger last. "
@@ -74,10 +74,10 @@ class ModCombos(MiniMiPanel):
             enable.setAccessibleName(f"Enable {title}")
             enable.setChecked(True)
             enable.toggled.connect(self.changed)
-            self.enables.append(enable)
+            self.enable_checkboxes.append(enable)
             grid = block(title, description, enable)
             key_label = QLabel("Trigger key")
-            trigger = picker(f"{title} trigger key", TRIGGERS)
+            trigger = picker(f"{title} trigger key", TRIGGER_POSITIONS)
             enable.toggled.connect(key_label.setEnabled)
             enable.toggled.connect(trigger.setEnabled)
             grid.addWidget(key_label, 1, 0)
@@ -89,7 +89,7 @@ class ModCombos(MiniMiPanel):
             slider.setPageStep(1)
             slider.setSingleStep(1)
             slider.setAccessibleName(f"{title} timeout")
-            self.sliders.append(slider)
+            self.hold_time_sliders.append(slider)
             label = QLabel()
             slider.valueChanged.connect(lambda seconds, field=label: field.setText(f"Timeout   {seconds} s"))
             slider.valueChanged.connect(self.changed)
@@ -120,20 +120,20 @@ class ModCombos(MiniMiPanel):
     def reset_section(self, section):
         indices = (0, 1) if section == 0 else (section + 1,)
         for index in indices:
-            picker = self.pickers[index]
+            picker = self.key_pickers[index]
             picker.setCurrentIndex(picker.findData(COMBO_DEFAULTS[index]))
         if section:
-            self.enables[section - 1].setChecked(True)
+            self.enable_checkboxes[section - 1].setChecked(True)
         if section >= 2:
-            self.sliders[section - 2].setValue(COMBO_DEFAULTS[section + 5])
+            self.hold_time_sliders[section - 2].setValue(COMBO_DEFAULTS[section + 5])
         self.changed()
 
     def encode(self):
-        positions = bytearray(p.currentData() for p in self.pickers)
-        for i, enable in enumerate(self.enables, 2):
+        positions = bytearray(p.currentData() for p in self.key_pickers)
+        for i, enable in enumerate(self.enable_checkboxes, 2):
             if not enable.isChecked():
                 positions[i] |= COMBO_DISABLED
-        return bytes(positions) + bytes(s.value() for s in self.sliders)
+        return bytes(positions) + bytes(s.value() for s in self.hold_time_sliders)
 
     @staticmethod
     def unique_keys(values):
@@ -151,17 +151,17 @@ class ModCombos(MiniMiPanel):
 
     def display(self, values):
         positions = values[:2] + bytes(v & ~COMBO_DISABLED for v in values[2:7])
-        indices = [p.findData(v) for p, v in zip(self.pickers, positions)]
+        indices = [p.findData(v) for p, v in zip(self.key_pickers, positions)]
         if (len(values) != len(COMBO_DEFAULTS) or -1 in indices or not self.unique_keys(values)
                 or any(not 1 <= seconds <= 5 for seconds in values[7:])):
             raise ValueError("Invalid combo settings. Check the keyboard firmware.")
         self.loading = True
         try:
-            for picker, index in zip(self.pickers, indices):
+            for picker, index in zip(self.key_pickers, indices):
                 picker.setCurrentIndex(index)
-            for enable, value in zip(self.enables, values[2:7]):
+            for enable, value in zip(self.enable_checkboxes, values[2:7]):
                 enable.setChecked(not (value & COMBO_DISABLED))
-            for slider, seconds in zip(self.sliders, values[7:]):
+            for slider, seconds in zip(self.hold_time_sliders, values[7:]):
                 slider.setValue(seconds)
         finally:
             self.loading = False

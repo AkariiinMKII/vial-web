@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
-from PyQt5.QtCore import Qt, QTimer
+from PyQt5.QtCore import Qt, QTimer, pyqtSignal
 from PyQt5.QtGui import QColor, QIcon, QPainter, QPen, QPixmap
 from PyQt5.QtWidgets import (
     QCheckBox, QComboBox, QFrame, QGridLayout, QHBoxLayout, QLabel, QPushButton, QSlider, QToolButton,
@@ -49,13 +49,16 @@ def color_picker():
 
 
 class MiniMi(MiniMiPanel):
+    transport_changed = pyqtSignal(str)
+
     def __init__(self, device_list=None):
         super().__init__()
         self.device_list = device_list
+        self.transport = None
         self.loading = False
         self.lock_pairs = []
         self.layer_colors = []
-        self.resets = {}
+        self.reset_buttons = {}
 
         def reset(group):
             title = group.title()
@@ -63,7 +66,7 @@ class MiniMi(MiniMiPanel):
             button.setAccessibleName(f"Reset {title}")
             button.setToolTip("Restore factory defaults for this section. Preview or save to apply.")
             button.clicked.connect(lambda checked: self.exchange("Defaults", title))
-            self.resets[title] = button
+            self.reset_buttons[title] = button
             return button
 
         def first_row(group, widget):
@@ -94,15 +97,15 @@ class MiniMi(MiniMiPanel):
         duration.setPageStep(5)
         duration.setAccessibleName("Lock indicator timeout")
         duration.setToolTip("Time before the layer color or RGB effect returns")
-        self.timeout = duration
-        self.duration_label = QLabel()
-        duration.valueChanged.connect(self.show_duration)
-        self.show_duration(duration.value())
+        self.lock_timeout = duration
+        self.lock_timeout_label = QLabel()
+        duration.valueChanged.connect(self.show_lock_timeout)
+        self.show_lock_timeout(duration.value())
         grid.addWidget(QLabel("Timeout"), 4, 0)
         grid.addWidget(duration, 4, 1)
-        grid.addWidget(self.duration_label, 4, 2, Qt.AlignLeft | Qt.AlignVCenter)
-        self.hold_locks = QCheckBox("Keep lock indicators visible while a layer key is held")
-        grid.addWidget(self.hold_locks, 5, 0, 1, 4)
+        grid.addWidget(self.lock_timeout_label, 4, 2, Qt.AlignLeft | Qt.AlignVCenter)
+        self.hold_locks_on_layer = QCheckBox("Keep lock indicators visible while a layer key is held")
+        grid.addWidget(self.hold_locks_on_layer, 5, 0, 1, 4)
 
         layers = self.section("Layer indicators")
         grid = QGridLayout(layers)
@@ -118,8 +121,8 @@ class MiniMi(MiniMiPanel):
 
         connectivity = self.section("Connectivity")
         layout = QVBoxLayout(connectivity)
-        self.auto_usb = QCheckBox("Automatically switch to USB")
-        layout.addLayout(first_row(connectivity, self.auto_usb))
+        self.auto_switch_to_usb = QCheckBox("Automatically switch to USB")
+        layout.addLayout(first_row(connectivity, self.auto_switch_to_usb))
         layout.addWidget(note("When you plug in a USB data cable, typing and Vial switch to USB together. "
                               "Turn this off to stay on Bluetooth when connected."))
 
@@ -149,7 +152,7 @@ class MiniMi(MiniMiPanel):
         self.idle_enabled, self.idle_interval = timer(0, "idle mode", [
             (3, "3 s"), (5, "5 s"), (10, "10 s"), (15, "15 s"), (30, "30 s"),
             (60, "1 min"), (120, "2 min"), (121, "3 min"), (122, "5 min"), (123, "10 min")])
-        self.sleep_enabled, self.sleep_interval = timer(1, "deep sleep", [
+        self.deep_sleep_enabled, self.deep_sleep_interval = timer(1, "deep sleep", [
             (n, "1 h" if n == 60 else f"{n} min") for n in (5, 10, 15, 20, 30, 60)])
         grid.addWidget(note("Idle pauses background RGB and battery updates on USB and BLE.\n"
                             "Deep sleep runs on battery only. Travel mode has its own 5 s timer."),
@@ -158,9 +161,9 @@ class MiniMi(MiniMiPanel):
         experimental = self.section("Experimental")
         layout = QVBoxLayout(experimental)
         self.auto_swap = QCheckBox("Auto-swap Alt and GUI on Apple devices")
-        self.auto_disable = QCheckBox("Auto-disable lock indicators on Apple devices")
+        self.hide_locks_on_apple = QCheckBox("Auto-disable lock indicators on Apple devices")
         layout.addLayout(first_row(experimental, self.auto_swap))
-        layout.addWidget(self.auto_disable)
+        layout.addWidget(self.hide_locks_on_apple)
         layout.setSpacing(8)
         divider = QFrame()
         divider.setFrameShape(QFrame.HLine)
@@ -222,20 +225,20 @@ class MiniMi(MiniMiPanel):
             self.buttons[action] = button
         # Each LED pair sends off before on.
         self.indicators = [field for pair in self.lock_pairs for field in pair] + self.layer_colors
-        for picker in (*self.indicators, self.idle_interval, self.sleep_interval):
+        for picker in (*self.indicators, self.idle_interval, self.deep_sleep_interval):
             picker.currentIndexChanged.connect(self.changed)
-        for toggle in (self.show_locks, self.hold_locks, self.auto_swap, self.auto_disable,
-                       self.idle_enabled, self.sleep_enabled, self.auto_usb):
+        for toggle in (self.show_locks, self.hold_locks_on_layer, self.auto_swap, self.hide_locks_on_apple,
+                       self.idle_enabled, self.deep_sleep_enabled, self.auto_switch_to_usb):
             toggle.toggled.connect(self.changed)
-        self.timeout.valueChanged.connect(self.changed)
+        self.lock_timeout.valueChanged.connect(self.changed)
 
-    def show_duration(self, ticks):
-        self.duration_label.setText(f"{ticks * 100} ms")
-        self.timeout.setAccessibleDescription(self.duration_label.text())
+    def show_lock_timeout(self, ticks):
+        self.lock_timeout_label.setText(f"{ticks * 100} ms")
+        self.lock_timeout.setAccessibleDescription(self.lock_timeout_label.text())
 
     def update_controls(self):
         enabled = self.show_locks.isChecked()
-        self.auto_disable.setEnabled(enabled)
+        self.hide_locks_on_apple.setEnabled(enabled)
         active = False
         for source, off, on in self.lock_pairs:
             source.setEnabled(enabled)
@@ -243,13 +246,18 @@ class MiniMi(MiniMiPanel):
             off.setEnabled(watched)
             on.setEnabled(watched)
             active |= watched
-        for field in (self.timeout, self.duration_label, self.hold_locks):
+        for field in (self.lock_timeout, self.lock_timeout_label, self.hold_locks_on_layer):
             field.setEnabled(active)
 
     def changed(self):
         if not self.loading:
             self.update_controls()
             self.status.setText("Unsaved changes. Preview to test or save to keep them.")
+
+    def set_transport(self, transport):
+        if self.transport != transport:
+            self.transport = transport
+            self.transport_changed.emit(transport)
 
     @staticmethod
     def dropdown_title(device, transport=None):
@@ -265,7 +273,11 @@ class MiniMi(MiniMiPanel):
         for action in ("Preview", "Save"):
             self.buttons[action].setEnabled(False)
         if self.valid():
+            # WebHID has no bus type. Keep USB-only actions disabled until the first reply.
+            self.set_transport(device.desc.get("minimi_transport", "unknown"))
             self.exchange("Read")
+        else:
+            self.set_transport("")
 
     def encode(self):
         def timer(enabled, interval):
@@ -273,36 +285,39 @@ class MiniMi(MiniMiPanel):
 
         indicators = bytes(field.currentData() for field in self.indicators)
         return indicators + bytes((
-            self.timeout.value(), self.hold_locks.isChecked(), not self.show_locks.isChecked(),
-            self.auto_swap.isChecked(), self.auto_disable.isChecked(),
-            timer(self.sleep_enabled, self.sleep_interval), self.auto_usb.isChecked(),
+            self.lock_timeout.value(), self.hold_locks_on_layer.isChecked(),
+            not self.show_locks.isChecked(),
+            self.auto_swap.isChecked(), self.hide_locks_on_apple.isChecked(),
+            timer(self.deep_sleep_enabled, self.deep_sleep_interval),
+            self.auto_switch_to_usb.isChecked(),
             timer(self.idle_enabled, self.idle_interval),
         ))
 
     def display(self, values):
-        colors, flags = values[:9], values[9:]
-        timeout, hold, hide, swap, disable, sleep, auto_usb, idle = flags
-        indices = [field.findData(value) for field, value in zip(self.indicators, colors)]
-        idle_index = self.idle_interval.findData(idle & ~TIMEOUT_DISABLED)
-        sleep_index = self.sleep_interval.findData(sleep & ~TIMEOUT_DISABLED)
-        if (len(colors) != len(self.indicators) or -1 in indices or min(sleep_index, idle_index) < 0
-                or not self.timeout.minimum() <= timeout <= self.timeout.maximum()
-                or max(hold, hide, swap, disable, auto_usb) > 1):
+        indicator_values, settings = values[:9], values[9:]
+        (lock_timeout_ticks, hold_locks_on_layer, hide_locks, auto_swap, hide_locks_on_apple,
+         deep_sleep_setting, auto_switch_to_usb, idle_setting) = settings
+        indices = [field.findData(value) for field, value in zip(self.indicators, indicator_values)]
+        idle_index = self.idle_interval.findData(idle_setting & ~TIMEOUT_DISABLED)
+        deep_sleep_index = self.deep_sleep_interval.findData(deep_sleep_setting & ~TIMEOUT_DISABLED)
+        if (len(indicator_values) != len(self.indicators) or -1 in indices or min(deep_sleep_index, idle_index) < 0
+                or not self.lock_timeout.minimum() <= lock_timeout_ticks <= self.lock_timeout.maximum()
+                or max(hold_locks_on_layer, hide_locks, auto_swap, hide_locks_on_apple, auto_switch_to_usb) > 1):
             raise ValueError("Invalid settings received. Check the keyboard firmware.")
         self.loading = True
         try:
             for field, index in zip(self.indicators, indices):
                 field.setCurrentIndex(index)
-            self.timeout.setValue(timeout)
-            self.hold_locks.setChecked(bool(hold))
-            self.show_locks.setChecked(not hide)
-            self.auto_swap.setChecked(bool(swap))
-            self.auto_disable.setChecked(bool(disable))
-            self.auto_usb.setChecked(bool(auto_usb))
-            self.idle_enabled.setChecked(not (idle & TIMEOUT_DISABLED))
+            self.lock_timeout.setValue(lock_timeout_ticks)
+            self.hold_locks_on_layer.setChecked(bool(hold_locks_on_layer))
+            self.show_locks.setChecked(not hide_locks)
+            self.auto_swap.setChecked(bool(auto_swap))
+            self.hide_locks_on_apple.setChecked(bool(hide_locks_on_apple))
+            self.auto_switch_to_usb.setChecked(bool(auto_switch_to_usb))
+            self.idle_enabled.setChecked(not (idle_setting & TIMEOUT_DISABLED))
             self.idle_interval.setCurrentIndex(idle_index)
-            self.sleep_enabled.setChecked(not (sleep & TIMEOUT_DISABLED))
-            self.sleep_interval.setCurrentIndex(sleep_index)
+            self.deep_sleep_enabled.setChecked(not (deep_sleep_setting & TIMEOUT_DISABLED))
+            self.deep_sleep_interval.setCurrentIndex(deep_sleep_index)
         finally:
             self.loading = False
         self.panel.setEnabled(True)
@@ -345,8 +360,9 @@ class MiniMi(MiniMiPanel):
         if pending:
             self.host_error.setText("Release Alt and GUI to finish switching.")
         self.output.setText(f"Bluetooth CH{channel}" if channel else "USB")
+        self.set_transport("BLE" if channel else "USB")
         if self.device_list is not None and self.device_list.currentIndex() >= 0:
-            title = self.dropdown_title(self.device, "BLE" if channel else "USB")
+            title = self.dropdown_title(self.device, self.transport)
             if self.device_list.currentText() != title:
                 self.device_list.setItemText(self.device_list.currentIndex(), title)
         self.host.setText(hosts[host])

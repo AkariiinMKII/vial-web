@@ -54,6 +54,13 @@ static PyObject * vialglue_write_device(PyObject *self, PyObject *args) {
     return PyLong_FromLong(33); // TODO: wait until successfully sent?
 }
 
+static PyObject * vialglue_close_device(PyObject *self, PyObject *args) {
+    EM_ASM({
+        postMessage({cmd: "close_device"});
+    });
+    Py_RETURN_NONE;
+}
+
 static PyObject * vialglue_read_device(PyObject *self, PyObject *args) {
     while (!glue_ready) {
         // usleep(5); // spinlock is way more responsive, esp. in matrix tester
@@ -170,6 +177,7 @@ static PyObject* vialglue_fatal_error(PyObject *self, PyObject *args) {
 static PyMethodDef VialglueMethods[] = {
     {"write_device",  vialglue_write_device, METH_VARARGS, ""},
     {"read_device",  vialglue_read_device, METH_VARARGS, ""},
+    {"close_device", vialglue_close_device, METH_NOARGS, ""},
     {"unlock_start",  vialglue_unlock_start, METH_VARARGS, ""},
     {"unlock_status",  vialglue_unlock_status, METH_VARARGS, ""},
     {"unlock_done",  vialglue_unlock_done, METH_VARARGS, ""},
