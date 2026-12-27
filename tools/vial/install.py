@@ -49,7 +49,10 @@ if "from editor.minimi import MiniMiLighting as RGBConfigurator" not in text:
         raise SystemExit("Unsupported Vial lighting editor revision")
     text = text.replace(anchor, "from editor.minimi import MiniMiLighting as RGBConfigurator")
 compile(text, str(window), "exec")
-shutil.copyfile(Path(__file__).with_name("minimi.py"), root / "editor/minimi.py")
+for name in ("minimi", "minimi_protocol", "minimi_panel", "minimi_custom", "minimi_combos"):
+    module = Path(__file__).with_name(name + ".py")
+    compile(module.read_text(), str(module), "exec")
+    shutil.copyfile(module, root / "editor" / module.name)
 window.write_text(text)
 if args.web:
     # Keep channel-specific GAP names out of the Vial device title.
