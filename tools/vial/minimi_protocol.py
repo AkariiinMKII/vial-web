@@ -13,10 +13,25 @@ COMBO_FIELDS = slice(8, 8 + len(COMBO_DEFAULTS))
 SECTION_FIELDS = {
     "Lock indicators": (0, 1, 2, 3, 4, 5, 9, 10, 11),
     "Layer indicators": (6, 7, 8),
-    "Connectivity": (15,),
+    "Connectivity": (),
     "Power": (14, 16),
     "Experimental": (12, 13),
 }
+
+
+# Connectivity and Experimental each own one bit in the connection byte.
+CONNECTION_FLAGS = 15
+AUTO_USB = 1
+INDEPENDENT_VIAL = 2
+
+
+def reset_section(draft, defaults, section):
+    result = bytearray(draft)
+    for index in SECTION_FIELDS[section]:
+        result[index] = defaults[index]
+    mask = {"Connectivity": AUTO_USB, "Experimental": INDEPENDENT_VIAL}.get(section, 0)
+    result[CONNECTION_FLAGS] = (draft[CONNECTION_FLAGS] & ~mask) | (defaults[CONNECTION_FLAGS] & mask)
+    return bytes(result)
 
 
 def is_minimi(device):
