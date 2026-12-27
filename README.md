@@ -30,9 +30,9 @@ docker run --rm --platform linux/amd64 -v "$PWD:/work:ro" -v "$PWD/sources:/work
 ./docker-local.sh check
 ```
 
-The check verifies all six archives and the GUI revision, builds the required
-Emscripten ports, compiles a pthread WASM probe and tests the embedded editor
-installation. It does not publish a site or compile the full application.
+The check verifies all six archives and the GUI revision and prepares the
+Emscripten ports. The build installs the embedded editors, and the release
+packaging step verifies their presence in the compiled application.
 
 For a full build, run `./docker-local.sh deps` once to compile the pinned
 CPython, Qt and PyQt dependencies, then `./docker-local.sh build` to package

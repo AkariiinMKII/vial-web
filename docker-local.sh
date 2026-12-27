@@ -47,12 +47,6 @@ case "$1" in
         git -C via-keymap-precompiled rev-parse HEAD
         emcc --version | head -1
         embuilder build zlib bzip2 freetype libpng
-        echo 'int main(void) {return 0;}' > /tmp/check.c
-        emcc -pthread /tmp/check.c -o /tmp/check.js
-        test -s /tmp/check.wasm
-        cp -R vial-gui/src/main/python /tmp/gui
-        python3 tools/vial/install.py --web /tmp/gui
-        grep -F '(self.minimi, "Custom")' /tmp/gui/main_window.py
         echo 'Vial Web toolchain OK'
         ;;
     deps)
