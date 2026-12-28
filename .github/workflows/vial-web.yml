@@ -10,7 +10,7 @@ on:
       - 'patches/**'
       - 'Dockerfile'
       - '*.sh'
-      - '.github/workflows/main.yml'
+      - '.github/workflows/vial-web.yml'
       - '!**/*.md'
   workflow_dispatch:
 
