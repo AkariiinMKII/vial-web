@@ -18,11 +18,17 @@ Left 对应逻辑 LED 0–1，Right 对应逻辑 LED 2–3。Layer 1 和 Layer 2
 
 Preview 或 Save 后，从下次插入 USB 数据线起使用新设置。接线期间仍可用 `OUT_TOG` 手动切换。默认模式切换输出或蓝牙频道后，请重新连接对应设备。受保护操作需要重新解锁。
 
-**Experimental → Independent Vial connection** 默认关闭。选中后点 Preview 或 Save to keyboard，Vial 保持使用当前连接，打字可在 USB 和 CH1–CH3 之间切换。只有一个配置通道。两者不同时矩阵测试不显示按键。重启到 Bootloader 需要 USB 配置连接及物理解锁。OS 检测、自动交换及手动 Toggle 仅作用于当前打字输出。
+**Experimental → Independent Vial connection** 默认关闭。选中后点 Preview 或 Save to keyboard，Vial 保持使用当前连接，打字可在 USB 和 CH1–CH3 之间切换。只有一个配置通道。两者不同时矩阵测试不显示按键。USB 升级要求普通 UF2 固件、打字与配置均为 USB 且已完成 Vial 解锁。OS 检测、自动交换及手动 Toggle 仅作用于当前打字输出。
 
 关闭选项并应用后，Vial 恢复跟随打字通道。如果两个通道不同，请在打字设备上重新连接 Vial。拔掉配置用的 USB 线、断开对应的蓝牙连接或重启也会释放绑定。已保存的开关保留，下次通过当前打字通道成功通信后重新绑定。仅关闭网页不会断开键盘与主机的物理连接。切换打字输出后需重新解锁才能使用 Matrix tester。
 
 选择配置设备时，USB 对应 MiniMi++，蓝牙对应 MiniMi++ CH1–CH3。固件会在 USB 挂起或按键尚未松开时延后移除 USB 接口。请用 Read 核对实际可用的配置连接。
+
+## Firmware Upgrade（实验分支）
+
+两个升级区块均核对实际通道。独立配置开关可以保持开启。通道不同、状态未知或引导布局不支持时禁用对应按钮。接好 USB 后再按提示解锁，松开 Esc 和 Q 再进行 Mod Combo。升级期间保持供电和 Vial 窗口焦点。
+
+普通 UF2 固件可重启到 USB 引导程序并手动复制文件。双槽实验固件只允许已配对、加密、打字和配置一致的蓝牙连接升级。网页端选择本地签名镜像后需要再次授权同一键盘的蓝牙服务。桌面端可准备窗口，传输需配合 SMP 客户端。详见配套 ZMK 实验分支的 `dev/ble-dfu/README.md`。未验证独立恢复前不要刷写。
 
 ## 蓝牙 Vial（实验功能）
 

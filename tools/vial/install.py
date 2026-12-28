@@ -63,25 +63,27 @@ if args.web and "def update_bootloader_action(" not in text:
         self.keyboard_reset_act.setText(label + " (USB required)" if usb_required else label)
         self.keyboard_reset_act.setEnabled(not usb_required)
 
-    def reboot_to_bootloader(self):
+""" + reboot)
+if "from editor.minimi_firmware import FirmwareUpgrade" not in text:
+    for anchor, replacement in [
+        ("from editor.minimi import MiniMi, ModCombos", "from editor.minimi import MiniMi, ModCombos\n"
+         "from editor.minimi_firmware import FirmwareUpgrade\nfrom editor.minimi_protocol import is_minimi"),
+        ("self.minimi = MiniMi(self.combobox_devices)", "self.minimi = MiniMi(self.combobox_devices)\n"
+         "        self.minimi_upgrade = FirmwareUpgrade()"),
+        ('(self.minimi, "Custom"),', '(self.minimi, "Custom"), (self.minimi_upgrade, "Firmware Upgrade"),'),
+        ("self.minimi, self.qmk_settings,", "self.minimi, self.minimi_upgrade, self.qmk_settings,"),
+        ("    def reboot_to_bootloader(self):", """    def reboot_to_bootloader(self):
         device = self.autorefresh.current_device
-        if device and device.desc.get("is_minimi_keyboard"):
-            if device is not self.minimi.device or self.minimi.transport != "USB":
-                return
-            if not Unlocker.unlock(device.keyboard):
-                return
-            if device is not self.autorefresh.current_device or self.minimi.transport != "USB":
-                return
-            device.dev.end_session_on_close = True
-            try:
-                device.keyboard.reset()
-            except RuntimeError:
-                # USB can disappear before the bootloader command is acknowledged.
-                device.dev.close()
-            return
-""")
+        if is_minimi(device):
+            if device is self.minimi_upgrade.device:
+                self.minimi_upgrade.start_usb()
+            return"""),
+    ]:
+        if text.count(anchor) != 1:
+            raise SystemExit("Unsupported Vial firmware editor revision: " + anchor)
+        text = text.replace(anchor, replacement)
 compile(text, str(window), "exec")
-for name in ("minimi", "minimi_protocol", "minimi_panel", "minimi_custom", "minimi_combos"):
+for name in ("minimi", "minimi_protocol", "minimi_panel", "minimi_custom", "minimi_combos", "minimi_firmware"):
     module = Path(__file__).with_name(name + ".py")
     compile(module.read_text(), str(module), "exec")
     shutil.copyfile(module, root / "editor" / module.name)

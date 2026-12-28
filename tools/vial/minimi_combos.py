@@ -176,6 +176,11 @@ class ModCombos(MiniMiPanel):
             reply = self.request("ApplyCombos" if writing else "ReadCombos", payload)
             if reply[7] or (writing and reply[COMBO_FIELDS] != payload[:len(COMBO_DEFAULTS)]):
                 raise ValueError("Combo settings rejected. Read again to check the keyboard.")
+            # Bench firmware reserves D for the physical DFU confirmation.
+            position = KEY_NAMES.index("D")
+            reserved = reply[COMBO_FIELDS.stop] == position
+            for picker in self.key_pickers[2:]:
+                picker.model().item(picker.findData(position)).setEnabled(not reserved)
             self.display(reply[COMBO_FIELDS])
             self.revision = reply[REVISION]
             self.panel.setEnabled(True)

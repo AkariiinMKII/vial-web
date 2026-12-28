@@ -92,6 +92,16 @@ void vialglue_set_device_desc(const char *s) {
     g_device_desc = s;
 }
 
+static PyObject * vialglue_ble_upload(PyObject *self, PyObject *args) {
+    const char *window_id;
+    if (!PyArg_ParseTuple(args, "s", &window_id))
+        return NULL;
+    EM_ASM({
+        postMessage({cmd: "ble_upload", windowId: UTF8ToString($0)});
+    }, window_id);
+    Py_RETURN_NONE;
+}
+
 static PyObject * vialglue_unlock_start(PyObject *self, PyObject *args) {
     const uint8_t *data;
     Py_ssize_t size;
@@ -178,6 +188,7 @@ static PyMethodDef VialglueMethods[] = {
     {"write_device",  vialglue_write_device, METH_VARARGS, ""},
     {"read_device",  vialglue_read_device, METH_VARARGS, ""},
     {"close_device", vialglue_close_device, METH_NOARGS, ""},
+    {"ble_upload", vialglue_ble_upload, METH_VARARGS, ""},
     {"unlock_start",  vialglue_unlock_start, METH_VARARGS, ""},
     {"unlock_status",  vialglue_unlock_status, METH_VARARGS, ""},
     {"unlock_done",  vialglue_unlock_done, METH_VARARGS, ""},

@@ -91,6 +91,15 @@ body {
     </div>
 </div>
 
+<dialog id="ble_dfu" style="max-width: 28em; border: 0; border-radius: 8px">
+    <h3>BLE DFU · MiniMi++</h3>
+    <p><output aria-live="polite"></output></p>
+    <input type="file" accept=".bin" aria-label="Signed MCUboot image">
+    <p><progress value="0" max="1" style="width: 100%"></progress></p>
+    <button disabled>Choose keyboard and upload</button>
+    <button>Close</button>
+</dialog>
+<script src="ble-dfu-@UNIQVER@.js"></script>
 <canvas id="canvas" oncontextmenu="return false;" tabindex="-1"></canvas>
 
 <script>
@@ -135,6 +144,8 @@ body {
             });
         } else if (e.data.cmd == "close_device") {
             closeDevice();
+        } else if (e.data.cmd == "ble_upload") {
+            MiniMiDfu.show(e.data.windowId);
         } else if (e.data.cmd == "unlock_start") {
             var u8 = new Uint8Array(e.data.data);
             var blob = new Blob([u8], {'type': 'image/png'});
@@ -253,6 +264,7 @@ body {
         g_device = devices[0];
         var device_desc = {
             path: "/webhid",
+            web_bluetooth: !!navigator.bluetooth?.requestDevice,
             vendor_id: g_device.vendorId,
             product_id: g_device.productId,
             serial_number: "",
