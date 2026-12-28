@@ -10,25 +10,31 @@ Left 对应逻辑 LED 0–1，Right 对应逻辑 LED 2–3。Layer 1 和 Layer 2
 
 桌面和网页端的 **Mod Combos** 均位于 **Custom** 之前。Custom 每个区块的 **Reset** 从键盘读取出厂默认值，只重置该区块的草稿。其他未保存的编辑保持原样。使用 **Preview** 临时应用或 **Save to keyboard** 保存。Experimental 的 Reset 不执行即时 Toggle。
 
-桌面和网页端使用同一 Vial Custom 标签页，从上到下依次为 Lock indicators、Layer indicators、Connectivity、Power、Experimental。Experimental 中的状态栏在其可见且窗口聚焦时每两秒显示一次当前输出、识别依据和实际键位。设备列表的 USB / BLE 标记与 Connection 显示同一条连接。Unknown 表示证据不足，不能据此判断为 Windows 或 Linux。刷新不会覆盖未应用的编辑。
+桌面和网页端使用同一 Vial Custom 标签页，从上到下依次为 Lock indicators、Layer indicators、Connectivity、Power、Experimental。Experimental 中的状态栏在其可见且窗口聚焦时每两秒显示一次当前输出、识别依据和实际键位。设备列表的 USB / BLE 标记对应 Configuration。Typing output、Detected host 和 Alt / GUI 始终描述打字设备。Unknown 表示证据不足，不能据此判断为 Windows 或 Linux。刷新不会覆盖未应用的编辑。
 
 ## 连接方式
 
-Vial 只接受当前键盘输出通道的请求。**Connectivity → Automatically switch to USB** 默认开启。使用数据线接入 USB 主机后，打字和 Vial 会一起切到 USB。关闭后优先使用已连接的蓝牙设备。只有一个通道可用时，键盘会使用该通道。仅供电的线缆不会触发切换。
+默认情况下，Vial 只接受当前键盘输出通道的请求。**Connectivity → Automatically switch to USB** 默认开启。使用数据线接入 USB 主机后，默认打字和 Vial 一起切到 USB。启用独立 Vial 连接后，只有打字切到 USB，Vial 保持当前连接。关闭自动切换后，打字优先使用已连接的蓝牙设备。只有一个通道可用时，键盘会使用该通道。仅供电的线缆不会触发切换。
 
-Preview 或 Save 后，从下次插入 USB 数据线起使用新设置。接线期间仍可用 `OUT_TOG` 手动切换。更换输出或蓝牙频道后，请在 Vial 中重新连接对应设备，受保护操作需要重新解锁。
+Preview 或 Save 后，从下次插入 USB 数据线起使用新设置。接线期间仍可用 `OUT_TOG` 手动切换。默认模式切换输出或蓝牙频道后，请重新连接对应设备。受保护操作需要重新解锁。
+
+**Experimental → Independent Vial connection** 默认关闭。选中后点 Preview 或 Save to keyboard，Vial 保持使用当前连接，打字可在 USB 和 CH1–CH3 之间切换。只有一个配置通道。两者不同时矩阵测试不显示按键。重启到 Bootloader 需要 USB 配置连接及物理解锁。OS 检测、自动交换及手动 Toggle 仅作用于当前打字输出。
+
+关闭选项并应用后，Vial 恢复跟随打字通道。如果两个通道不同，请在打字设备上重新连接 Vial。拔掉配置用的 USB 线、断开对应的蓝牙连接或重启也会释放绑定。已保存的开关保留，下次通过当前打字通道成功通信后重新绑定。仅关闭网页不会断开键盘与主机的物理连接。切换打字输出后需重新解锁才能使用 Matrix tester。
+
+选择配置设备时，USB 对应 MiniMi++，蓝牙对应 MiniMi++ CH1–CH3。固件会在 USB 挂起或按键尚未松开时延后移除 USB 接口。请用 Read 核对实际可用的配置连接。
 
 ## 蓝牙 Vial（实验功能）
 
 1. 刷入包含 Vial BLE 服务的固件，在键盘上选中这台电脑对应的蓝牙通道，通过系统蓝牙设置配对并连接。
-2. 打开本项目的 Vial 客户端，点击 Refresh，选择 MiniMi++ [BLE]。若要使用有线配置，先在键盘上切换为 USB 输出，再选择 [USB]。
+2. 打开本项目的 Vial 客户端，点击 Refresh，选择 MiniMi++ [BLE]。若要改用有线配置，先关闭独立配置连接并应用，再切换到 USB 输出，选择 [USB]。
 3. 先用 Read 核实配置，再用 Preview 临时测试。保存、改键和其他 Vial 功能与 USB 操作同一份键盘配置。固件更新仍走 USB。
 
-固件通过第二个 HID 服务传输 32 字节报告，要求已绑定的加密连接、当前蓝牙通道、已启用输入通知和至少 35 字节的 ATT MTU。切换通道会结束解锁会话。切换蓝牙通道前请结束编辑。该方案依赖系统将第二个 HID 服务暴露为 Raw HID，客户端不会自行扫描 GATT。若旧配对缓存了服务表，可先断开并重连，仍无法发现时再考虑仅重新配对该通道。系统未提供 Raw HID 接口时仍可通过 USB 配置。
+固件通过第二个 HID 服务传输 32 字节报告，要求已绑定的加密连接、获准配置的蓝牙通道、已启用输入通知和至少 35 字节的 ATT MTU。切换通道会结束解锁会话。该方案依赖系统将第二个 HID 服务暴露为 Raw HID，客户端不会自行扫描 GATT。若旧配对缓存了服务表，可先断开并重连，仍无法发现时再考虑仅重新配对该通道。系统未提供 Raw HID 接口时仍可通过 USB 配置。
 
 ## 浏览器
 
-完整的 Vial Web 在构建时自动集成 Custom 标签页。打开构建后的站点，选择 Start Vial 并连接 MiniMi++。浏览器使用 WebHID，设备需向操作系统暴露 Raw HID 接口。浏览器授权框使用系统提供的名称。USB 为 `MiniMi++`，蓝牙为 `MiniMi++ CH1` 至 `MiniMi++ CH3`，主机可能缓存先前的名称。三个频道均可通过默认键位直接选择，也可用 BT next 和 BT prev 循环切换。已连接的主机可保持在线，只有当前输出通道可收发按键配置。连接后，Vial Web 根据 VID、PID 和 Vial UID 识别设备。只有设备下拉框会在 AkaTech MiniMi++ 后附加 [USB] 或 [BLE]。频道编号不改变 Vial 产品名或按键输出通道。
+完整的 Vial Web 在构建时自动集成 Custom 标签页。打开构建后的站点，选择 Start Vial 并连接 MiniMi++。浏览器使用 WebHID，设备需向操作系统暴露 Raw HID 接口。浏览器授权框使用系统提供的名称。USB 为 `MiniMi++`，蓝牙为 `MiniMi++ CH1` 至 `MiniMi++ CH3`，主机可能缓存先前的名称。三个频道均可通过默认键位直接选择，也可用 BT next 和 BT prev 循环切换。已连接的主机可保持在线，只有当前配置通道可收发按键配置。连接后，Vial Web 根据 VID、PID 和 Vial UID 识别设备。只有设备下拉框会在 AkaTech MiniMi++ 后附加 [USB] 或 [BLE]。频道编号不改变 Vial 产品名或按键输出通道。
 
 - `Read`获取当前生效的设置，包括临时应用的值。
 - `Load defaults`只更新表单。
@@ -59,7 +65,7 @@ Experimental 的 **Alt / GUI** 显示键盘当前打字端实际使用的映射�
 
 改变 Auto-swap 并执行 Preview 或 Save 后，开启会按当前主机判断，关闭会恢复一次原映射。关闭后手动选择在本次开机内跨连接和频道生效，直到再次手动调整、启用 Auto-swap 或重启。
 
-Experimental 中两个开关默认开启，彼此独立。Auto-disable 只在识别到 Apple 主机时隐藏锁定提示，层指示和背景灯效保持可用。Show lock indicators 是全局开关。USB 系统分类基于枚举特征，部分游戏机也可能显示 Linux 类。
+Experimental 中的 Auto-swap 和 Auto-disable 默认开启，Independent Vial connection 默认关闭，三个开关可分别设置。Auto-disable 只在识别到 Apple 主机时隐藏锁定提示，层指示和背景灯效保持可用。Show lock indicators 是全局开关。USB 系统分类基于枚举特征，部分游戏机也可能显示 Linux 类。
 
 背景灯效在 Vial 的 Lighting → Underglow Effect 中设置。支持 All Off 和标准列表的 1–36 号模式，包括呼吸、彩虹、贪吃蛇、往返、圣诞、渐变、RGB 测试和交替。数字后缀区分速度、方向或色相跨度。按逻辑 LED 顺序渲染，层和锁定指示优先显示。关闭背景灯效会保留上次选择，方便用 RGB 开关键恢复。USB 输出挂起时熄灭灯带，蓝牙输出不受 USB 挂起影响。
 
@@ -136,19 +142,22 @@ Vial 鼠标键支持移动、五个按键、双向滚轮和按住调速（0.5、
 
 ## 固件接口
 
-自定义页面通过 32 字节 Vial Raw HID 报告通信。所有动作共用有可写响应缓冲区的 0x08 命令。
+以下为 Custom 页的 32 字节 Vial Raw HID 报告格式。所有动作共用有可写响应缓冲区的 0x08 命令。
 
 | 字节 | 内容 |
 | --- | --- |
-| 0–4 | `08 00 4D 50 06` |
+| 0–4 | `08 00 4D 50 07` |
 | 5–6 | 动作（0 读取、1 默认值、2 预览、3 保存、4 切换 Alt/GUI，字节 8 为目标通道）和请求序号 |
 | 7 | 请求为 0xFF，响应为 0 成功、1 参数错误、2 版本冲突、3 闪存写入失败、4 输出已变更 |
 | 8–13 | Left、Right 各自的锁定掩码、关闭颜色、开启颜色 |
 | 14–16 | Layer 1–3 颜色 |
 | 17–20 | 提示时长（100 ms）、持续显示、隐藏提示、自动交换 Alt/GUI |
 | 21–22 | Apple 主机自动禁用锁定提示、深睡设置（低 7 位为分钟数 5、10、15、20、30、60，最高位为 1 时停用自动深睡） |
-| 23 | 自动切换到 USB（0 关、1 开） |
-| 24–27 | 状态格式 3、连接（0 USB，1–5 蓝牙频道）、主机（0 未知、1 Apple USB、2 Apple 型号、3 ANCS、4 Windows、5 Linux 类、6 识别中、7 未连接）、映射（位 0 为已交换，位 1 为等待松键） |
+| 23 | 连接选项（位 0 自动切换到 USB，位 1 独立 Vial 连接，默认值 0x01） |
+| 24 | Idle 时间（低 7 位为秒数，121、122、123 分别代表 3、5、10 分钟，最高位为 1 时停用） |
+| 25 | 打字输出（0 USB，1–3 蓝牙频道） |
+| 26 | 打字主机（0 未知、1 Apple USB、2 Apple 型号、3 ANCS、4 Windows、5 Linux 类、6 识别中、7 未连接） |
+| 27 | 位 0 为已交换，位 1 为等待松键，位 2–4 为固定的配置连接（0 跟随打字、1 USB、2–4 蓝牙 CH1–CH3） |
 | 28–31 | 小端 32 位配置版本号 |
 
 预览和保存必须带上最近一次主动读取或成功写入返回的版本号。后台状态轮询和载入默认值不更新表单版本。冲突后重新读取再编辑。未处理的请求会保留 0xFF，不能视为保存成功。

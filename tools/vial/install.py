@@ -39,7 +39,7 @@ if not args.web and "MiniMi++ connection unavailable" not in text:
             self.rebuild()
             self.refresh_tabs()
             QMessageBox.warning(self, "MiniMi++ connection unavailable",
-                                "Select the active USB or Bluetooth output on the keyboard, "
+                                "Check the USB or Bluetooth connection used for Vial, "
                                 "then click Refresh and choose the matching device.")
             return
 """ + anchor)

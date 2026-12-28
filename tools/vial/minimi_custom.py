@@ -6,7 +6,9 @@ from PyQt5.QtWidgets import (
     QVBoxLayout,
 )
 from editor.minimi_panel import MiniMiPanel, caption, indicator_grid, note
-from editor.minimi_protocol import HOST, OPTIONS, REVISION, SECTION_FIELDS, TIMEOUT_DISABLED, write_payload
+from editor.minimi_protocol import (
+    AUTO_USB, HOST, INDEPENDENT_VIAL, OPTIONS, REVISION, TIMEOUT_DISABLED, reset_section, write_payload,
+)
 
 LOCKS = [(0, "Disabled"), (1, "Num Lock"), (2, "Caps Lock"), (4, "Scroll Lock"),
          (8, "Compose"), (16, "Kana")]
@@ -123,8 +125,8 @@ class MiniMi(MiniMiPanel):
         layout = QVBoxLayout(connectivity)
         self.auto_switch_to_usb = QCheckBox("Automatically switch to USB")
         layout.addLayout(first_row(connectivity, self.auto_switch_to_usb))
-        layout.addWidget(note("When you plug in a USB data cable, typing and Vial switch to USB together. "
-                              "Turn this off to stay on Bluetooth when connected."))
+        self.usb_note = note("")
+        layout.addWidget(self.usb_note)
 
         power = self.section("Power")
         grid = QGridLayout(power)
@@ -164,6 +166,16 @@ class MiniMi(MiniMiPanel):
         self.hide_locks_on_apple = QCheckBox("Auto-disable lock indicators on Apple devices")
         layout.addLayout(first_row(experimental, self.auto_swap))
         layout.addWidget(self.hide_locks_on_apple)
+        self.independent_vial = QCheckBox("Independent Vial connection")
+        layout.addWidget(self.independent_vial)
+        layout.addWidget(note("By default, Vial follows the typing output. Enable this to keep Vial on the current connection."))
+        self.connection_note = note(
+            "To move Vial, turn this off and apply, or disconnect the configuration device. "
+            "Then reconnect Vial on the typing device.\n"
+            "Matrix tester only shows key presses when both connections match. Unlock again after switching outputs.")
+        layout.addWidget(self.connection_note)
+        self.independent_vial.toggled.connect(self.update_connection_notes)
+        self.update_connection_notes()
         layout.setSpacing(8)
         divider = QFrame()
         divider.setFrameShape(QFrame.HLine)
@@ -173,13 +185,15 @@ class MiniMi(MiniMiPanel):
         summary = QGridLayout()
         summary.setHorizontalSpacing(8)
         summary.setVerticalSpacing(4)
-        self.output, self.host, self.mapping = QLabel(), QLabel(), QLabel()
+        self.configuration, self.output = QLabel(), QLabel()
+        self.host, self.mapping = QLabel(), QLabel()
         mapping_row = QHBoxLayout()
         mapping_row.setSpacing(4)
         for col, (title, value) in enumerate([
-            ("Connection", self.output), ("Detected host", self.host), ("Alt / GUI", self.mapping)
+            ("Configuration", self.configuration), ("Typing output", self.output),
+            ("Detected host", self.host), ("Alt / GUI", self.mapping)
         ]):
-            summary.setColumnStretch(col, (3, 4, 3)[col])
+            summary.setColumnStretch(col, (3, 3, 4, 3)[col])
             summary.addWidget(caption(title), 0, col)
             font = value.font()
             font.setBold(True)
@@ -198,11 +212,10 @@ class MiniMi(MiniMiPanel):
         mapping_row.addWidget(self.toggle_swap)
         mapping_row.addStretch()
         self.host_error = note("Host detection unavailable")
-        summary.addWidget(self.host_error, 2, 0, 1, 3)
+        summary.addWidget(self.host_error, 2, 0, 1, 4)
         layout.addLayout(summary)
-        hint = caption("With Auto-swap on, switching outputs or reconnecting resets manual changes. "
-                       "With it off, manual changes carry across outputs until restart. "
-                       "Bluetooth detection is experimental.")
+        hint = caption("Host detection and Alt/GUI follow the typing output. With Auto-swap on, switching "
+                       "outputs or reconnecting resets manual changes. Bluetooth detection is experimental.")
         hint.setWordWrap(True)
         layout.addWidget(hint)
         self.host_timer = QTimer(experimental)
@@ -228,13 +241,22 @@ class MiniMi(MiniMiPanel):
         for picker in (*self.indicators, self.idle_interval, self.deep_sleep_interval):
             picker.currentIndexChanged.connect(self.changed)
         for toggle in (self.show_locks, self.hold_locks_on_layer, self.auto_swap, self.hide_locks_on_apple,
-                       self.idle_enabled, self.deep_sleep_enabled, self.auto_switch_to_usb):
+                       self.idle_enabled, self.deep_sleep_enabled, self.auto_switch_to_usb, self.independent_vial):
             toggle.toggled.connect(self.changed)
         self.lock_timeout.valueChanged.connect(self.changed)
 
     def show_lock_timeout(self, ticks):
         self.lock_timeout_label.setText(f"{ticks * 100} ms")
         self.lock_timeout.setAccessibleDescription(self.lock_timeout_label.text())
+
+    def update_connection_notes(self):
+        independent = self.independent_vial.isChecked()
+        self.connection_note.setVisible(independent)
+        self.usb_note.setText(
+            ("Plugging in a USB data cable switches typing to USB. Vial stays on its current connection. "
+             if independent else "Plugging in a USB data cable switches both typing and Vial to USB. ")
+            + "Turn this off to keep typing over Bluetooth when connected."
+        )
 
     def update_controls(self):
         enabled = self.show_locks.isChecked()
@@ -289,20 +311,22 @@ class MiniMi(MiniMiPanel):
             not self.show_locks.isChecked(),
             self.auto_swap.isChecked(), self.hide_locks_on_apple.isChecked(),
             timer(self.deep_sleep_enabled, self.deep_sleep_interval),
-            self.auto_switch_to_usb.isChecked(),
+            (AUTO_USB if self.auto_switch_to_usb.isChecked() else 0)
+            | (INDEPENDENT_VIAL if self.independent_vial.isChecked() else 0),
             timer(self.idle_enabled, self.idle_interval),
         ))
 
     def display(self, values):
         indicator_values, settings = values[:9], values[9:]
         (lock_timeout_ticks, hold_locks_on_layer, hide_locks, auto_swap, hide_locks_on_apple,
-         deep_sleep_setting, auto_switch_to_usb, idle_setting) = settings
+         deep_sleep_setting, connection_flags, idle_setting) = settings
         indices = [field.findData(value) for field, value in zip(self.indicators, indicator_values)]
         idle_index = self.idle_interval.findData(idle_setting & ~TIMEOUT_DISABLED)
         deep_sleep_index = self.deep_sleep_interval.findData(deep_sleep_setting & ~TIMEOUT_DISABLED)
         if (len(indicator_values) != len(self.indicators) or -1 in indices or min(deep_sleep_index, idle_index) < 0
                 or not self.lock_timeout.minimum() <= lock_timeout_ticks <= self.lock_timeout.maximum()
-                or max(hold_locks_on_layer, hide_locks, auto_swap, hide_locks_on_apple, auto_switch_to_usb) > 1):
+                or max(hold_locks_on_layer, hide_locks, auto_swap, hide_locks_on_apple) > 1
+                or connection_flags & ~(AUTO_USB | INDEPENDENT_VIAL)):
             raise ValueError("Invalid settings received. Check the keyboard firmware.")
         self.loading = True
         try:
@@ -313,7 +337,8 @@ class MiniMi(MiniMiPanel):
             self.show_locks.setChecked(not hide_locks)
             self.auto_swap.setChecked(bool(auto_swap))
             self.hide_locks_on_apple.setChecked(bool(hide_locks_on_apple))
-            self.auto_switch_to_usb.setChecked(bool(auto_switch_to_usb))
+            self.auto_switch_to_usb.setChecked(bool(connection_flags & AUTO_USB))
+            self.independent_vial.setChecked(bool(connection_flags & INDEPENDENT_VIAL))
             self.idle_enabled.setChecked(not (idle_setting & TIMEOUT_DISABLED))
             self.idle_interval.setCurrentIndex(idle_index)
             self.deep_sleep_enabled.setChecked(not (deep_sleep_setting & TIMEOUT_DISABLED))
@@ -338,8 +363,9 @@ class MiniMi(MiniMiPanel):
             self.exchange("Status")
 
     def clear_host(self, message="Host detection unavailable"):
-        for value in (self.output, self.host, self.mapping):
+        for value in (self.configuration, self.output, self.host, self.mapping):
             value.setText("—")
+        self.separate_channels = False
         self.swap_channel = None
         self.toggle_swap.setEnabled(False)
         self.host_error.setText(message)
@@ -348,10 +374,14 @@ class MiniMi(MiniMiPanel):
     def show_host(self, data):
         hosts = ("Unknown", "Apple (USB signature)", "Apple (device model)",
                  "Apple (ANCS)", "Windows (USB)", "Linux-like (USB)", "Detecting…", "Disconnected")
-        if len(data) != 3 or data[1] >= len(hosts) or data[2] > 3:
+        if len(data) != 3 or data[0] > 3 or data[1] >= len(hosts) or data[2] >> 2 > 4:
             self.clear_host("Host detection unavailable. Check the keyboard firmware.")
             return
         channel, host, flags = data
+        pin = flags >> 2
+        configuration = pin - 1 if pin else channel
+        self.separate_channels = configuration != channel
+        self.configuration.setText(f"Bluetooth CH{configuration}" if configuration else "USB")
         swapped = bool(flags & 1)
         pending = bool(flags & 2)
         self.swap_channel = channel if host != 7 and not pending else None
@@ -360,7 +390,7 @@ class MiniMi(MiniMiPanel):
         if pending:
             self.host_error.setText("Release Alt and GUI to finish switching.")
         self.output.setText(f"Bluetooth CH{channel}" if channel else "USB")
-        self.set_transport("BLE" if channel else "USB")
+        self.set_transport("BLE" if configuration else "USB")
         if self.device_list is not None and self.device_list.currentIndex() >= 0:
             title = self.dropdown_title(self.device, self.transport)
             if self.device_list.currentText() != title:
@@ -394,15 +424,21 @@ class MiniMi(MiniMiPanel):
                 return
             values = reply[OPTIONS]
             if section is not None:
-                draft = bytearray(self.encode())
-                for index in SECTION_FIELDS[section]:
-                    draft[index] = values[index]
-                self.display(draft)
+                self.display(reset_section(self.encode(), values, section))
                 self.status.setText(f"{section} reset to defaults. Preview or save to apply.")
                 return
             self.display(values)
             if action != "Defaults":
                 self.revision = reply[REVISION]
+            if writing and not self.independent_vial.isChecked() and self.separate_channels:
+                target = self.output.text()
+                self.set_transport("unknown")
+                self.clear_host(f"Vial now follows {target}. Reconnect to continue.")
+                self.status.setText(f"Settings applied. Reconnect Vial on {target}.")
+                self.panel.setEnabled(False)
+                self.buttons["Preview"].setEnabled(False)
+                self.buttons["Save"].setEnabled(False)
+                return
             self.status.setText({
                 "Read": "Settings loaded from the keyboard.",
                 "Defaults": "Defaults loaded. Preview or save to update the keyboard.",
@@ -410,6 +446,7 @@ class MiniMi(MiniMiPanel):
                 "Save": "Saved to keyboard. These settings will persist after restart.",
             }[action])
         except (RuntimeError, OSError, ValueError, TypeError) as error:
-            self.clear_host("Check the keyboard output and reconnect Vial on the same connection.")
+            self.set_transport("unknown")
+            self.clear_host("Check the Vial connection and reconnect to the configuration device.")
             if action != "Status":
                 self.status.setText(str(error))
