@@ -11,7 +11,7 @@ rm -rf build/*
 pushd build
 
 VIAL_VER=$(cd ../../vial-gui/ && git rev-parse HEAD)
-WEB_VER=$(git -C ../.. rev-parse HEAD)
+WEB_VER=${VIAL_WEB_REVISION:-$(git -C ../.. rev-parse HEAD)}
 VIA_STACK_VER=$(cd ../../via-keymap-precompiled/ && git rev-parse HEAD)
 UNIQVER=$(echo ${VIAL_VER} ${WEB_VER} ${VIA_STACK_VER} | sha256sum | awk '{print $1}')
 

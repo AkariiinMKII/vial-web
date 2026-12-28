@@ -3,6 +3,15 @@ name: Vial Web CI and CD
 on:
   push:
     branches: [main]
+    paths:
+      - 'src/**'
+      - 'tools/vial/**'
+      - 'tools/package.py'
+      - 'patches/**'
+      - 'Dockerfile'
+      - '*.sh'
+      - '.github/workflows/main.yml'
+      - '!**/*.md'
   workflow_dispatch:
 
 permissions:
