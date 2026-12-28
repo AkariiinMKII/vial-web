@@ -8,13 +8,18 @@ and [firmware with MP v7](https://github.com/AkariiinMKII/zmk-minimi_pp).
 Custom contains Lock indicators, Layer indicators, Connectivity, Power and Experimental.
 Each Reset restores only its section in the form. Preview or save to apply.
 Power controls idle mode and deep sleep independently.
-Vial uses the active keyboard output. Reconnect to the matching device after switching outputs.
+By default, Vial follows the typing output. Enable Independent Vial connection
+under Experimental to keep configuring over the current link while typing elsewhere.
 
 The desktop launcher and WebAssembly build share the editor and pinned Vial GUI
 revision in [tools/vial](tools/vial/README.md). The web build patches its staged
 Python files only. The desktop launcher uses a separate local checkout.
 
 ## Docker development environment
+
+Run the commands from the Vial Web root, either in a standalone checkout or
+inside a Git submodule. The Docker helper passes the checked-out Vial Web commit
+to the container so the asset version does not depend on the parent repository.
 
 Use Docker Desktop with Linux containers. The pinned Emscripten 3.1.10 image
 is AMD64 only. The helper explicitly uses `linux/amd64` even on Apple Silicon.

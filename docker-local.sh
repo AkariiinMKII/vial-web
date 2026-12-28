@@ -10,22 +10,28 @@ case "${1:-check}" in
   check|deps|build) ;;
   *) echo "Usage: $0 [image|check|deps|build]" >&2; exit 2 ;;
 esac
+# A submodule's Git directory lives outside the Docker bind mount.
+revision=$(git rev-parse --verify HEAD)
 mounts=()
 if [[ ${1:-check} == build ]]; then
     mkdir -p src/build
     mounts+=(-v "$PWD/src/build:/output")
 fi
 docker run -i --rm --platform "$platform" \
+    -e VIAL_WEB_REVISION="$revision" \
     -v "$PWD:/project:ro" \
     -v vial-web-amd64-3110:/work \
     -v vial-web-emsdk-3110:/emsdk/upstream/emscripten/cache \
     "${mounts[@]}" "$image" bash -e -s -- "${1:-check}" <<'LINUX'
 test "$(dpkg --print-architecture)" = amd64
-for name in .git tools patches vial-gui via-keymap-precompiled version.sh sources; do
+# Older build volumes linked Git metadata that can point outside /project.
+if [[ $(readlink /work/.git) == /project/.git ]]; then
+    unlink /work/.git
+fi
+for name in tools patches vial-gui via-keymap-precompiled version.sh sources; do
     ln -sfn "/project/$name" "/work/$name"
 done
 ln -sfn /emsdk /work/emsdk
-git config --global --add safe.directory /work
 git config --global --add safe.directory /project/vial-gui
 git config --global --add safe.directory /project/via-keymap-precompiled
 test "$(git -C vial-gui rev-parse HEAD)" = "$(cat tools/vial/revision.txt)"
@@ -43,7 +49,7 @@ $PYQT5_HASH  PyQt5-$PYQT5_VER.tar.gz" | sha256sum -c -
 case "$1" in
     check)
         source ./emsdk/emsdk_env.sh
-        git rev-parse HEAD
+        echo "Vial Web revision: $VIAL_WEB_REVISION"
         git -C via-keymap-precompiled rev-parse HEAD
         emcc --version | head -1
         embuilder build zlib bzip2 freetype libpng
