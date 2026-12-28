@@ -125,8 +125,8 @@ class MiniMi(MiniMiPanel):
         layout = QVBoxLayout(connectivity)
         self.auto_switch_to_usb = QCheckBox("Automatically switch to USB")
         layout.addLayout(first_row(connectivity, self.auto_switch_to_usb))
-        layout.addWidget(note("When you plug in a USB data cable, typing and Vial switch to USB together. "
-                              "Turn this off to stay on Bluetooth when connected."))
+        self.usb_note = note("")
+        layout.addWidget(self.usb_note)
 
         power = self.section("Power")
         grid = QGridLayout(power)
@@ -174,6 +174,8 @@ class MiniMi(MiniMiPanel):
             "Then reconnect Vial on the typing device.\n"
             "Matrix tester only shows key presses when both connections match. Unlock again after switching outputs.")
         layout.addWidget(self.connection_note)
+        self.independent_vial.toggled.connect(self.update_connection_notes)
+        self.update_connection_notes()
         layout.setSpacing(8)
         divider = QFrame()
         divider.setFrameShape(QFrame.HLine)
@@ -247,8 +249,16 @@ class MiniMi(MiniMiPanel):
         self.lock_timeout_label.setText(f"{ticks * 100} ms")
         self.lock_timeout.setAccessibleDescription(self.lock_timeout_label.text())
 
+    def update_connection_notes(self):
+        independent = self.independent_vial.isChecked()
+        self.connection_note.setVisible(independent)
+        self.usb_note.setText(
+            ("Plugging in a USB data cable switches typing to USB. Vial stays on its current connection. "
+             if independent else "Plugging in a USB data cable switches both typing and Vial to USB. ")
+            + "Turn this off to keep typing over Bluetooth when connected."
+        )
+
     def update_controls(self):
-        self.connection_note.setVisible(self.independent_vial.isChecked())
         enabled = self.show_locks.isChecked()
         self.hide_locks_on_apple.setEnabled(enabled)
         active = False

@@ -14,7 +14,7 @@ Left 对应逻辑 LED 0–1，Right 对应逻辑 LED 2–3。Layer 1 和 Layer 2
 
 ## 连接方式
 
-默认情况下，Vial 只接受当前键盘输出通道的请求。**Connectivity → Automatically switch to USB** 默认开启。使用数据线接入 USB 主机后，打字和 Vial 会一起切到 USB。关闭后优先使用已连接的蓝牙设备。只有一个通道可用时，键盘会使用该通道。仅供电的线缆不会触发切换。
+默认情况下，Vial 只接受当前键盘输出通道的请求。**Connectivity → Automatically switch to USB** 默认开启。使用数据线接入 USB 主机后，默认打字和 Vial 一起切到 USB。启用独立 Vial 连接后，只有打字切到 USB，Vial 保持当前连接。关闭自动切换后，打字优先使用已连接的蓝牙设备。只有一个通道可用时，键盘会使用该通道。仅供电的线缆不会触发切换。
 
 Preview 或 Save 后，从下次插入 USB 数据线起使用新设置。接线期间仍可用 `OUT_TOG` 手动切换。默认模式切换输出或蓝牙频道后，请重新连接对应设备。受保护操作需要重新解锁。
 
