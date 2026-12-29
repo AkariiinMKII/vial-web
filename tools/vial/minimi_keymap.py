@@ -1,81 +1,144 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
-from PyQt5.QtCore import Qt
+from functools import lru_cache
+
+from PyQt5.QtCore import QSize, Qt
 from PyQt5.QtGui import QColor, QIcon, QPainter, QPixmap
-from PyQt5.QtWidgets import QToolButton
+from PyQt5.QtWidgets import QHBoxLayout, QLabel, QToolButton, QWidget
 
 from editor.keymap_editor import KeymapEditor
-from editor.minimi_protocol import is_minimi
+from editor.minimi_protocol import (
+    ALT_GUI_LEFT, ALT_GUI_RIGHT, CTRL_GUI_LEFT, CTRL_GUI_RIGHT,
+    CTRL_CAPS, GRAVE_ESC, BACKSLASH_BACKSPACE, is_minimi, swap_usages,
+)
 from keycodes.keycodes import Keycode
 from util import KeycodeDisplay
 
 
-def output_label(code):
-    """Decode MiniMi++ Vial v6 bindings without modifying the saved keycode."""
-    raw = Keycode.deserialize(code)
-    # Space Cadet uses dedicated keycodes for Alt holds with shifted taps.
-    if raw == 0x7c1c:  # KC_LAPO
-        return "LGui/("
-    if raw == 0x7c1d:  # KC_RAPC
-        return "RGui/)"
-    if 0x52A0 <= raw < 0x52C0:  # One-shot modifier
-        return modifier_label(raw & 31) if uses_alt_gui(raw) else None
+# Compound bindings use Vial's expression parser. Cache just the numeric code
+# for this keyboard, so layout or language changes always get fresh legends.
+decode_binding = lru_cache(maxsize=256)(Keycode.deserialize)
+
+
+def usage_label(usage):
+    if usage == 0x39:
+        return "Caps"
+    return KeycodeDisplay.get_label(Keycode.serialize(usage)).split("\n")[-1]
+
+
+def modifier_label(mods, mapping):
+    """QMK packs four modifiers and a common side into five bits."""
+    base = 0xe4 if mods & 16 else 0xe0
+    mask = 0
+    labels = []
+    affected = False
+    for i in range(4):
+        if not mods & (1 << i):
+            continue
+        usage = base + i
+        output = mapping.get(usage, usage)
+        affected |= usage != output
+        if output == 0x39:  # Left Ctrl can become a regular key.
+            labels.append("Caps")
+        else:
+            mask |= 1 << (output - base)
+    if mask:
+        side = "R" if base == 0xe4 else "L"
+        name = {1: "Ctrl", 2: "Shift", 4: "Alt", 8: "Gui"}.get(mask)
+        labels.append(side + (name or "".join(c for i, c in enumerate("CSAG") if mask & (1 << i))))
+    return "+".join(labels), affected
+
+
+def output_label(code, mapping):
+    """Preview the applied HID permutation without editing the saved binding."""
+    raw = decode_binding(code)
+    if raw in (0x7c1c, 0x7c1d):  # Space Cadet Alt holds, shifted number taps
+        hold, tap = (0xe2, "(") if raw == 0x7c1c else (0xe6, ")")
+        return f"{usage_label(mapping[hold])}/{tap}" if hold in mapping else None
+    if 0x52a0 <= raw < 0x52c0:  # One-shot modifier
+        label, affected = modifier_label(raw & 31, mapping)
+        return label if affected else None
     if not 0 <= raw < 0x5000:
         return None
 
     tap = raw & 0xff
-    mods = (raw >> 8) & 31
-    tap_changes = tap in (0xe2, 0xe3, 0xe6, 0xe7)
-    if not tap_changes and not (raw < 0x4000 and uses_alt_gui(mods)):
-        return None
-    if tap_changes:
-        tap ^= 1  # Left and right Alt/GUI usages are adjacent.
-    label = KeycodeDisplay.get_label(Keycode.serialize(tap)).split("\n")[-1]
     if raw < 0x100 or raw >= 0x4000:  # Basic or layer-tap
-        return label
-    modifier = modifier_label(mods)
+        return usage_label(mapping[tap]) if tap in mapping else None
+    modifier, affected = modifier_label((raw >> 8) & 31, mapping)
+    if not affected and tap not in mapping:
+        return None
+    label = usage_label(mapping.get(tap, tap))
     if not label:
         return modifier
-    if raw >= 0x2000:  # Mod-tap, hold first
-        return f"{modifier}/{label}"
-    return f"{modifier}+{label}"
+    return modifier + ("/" if raw >= 0x2000 else "+") + label
 
 
-def uses_alt_gui(mods):
-    return bool(mods & 0x0c)
+# Left and right share the same state for swaps without a side.
+LAMP_SIZE = QSize(28, 14)
+INDICATORS = (
+    ("Alt / GUI", "Alt and GUI", (ALT_GUI_LEFT, ALT_GUI_RIGHT)),
+    ("Ctrl / GUI", "Control and GUI", (CTRL_GUI_LEFT, CTRL_GUI_RIGHT)),
+    ("Ctrl / Caps", "Left Control and Caps Lock", (CTRL_CAPS,)),
+    ("Grv / Esc", "Grave and Escape", (GRAVE_ESC,)),
+    ("Bsls / Bksp", "Backslash and Backspace", (BACKSLASH_BACKSPACE,)),
+)
 
 
-def modifier_label(mods):
-    # QMK uses bit 4 for the side. Alt and GUI are bits 2 and 3.
-    # Both bits set still participate, even though the resulting chord is identical.
-    mods = (mods & ~0x0c) | ((mods & 4) << 1) | ((mods & 8) >> 1)
-    side = "R" if mods & 16 else "L"
-    mask = mods & 15
-    names = {1: "Ctrl", 2: "Shift", 4: "Alt", 8: "Gui"}
-    return side + (names.get(mask) or "".join(c for i, c in enumerate("CSAG") if mask & (1 << i)))
+def lamp_icon(left, right):
+    pixmap = QPixmap(LAMP_SIZE * 2)
+    pixmap.setDevicePixelRatio(2)
+    pixmap.fill(Qt.transparent)
+    painter = QPainter(pixmap)
+    painter.setRenderHint(QPainter.Antialiasing)
+    for i, state in enumerate((left, right)):
+        color = {"Swapped": "#14a879", "Pending": "#d99519"}.get(state, "#89939e")
+        painter.setPen(QColor(color))
+        painter.setBrush(Qt.NoBrush if state == "Unavailable" else QColor(color))
+        painter.drawEllipse(2 + 14 * i, 2, 10, 10)
+    painter.end()
+    return QIcon(pixmap)
 
 
 class MiniMiKeymap(KeymapEditor):
     def __init__(self, layout_editor):
         super().__init__(layout_editor)
-        self.swapped = None
-        self.indicator = QToolButton()
-        self.indicator.setAutoRaise(True)
-        self.indicator.setToolButtonStyle(Qt.ToolButtonTextBesideIcon)
-        self.indicator.setToolTip("Click to refresh the typing output. Highlighted labels show the applied mapping.")
+        self.mapping = {}
+        self.status = None
+        self.indicator = QWidget()
+        row = QHBoxLayout(self.indicator)
+        row.setContentsMargins(0, 0, 0, 0)
+        row.setSpacing(4)
+        heading = QLabel("Swap")
+        heading.setToolTip("Green means swapped. Gray means unswapped.\n"
+                           "Amber means waiting for key release. Hollow means unavailable.")
+        row.addWidget(heading)
+        row.addSpacing(12)
+        self.lamps = []
+        for label, _, _ in INDICATORS:
+            button = QToolButton()
+            button.setAutoRaise(True)
+            button.setToolButtonStyle(Qt.ToolButtonTextBesideIcon)
+            button.setIconSize(LAMP_SIZE)
+            button.setText(label)
+            row.addWidget(button)
+            self.lamps.append(button)
         self.indicator.hide()
         self.container.parentWidget().layout().insertWidget(1, self.indicator, 0, Qt.AlignLeft)
 
     def bind_status(self, custom):
         self.custom = custom
-        self.indicator.clicked.connect(custom.watch_host)
+        for button in self.lamps:
+            button.clicked.connect(custom.watch_host)
         custom.mapping_changed.connect(self.show_mapping)
 
     def rebuild(self, device):
-        self.swapped = None
+        decode_binding.cache_clear()
+        self.mapping = {}
+        self.status = None
         self.indicator.setVisible(is_minimi(device))
         if self.device is not device and self.custom.keymap_view is self.indicator:
             self.custom.set_keymap_view(None)
         super().rebuild(device)
+        self.show_mapping(None, 0)
 
     def activate(self):
         if is_minimi(self.device):
@@ -85,34 +148,49 @@ class MiniMiKeymap(KeymapEditor):
         if is_minimi(self.device):
             self.custom.set_keymap_view(None)
 
-    def show_mapping(self, swapped, pending):
-        if not is_minimi(self.device):
+    def show_mapping(self, applied, pending):
+        if not is_minimi(self.device) or self.status == (applied, pending):
             return
-        label = {None: "Unavailable", True: "Swapped", False: "Unswapped"}[swapped]
-        color = "#d99519" if pending else "#14a879" if swapped else "#89939e"
-        text = "Alt / GUI   " + label + (" · Release Alt and GUI" if pending else "")
-        if self.indicator.text() != text:
-            dot = QPixmap(32, 32)
-            dot.setDevicePixelRatio(2)
-            dot.fill(Qt.transparent)
-            painter = QPainter(dot)
-            painter.setRenderHint(QPainter.Antialiasing)
-            painter.setPen(Qt.NoPen)
-            painter.setBrush(QColor(color))
-            painter.drawEllipse(3, 3, 10, 10)
-            painter.end()
-            self.indicator.setIcon(QIcon(dot))
-            self.indicator.setText(text)
-        if swapped != self.swapped:
-            self.swapped = swapped
-            self.refresh_layer_display()
+        previous = self.status[0] if self.status else None
+        self.status = applied, pending
+        for button, (_, name, bits) in zip(self.lamps, INDICATORS):
+            states = ["Unavailable" if applied is None else "Pending" if pending & bit
+                      else "Swapped" if applied & bit else "Unswapped" for bit in bits]
+            detail = f"Left: {states[0]} · Right: {states[1]}" if len(bits) == 2 else states[0]
+            tooltip = f"{name}\n{detail}"
+            if "Pending" in states:
+                tooltip += "\nRelease the affected keys to apply the swap."
+            button.setAccessibleName(f"{name}. {detail}")
+            button.setToolTip(tooltip + "\nClick to refresh.")
+            button.setIcon(lamp_icon(states[0], states[-1]))
+        if previous != applied:
+            self.mapping = swap_usages(applied or 0)
+            self.refresh_outputs()
+            self.container.update()
 
     def refresh_layer_display(self):
         super().refresh_layer_display()
-        if not is_minimi(self.device):
-            return
+        if is_minimi(self.device):
+            self.refresh_outputs()
+
+    def preview_code(self, key, code):
+        # Preview the default layer stack. The function layer has both momentary
+        # layers beneath it, while each momentary layer falls back to Base.
+        if code == "KC_TRNS" and key.desc.row is not None and self.current_layer:
+            for layer in ((2, 1, 0) if self.current_layer == 3 else (0,)):
+                code = self.keyboard.layout.get((layer, key.desc.row, key.desc.col), "KC_TRNS")
+                if code != "KC_TRNS":
+                    break
+        return code
+
+    def refresh_outputs(self):
         for key in self.container.widgets:
+            if not self.mapping and not getattr(key, "output_label", None):
+                key.output_label = None
+                continue
             code = self.code_for_widget(key)
-            key.output_label = output_label(code) if self.swapped else None
-            if key.output_label:
-                key.setToolTip(f"{key.tooltip or code}\nTyping output: {key.output_label}")
+            label = output_label(self.preview_code(key, code), self.mapping) if self.mapping else None
+            if label or getattr(key, "output_label", None):
+                tooltip = Keycode.tooltip(code) or code
+                key.setToolTip(f"{tooltip}\nTyping output: {label}" if label else tooltip)
+            key.output_label = label

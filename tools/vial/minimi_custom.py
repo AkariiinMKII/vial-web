@@ -9,6 +9,7 @@ from PyQt5.QtWidgets import (
 )
 from editor.minimi_panel import MiniMiPanel, PanelComboBox, PanelSlider, caption, indicator_grid, note
 from editor.minimi_protocol import (
+    ALT_GUI, ALT_GUI_LEFT, ALT_GUI_RIGHT, decode_mapping, host_label,
     AUTO_USB, HOST, INDEPENDENT_VIAL, OPTIONS, REVISION, TIMEOUT_DISABLED, is_minimi, reset_section, write_payload,
 )
 
@@ -62,7 +63,7 @@ def color_picker():
 
 class MiniMi(MiniMiPanel):
     transport_changed = pyqtSignal(str)
-    mapping_changed = pyqtSignal(object, bool)
+    mapping_changed = pyqtSignal(object, int)
 
     def __init__(self, device_list=None):
         super().__init__()
@@ -218,7 +219,7 @@ class MiniMi(MiniMiPanel):
         self.toggle_swap = QToolButton()
         self.toggle_swap.setIcon(swap_icon(self.toggle_swap.palette().buttonText().color()))
         self.toggle_swap.setAccessibleName("Toggle Alt and GUI on the current output")
-        self.toggle_swap.setToolTip("Toggle Alt and GUI without applying other edits.")
+        self.toggle_swap.setToolTip("Toggle both sides based on the left Alt/GUI state.")
         self.toggle_swap.clicked.connect(lambda: self.exchange("Toggle"))
         mapping_row.addWidget(self.toggle_swap)
         mapping_row.addStretch()
@@ -226,7 +227,7 @@ class MiniMi(MiniMiPanel):
         summary.addWidget(self.host_error, 2, 0, 1, 4)
         layout.addLayout(summary)
         hint = caption("Host detection and Alt/GUI follow the typing output. With Auto-swap on, switching "
-                       "outputs or reconnecting resets manual changes. Bluetooth detection is experimental.")
+                       "outputs or reconnecting reapplies the Alt/GUI setting. Bluetooth detection is experimental.")
         hint.setWordWrap(True)
         details = QHBoxLayout()
         details.addWidget(hint, 1)
@@ -443,40 +444,38 @@ class MiniMi(MiniMiPanel):
         for value in (self.configuration, self.output, self.host, self.mapping):
             value.setText("—")
         self.separate_channels = False
-        self.mapping_changed.emit(None, False)
+        self.mapping_changed.emit(None, 0)
         self.swap_channel = None
         self.toggle_swap.setEnabled(False)
         self.host_error.setText(message)
         self.host_error.show()
 
     def show_host(self, data):
-        hosts = ("Unknown", "Apple (USB signature)", "Apple (device model)",
-                 "Apple (ANCS)", "Windows (USB)", "Linux-like (USB)", "Detecting…", "Disconnected")
-        if len(data) != 3 or data[0] > 3 or data[1] >= len(hosts) or data[2] >> 2 > 4:
+        try:
+            channel, host, pin, applied, pending = decode_mapping(data)
+        except ValueError:
             self.clear_host("Host detection unavailable. Check the keyboard firmware.")
             return
-        channel, host, flags = data
-        pin = flags >> 2
         configuration = pin - 1 if pin else channel
         self.separate_channels = configuration != channel
         self.configuration.setText(f"Bluetooth CH{configuration}" if configuration else "USB")
-        swapped = bool(flags & 1)
-        pending = bool(flags & 2)
         self.swap_channel = channel if host != 7 and not pending else None
         self.toggle_swap.setEnabled(self.swap_channel is not None)
-        self.host_error.setVisible(pending)
+        self.host_error.setVisible(bool(pending))
         if pending:
-            self.host_error.setText("Release Alt and GUI to finish switching.")
+            self.host_error.setText("Release the affected keys to apply the swap.")
         self.output.setText(f"Bluetooth CH{channel}" if channel else "USB")
         self.set_transport("BLE" if configuration else "USB")
         if self.device_list is not None and self.device_list.currentIndex() >= 0:
             title = self.dropdown_title(self.device, self.transport)
             if self.device_list.currentText() != title:
                 self.device_list.setItemText(self.device_list.currentIndex(), title)
-        self.host.setText(hosts[host])
-        mapping = "Swapped" if swapped else "Unswapped"
+        self.host.setText(host_label(channel, host))
+        mapping = {0: "Unswapped", ALT_GUI_LEFT: "Left only", ALT_GUI_RIGHT: "Right only",
+                   ALT_GUI: "Swapped"}[applied & ALT_GUI]
         self.mapping.setText("—" if host == 7 else mapping)
-        self.mapping_changed.emit(None if host == 7 else swapped, pending)
+        self.mapping_changed.emit(None if host == 7 else applied, pending)
+        return pending
 
     def exchange(self, action, section=None):
         writing = action in ("Preview", "Save")
@@ -498,8 +497,8 @@ class MiniMi(MiniMiPanel):
                 return
             if reply[7] or (writing and reply[OPTIONS] != payload[:OPTIONS.stop - OPTIONS.start]):
                 raise ValueError("Settings rejected. Read again to check current values.")
-            self.show_host(reply[HOST])
-            if action == "Toggle" and reply[HOST][2] & 2:
+            pending = self.show_host(reply[HOST])
+            if action == "Toggle" and pending:
                 self.schedule_host_poll(STATUS_FOLLOWUPS)
             if action in ("Status", "Toggle"):
                 return

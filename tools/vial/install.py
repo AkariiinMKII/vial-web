@@ -23,6 +23,13 @@ if "from editor.minimi import MiniMi" not in text:
         if text.count(before) != 1:
             raise SystemExit("Unsupported Vial GUI revision: " + before)
         text = text.replace(before, after)
+if "add_akatech_about(self)" not in text:
+    anchor = "        self.about_menu.addAction(about_vial_act)"
+    if text.count(anchor) != 1:
+        raise SystemExit("Unsupported Vial About menu")
+    text = text.replace(anchor, anchor + """
+        from editor.minimi import add_akatech_about
+        add_akatech_about(self)""")
 # The desktop launcher reuses its patched checkout on every start.
 text = text.replace('(self.minimi, "Custom"), (self.mod_combos, "Mod Combos"),',
                     '(self.mod_combos, "Mod Combos"), (self.minimi, "Custom"),')
@@ -143,11 +150,11 @@ for name in ("minimi", "minimi_protocol", "minimi_panel", "minimi_custom", "mini
     compile(module.read_text(), str(module), "exec")
     shutil.copyfile(module, root / "editor" / module.name)
 window.write_text(text)
-if args.web:
-    # Only apply to the staged WebAssembly sources, never the upstream checkout.
-    from web_unlock import install_unlock_cancellation
-    install_unlock_cancellation(root)
+# Both clients must reject a cancelled or expired unlock and abort the pending edit.
+from web_unlock import install_unlock_cancellation
+install_unlock_cancellation(root)
 
+if args.web:
     # Keep channel-specific GAP names out of the Vial device title.
     proxy = root / "hidproxy.py"
     source = proxy.read_text()

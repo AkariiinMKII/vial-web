@@ -30,4 +30,7 @@ function vialgluejs_unlock_start(data, size, width, height) {
 }
 
 var window = {};
-window.open = function() {};
+// Qt opens rich-text links from its worker. The page checks the destination.
+window.open = function(url) {
+    postMessage({cmd: "open_project_link", url});
+};

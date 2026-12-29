@@ -1,4 +1,4 @@
-"""Teach the pinned WebAssembly GUI to respect interrupted MiniMi++ unlocks."""
+"""Teach the pinned Vial GUI to respect interrupted MiniMi++ unlocks."""
 
 
 def replace(path, before, after, count=1):
@@ -15,25 +15,31 @@ def replace(path, before, after, count=1):
 def install_unlock_cancellation(root):
     # Only replace the reference image for a verified MiniMi++ with its known chord.
     replace(root / "unlocker.py", "        lock_keys = self.keyboard.get_unlock_keys()", """        lock_keys = self.keyboard.get_unlock_keys()
-        from editor.minimi_protocol import is_minimi
+        from editor.minimi_protocol import UNLOCK_POSITIONS, is_minimi
         device = self.global_main_window.autorefresh.current_device
-        self.compact_unlock = (sys.platform == "emscripten" and is_minimi(device)
-                               and device.keyboard is self.keyboard and lock_keys == [(0, 0), (0, 1)])
+        self.minimi_unlock = (is_minimi(device) and device.keyboard is self.keyboard
+                              and tuple(lock_keys) == UNLOCK_POSITIONS)
+        self.compact_unlock = sys.platform == "emscripten" and self.minimi_unlock
+        if self.minimi_unlock:
+            self.progress.setTextVisible(False)
         if self.compact_unlock:
             self.keyboard_reference.hide()
             return""")
     replace(root / "unlocker.py", "            pixmap = self.keyboard_reference.grab()", """            if self.compact_unlock:
-                vialglue.dfu_prompt("unlock", 0, "Esc", "Q")
+                vialglue.dfu_prompt("unlock", 0)
                 return
             pixmap = self.keyboard_reference.grab()""")
 
+    replace(root / "unlocker.py", "        self.progress.setMaximum(1)",
+            "        self.progress.setMaximum(50 if self.minimi_unlock else 1)")
     replace(root / "unlocker.py", "        data = self.keyboard.unlock_poll()", """        from editor.minimi_protocol import is_minimi
-        import vialglue
+        if sys.platform == "emscripten":
+            import vialglue
 
         device = self.global_main_window.autorefresh.current_device
         mini_mi = is_minimi(device) and device.keyboard is self.keyboard
         try:
-            cancelled = self.compact_unlock and (not mini_mi or vialglue.unlock_cancelled())
+            cancelled = (self.minimi_unlock and not mini_mi) or (self.compact_unlock and vialglue.unlock_cancelled())
             data = None if cancelled else self.keyboard.unlock_poll()
             # A click can race the last poll. Cancel before accepting its result.
             if self.compact_unlock and data and vialglue.unlock_cancelled():
@@ -42,15 +48,27 @@ def install_unlock_cancellation(root):
             if not mini_mi:
                 raise
             data = None
-        # Poll flags are (unlocked, in progress). A released key just resets
-        # the counter, while an external Lock clears both flags.
-        if (mini_mi or self.compact_unlock) and (not data or data[:2] == bytes((0, 0))):
+        # A lost poll lease or an explicit Lock clears both flags. A blocked
+        # hold stays pending and reports a full counter plus the release flag.
+        if self.minimi_unlock and data:
+            from editor.minimi_protocol import UNLOCK_BLOCKED, valid_unlock_poll
+            if not valid_unlock_poll(data):
+                data = None
+        if (mini_mi or self.minimi_unlock) and (not data or data[:2] == bytes((0, 0))):
             self.timer.stop()
-            vialglue.unlock_done()
+            if sys.platform == "emscripten":
+                vialglue.unlock_done()
             if mini_mi and not data:
                 self.global_main_window.minimi_upgrade.lock_device(device)
+            elif mini_mi:
+                self.global_main_window.statusBar().showMessage("Unlock stopped. Release all keys and try again.", 5000)
             self.reject()
-            return""")
+            return
+        if self.minimi_unlock and not self.compact_unlock:
+            self.progress.setTextVisible(data[3] == UNLOCK_BLOCKED)
+            self.progress.setFormat("Release all keys before trying again.")""")
+    replace(root / "unlocker.py", "            vialglue.unlock_status(unlock_counter)",
+            "            vialglue.unlock_status(unlock_counter, data[3] if self.compact_unlock else 0)")
 
     # Upstream assumes the modal dialog can only succeed. Never commit the
     # pending change to either the keyboard or the local cache on rejection.

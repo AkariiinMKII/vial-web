@@ -17,8 +17,13 @@ Python files only. The desktop launcher uses a separate local checkout.
 
 ## Firmware Upgrade (experimental)
 
-Use the same channel for typing and Vial. Start DFU and follow the Vial unlock
-prompt. A standard UF2 keyboard restarts into its USB bootloader. Copy the
+Use the same channel for typing and Vial. Start DFU and follow the unlock
+prompt. On schema 8 firmware, release all keys first, then hold the physical
+MO1 and MO2 keys on either side of Space for 5 seconds. Security → Unlock
+uses the same 5-second hold in its own prompt. Release all keys when prompted.
+A full bar means success. An empty bar with **Release** means you need to try again. After
+3 seconds without a valid unlock poll, start a new unlock request.
+Each prompt authorizes only its own operation. DFU preserves the current Vial lock state. A standard UF2 keyboard restarts into its USB bootloader. Copy the
 matching MiniMi++ `.uf2` to the drive that appears. Never copy a standard UF2
 onto a board with the dual-slot MCUboot layout.
 
@@ -34,7 +39,8 @@ keyboard in the Web Bluetooth picker. Keep the tab open during the update.
 3. **Restart** — Once the keyboard confirms receipt, **Restart** replaces
    **Upload** in the same dialog. The progress bar fills over 10 seconds.
    Click **Restart** to proceed immediately or **Cancel** to stop the countdown.
-   **Discard** cancels the update and locks Vial without restarting. On supported
+   **Discard** ends the update without restarting. On schema 8 this leaves
+   Vial security unchanged. Earlier versions lock Vial. On supported
    firmware, **Replace** opens a new 180-second file selection window and
    invalidates the previous upload. Both actions remain available through
    **Continue DFU** after you cancel the countdown, until the upload expires.

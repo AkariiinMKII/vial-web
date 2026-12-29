@@ -12,7 +12,10 @@ from PyQt5.QtWidgets import (
 )
 from editor.minimi_panel import MiniMiPanel, note
 from editor.minimi_combos import KEY_NAMES, MOD_POSITIONS
-from editor.minimi_protocol import COMBO_FIELDS, FirmwareStatus as State, UnsupportedFirmware, lock_and_verify
+from editor.minimi_protocol import (
+    COMBO_FIELDS, UNLOCK_BLOCKED, FirmwareStatus as State,
+    UnsupportedFirmware, lock_and_verify, valid_unlock_progress,
+)
 from unlocker import Unlocker
 
 WEB = sys.platform == "emscripten"
@@ -113,6 +116,7 @@ class UpgradeSteps(QWidget):
 
 
 DECISION_SECONDS = 10
+DFU_AUTH_REQUIRED = 6
 ROLLBACK, REPLACE, DISCARD = 2, 3, 4  # Distinct from QDialog.Accepted (1) and QDialog.Rejected (0).
 SHARED_DEADLINE_NOTICE = "This firmware allows 180 seconds to upload and request a restart."
 
@@ -126,8 +130,8 @@ def decision_content(state, version, auto_restart):
         detail = "" if state.separate_deadlines else SHARED_DEADLINE_NOTICE
     elif step == 3:
         description = "MCUboot will verify the signature before trial boot."
-        detail = ("Cancel stops the countdown. Discard cancels the update and locks Vial." if auto_restart
-                  else "Discard ends the update and locks Vial.")
+        detail = "Cancel stops the countdown. " if auto_restart else ""
+        detail += "Discard ends the update." if state.independent_unlock else "Discard ends the update and locks Vial."
         if not WEB:
             detail += " Reconnect after the restart."
     else:
@@ -140,6 +144,79 @@ def decision_content(state, version, auto_restart):
                 canReplace=step == 3 and state.can_replace and state.unlocked,
                 warning=UPLOAD_WARNING if step == 1 else "",
                 seconds=DECISION_SECONDS if (step == 4 or (step == 3 and auto_restart)) else 0)
+
+
+class DfuUnlock(QDialog):
+    """A single physical DFU challenge, independent of Security → Unlock."""
+    START, POLL, CANCEL = b"\x01", b"\x02", b"\x03"
+
+    def __init__(self, parent, request):
+        super().__init__(parent)
+        self.request = request
+        self.token = None
+        self.error = None
+        self.timer = QTimer(self)
+        self.timer.setSingleShot(True)
+        self.timer.timeout.connect(self.poll)
+        self.finished.connect(self.stop)
+        if not WEB:
+            self.setModal(True)
+            self.setWindowTitle("Authorize this firmware update")
+            layout = QVBoxLayout(self)
+            self.instructions = "Hold the two keys on either side of Space until the bar fills, then release."
+            self.hint = QLabel(self.instructions)
+            layout.addWidget(self.hint)
+            self.bar = QProgressBar()
+            self.bar.setTextVisible(False)
+            layout.addWidget(self.bar)
+            close = QPushButton("Close")
+            close.clicked.connect(self.reject)
+            layout.addWidget(close)
+
+    def present(self):
+        reply = self.request("DfuAuth", self.START)
+        self.duration = int.from_bytes(reply[24:26], "little")
+        if reply[7] or self.duration < 1000 or self.duration % 1000 or not any(reply[8:24]):
+            raise ValueError("Release all keys and check the active connection before starting DFU.")
+        self.token = reply[8:24]
+        if WEB:
+            vialglue.dfu_prompt("dfu_unlock", self.duration // 1000)
+        else:
+            self.bar.setRange(0, self.duration)
+            self.show()
+        self.timer.start(100)
+
+    def poll(self):
+        if WEB and vialglue.unlock_cancelled():
+            self.reject()
+            return
+        try:
+            reply = self.request("DfuAuth", self.POLL + self.token)
+            left = int.from_bytes(reply[24:26], "little")
+            phase = reply[26]
+            if reply[7] or not valid_unlock_progress(left, self.duration, phase):
+                raise ValueError("DFU authorization expired. Release all keys and try again.")
+        except (OSError, RuntimeError, ValueError) as error:
+            self.error = error
+            self.reject()
+            return
+        if WEB:
+            if vialglue.unlock_cancelled():
+                self.reject()
+                return
+            vialglue.unlock_status(left, phase)
+        else:
+            self.bar.setValue(self.duration - left)
+            self.hint.setText("Release all keys before trying again." if phase == UNLOCK_BLOCKED else self.instructions)
+        if left:
+            self.timer.start(100)
+        else:
+            self.accept()
+
+    def stop(self):
+        self.timer.stop()
+        if WEB:
+            vialglue.unlock_done()
 
 
 class WebUpgradeDialog(QObject):
@@ -695,7 +772,11 @@ class FirmwareUpgrade(MiniMiPanel):
             connection = "Bluetooth" if state.layout == State.MCUBOOT and state.config else "USB"
         self.connection_hint.setText(
             f"Keep the {connection} connection to this computer active for the entire update.")
-        if testing and state.trial_controls:
+        if state and state.independent_unlock:
+            hint = ("Use the original tab to finish the trial or follow the DFU unlock prompt."
+                    if testing else "DFU authorization applies only to this update." if state.unlocked
+                    else "Start DFU and follow the prompt. Your Vial lock setting stays unchanged.")
+        elif testing and state.trial_controls:
             hint = ("Use the tab that started the trial. In another tab, choose Security → Unlock before continuing."
                     if WEB else "Choose Security → Unlock before continuing.")
         elif testing:
@@ -721,6 +802,7 @@ class FirmwareUpgrade(MiniMiPanel):
             ("Enough battery level", power_ok, power_tip),
             ("Trial confirmation", None, hint) if testing and state.trial_controls else
             ("Vial unlock not required", None, hint) if testing else
+            ("DFU authorized", state.unlocked, hint) if state and state.independent_unlock else
             ("Keyboard unlocked", state and state.unlocked, hint if state and state.unlocked else UNLOCK_TIP),
             ("DFU transport ready", *transport),
         )
@@ -740,8 +822,8 @@ class FirmwareUpgrade(MiniMiPanel):
                 raise
             return self.request(action)
 
-    def read_state(self, action="Firmware"):
-        state = State(self.query(action))
+    def read_state(self, action="Firmware", payload=b""):
+        state = State(self.request(action, payload) if payload else self.query(action))
         self.check_upload_lock(state)
         if self.version is None:
             self.version = state.version_label(self.query("FirmwareVersion"))
@@ -800,7 +882,7 @@ class FirmwareUpgrade(MiniMiPanel):
     def check_upload_lock(self, state):
         # The keyboard owns the selection deadline. Never infer expiry from a
         # dropped poll or the browser's countdown.
-        if self.temporary_upload is None:
+        if state.independent_unlock or self.temporary_upload is None:
             return
         channel, window = self.temporary_upload
         if (state.unlocked and state.config == channel and state.window == window
@@ -815,7 +897,8 @@ class FirmwareUpgrade(MiniMiPanel):
 
     @staticmethod
     def can_relock(state, channel):
-        return (state and state.unlocked and state.trial_controls and state.config == channel
+        return (state and not state.independent_unlock and state.unlocked and state.trial_controls
+                and state.config == channel
                 and state.state not in DFU_STAGES)
 
     def lock_device(self, device, *, refresh=True):
@@ -840,6 +923,15 @@ class FirmwareUpgrade(MiniMiPanel):
 
     def upload_event(self, window, event):
         if not self.valid():
+            return
+        state = self.displayed
+        if (event == "cancelled" and state and state.independent_unlock and state.state == State.RECEIVING
+                and state.window.hex() == window and not state.transferring):
+            try:
+                self.discard_upload(state)
+            except (OSError, RuntimeError, ValueError) as error:
+                self.disable(error)
+            self.paint_status()
             return
         if self.selecting and self.temporary_upload and self.temporary_upload[1].hex() == window:
             self.selecting = False
@@ -907,7 +999,8 @@ class FirmwareUpgrade(MiniMiPanel):
 
     @staticmethod
     def same_step(previous, current):
-        return (previous and previous.trial_controls == current.trial_controls
+        return (previous and previous.independent_unlock == current.independent_unlock
+                and previous.trial_controls == current.trial_controls
                 and previous.trial_rollback == current.trial_rollback
                 and previous.can_replace == current.can_replace
                 and previous.layout == current.layout and previous.config == current.config
@@ -927,16 +1020,84 @@ class FirmwareUpgrade(MiniMiPanel):
         self.panel.window().repaint()
         QCoreApplication.processEvents(QEventLoop.ExcludeUserInputEvents)
 
-    def open_upload(self, current, temporary_unlock):
+    def cancel_auth(self, token):
+        # A lost session invalidates its token. Never fall back to a global Lock.
+        try:
+            self.request("DfuAuth", DfuUnlock.CANCEL + token)
+        except (OSError, RuntimeError, ValueError):
+            pass
+
+    def authorize_dfu(self, state, continuation):
+        device = self.device
+        dialog = self.dialog = DfuUnlock(self.panel, self.request)
+
+        def finished(result):
+            dialog.deleteLater()
+            if self.dialog is not dialog:
+                return
+            self.dialog = None
+            if device is not self.device or not self.valid():
+                return
+            if result != QDialog.Accepted:
+                self.cancel_auth(dialog.token)
+                if dialog.error:
+                    self.disable(dialog.error)
+                else:
+                    self.refresh()
+                return
+            self.busy = True
+            try:
+                fresh = self.read_state()
+                if (device is not self.device or not self.same_step(state, fresh) or not fresh.unlocked
+                        or not (self.ble if fresh.config else self.usb).isEnabled()):
+                    raise ValueError("Update conditions changed. Refresh and try again.")
+                continuation(fresh, dialog.token)
+            except (OSError, RuntimeError, ValueError) as error:
+                if device is self.device:
+                    self.cancel_auth(dialog.token)
+                    self.disable(error)
+            finally:
+                self.busy = False
+
+        dialog.finished.connect(finished)
+        try:
+            dialog.present()
+        except (OSError, RuntimeError, ValueError):
+            self.dialog = None
+            dialog.deleteLater()
+            raise
+
+    def start_authorized(self, state, token):
+        if state.layout == State.MCUBOOT:
+            self.ask(state, grant=token)
+            return
+        keyboard = self.device.keyboard
+        reply = keyboard.usb_send(keyboard.dev, b"\x0b" + token)
+        if len(reply) != 32 or reply[0] != 0x0b or any(reply[1:]):
+            raise ValueError("USB bootloader request refused. Check the keyboard and try again.")
+        self.disable("Reboot requested. Copy the matching .uf2 file to the USB drive when it appears.")
+        if WEB:
+            self.device.dev.end_session_on_close = True
+        self.device.dev.close()
+
+    def change_upload(self, current, *, replace):
+        # Schema 7 only supports replacement. Schema 8 closes the same window
+        # for both actions and rotates its ID only when replacing.
+        payload = current.window
+        if current.independent_unlock:
+            payload += b"\x01" if replace else b"\x02"
+        if self.request("ChangeUpload", payload)[7]:
+            raise ValueError("Update window changed. Refresh and check the upload status.")
+        self.completed_window = None
+        return self.read_state()
+
+    def open_upload(self, current, temporary_unlock, grant=b""):
         replacing = current.state == State.RECEIVED
         if replacing:
             temporary_unlock = self.temporary_upload == (current.config, current.window)
-            if self.request("ReplaceUpload", current.window)[7]:
-                raise ValueError("Replacement refused. Refresh and check the upload status.")
-            self.completed_window = None
-            opened = self.read_state()
+            opened = self.change_upload(current, replace=True)
         else:
-            opened = self.read_state("PrepareDFU")
+            opened = self.read_state("PrepareDFU", grant)
         if (opened.state != State.RECEIVING or opened.config != current.config or not opened.unlocked
                 or opened.typing != opened.config or opened.transferring
                 or (replacing and opened.window == current.window)):
@@ -947,17 +1108,41 @@ class FirmwareUpgrade(MiniMiPanel):
         if WEB:
             vialglue.dfu_upload(opened.window.hex(), self.version, opened.config == 0)
 
-    def discard_upload(self, device):
-        # Vial Lock revokes the upload on the keyboard without scheduling a swap.
-        self.completed_window = None
-        if not self.lock_device(device, refresh=False):
-            raise ValueError("Could not verify that the upload was discarded. Refresh and check Vial security.")
-        closed = self.read_state()
+    def discard_upload(self, current):
+        if current.independent_unlock:
+            closed = self.change_upload(current, replace=False)
+        else:
+            self.completed_window = None
+            if not self.lock_device(self.device, refresh=False):
+                raise ValueError("Could not verify that the upload was discarded. Refresh and check Vial security.")
+            closed = self.read_state()
         if closed.unlocked or closed.state in DFU_STAGES or closed.state == State.BUSY:
             raise ValueError("Could not verify that the upload was discarded. Refresh and check the keyboard.")
-        self.status.setText("Update discarded. Vial is locked. The current firmware will keep running.")
+        self.status.setText("Update discarded. The current firmware will keep running." if current.independent_unlock
+                            else "Update discarded. Vial is locked. The current firmware will keep running.")
 
-    def ask(self, state, *, auto_restart=False, temporary_unlock=False):
+    def finish_trial(self, current, rollback, grant=b""):
+        action = "RollbackTrial" if rollback else "ConfirmTrial"
+        status = self.request(action, current.window + grant)[7]
+        # Missing receipt is an explicit refusal. Do not repeat an ambiguous write.
+        if current.independent_unlock and status == DFU_AUTH_REQUIRED and not grant:
+            self.authorize_dfu(current, lambda state, token: self.finish_trial(state, rollback, token))
+            return
+        if status:
+            hint = ("Check power and the active connection." if current.independent_unlock
+                    else "Check power, choose Security → Unlock and retry.")
+            raise ValueError(("Rollback refused. " if rollback else "Firmware not confirmed. ") + hint)
+        if rollback:
+            self.disable("Rollback requested. Reconnect after the keyboard restarts to verify the firmware.")
+            return
+        confirmed = self.read_state()
+        if (not confirmed.trial_controls or confirmed.state not in
+                (State.READY, State.NO_PEER, State.NO_POWER, State.SMALL_MTU, State.NO_SERVICE)):
+            raise ValueError("Could not verify confirmation. Refresh before restarting.")
+        self.confirmed_version = self.version
+        self.status.setText(f"Firmware {self.version} confirmed. You can now restart the keyboard.")
+
+    def ask(self, state, *, auto_restart=False, temporary_unlock=False, grant=b""):
         device = self.device
         self.last_prompt = (state.state, state.window)
         dialog = self.dialog = DecisionDialog(self.panel, decision_content(state, self.version, auto_restart))
@@ -973,7 +1158,8 @@ class FirmwareUpgrade(MiniMiPanel):
             replace = result == REPLACE and state.state == State.RECEIVED and state.can_replace
             discard = result == DISCARD and state.state == State.RECEIVED
             if result != QDialog.Accepted and not (rollback or replace or discard):
-                # Only undo the unlock initiated for this authorization prompt.
+                if grant:
+                    self.cancel_auth(grant)
                 if temporary_unlock:
                     self.lock_device(device)
                 else:
@@ -987,28 +1173,19 @@ class FirmwareUpgrade(MiniMiPanel):
                         or (current.state != State.TESTING and not current.unlocked)):
                     raise ValueError("Update conditions changed. Refresh and try again.")
                 if current.state == State.READY or replace:
-                    self.open_upload(current, temporary_unlock)
+                    self.open_upload(current, temporary_unlock, grant)
                 elif discard:
-                    self.discard_upload(device)
+                    self.discard_upload(current)
                 elif current.state == State.RECEIVED:
                     if self.request("StartTrial", current.window)[7]:
                         raise ValueError("Trial boot refused. Check power and the active connection.")
                     self.disable("Restart requested. Waiting for the keyboard to reconnect…" if WEB else
                                  "Restart requested. Reconnect to test the new firmware.")
-                elif rollback:
-                    if self.request("RollbackTrial", current.window)[7]:
-                        raise ValueError("Rollback refused. Check power, choose Security → Unlock and retry.")
-                    self.disable("Rollback requested. Reconnect after the keyboard restarts to verify the firmware.")
                 else:
-                    if self.request("ConfirmTrial", current.window)[7]:
-                        raise ValueError("Firmware not confirmed. Check power, choose Security → Unlock and retry.")
-                    confirmed = self.read_state()
-                    if (not confirmed.trial_controls or confirmed.state not in
-                            (State.READY, State.NO_PEER, State.NO_POWER, State.SMALL_MTU, State.NO_SERVICE)):
-                        raise ValueError("Could not verify confirmation. Refresh before restarting.")
-                    self.confirmed_version = self.version
-                    self.status.setText(f"Firmware {self.version} confirmed. You can now restart the keyboard.")
+                    self.finish_trial(current, rollback)
             except (OSError, RuntimeError, ValueError) as error:
+                if grant and device is self.device:
+                    self.cancel_auth(grant)
                 if temporary_unlock and self.can_relock(self.displayed, state.config):
                     self.lock_device(device, refresh=False)
                 self.disable(error)
@@ -1042,6 +1219,12 @@ class FirmwareUpgrade(MiniMiPanel):
                 if before.state in (State.RECEIVED, State.TESTING):
                     self.ask(before)
                     return
+            if before.independent_unlock:
+                if before.state == State.READY:
+                    self.authorize_dfu(before, self.start_authorized)
+                elif WEB and before.state == State.RECEIVING and before.unlocked:
+                    vialglue.dfu_upload(before.window.hex(), self.version, usb)
+                return
             if device is not self.device or not Unlocker.unlock(keyboard):
                 return
             temporary_unlock = before.trial_controls and before.state == State.READY and not before.unlocked

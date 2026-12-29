@@ -4,6 +4,8 @@ import re
 MINIMI_VID = 0xA1CA
 MINIMI_PID = 0x323E
 MINIMI_VIAL_UID = 0x4AAC8091BFB987CF
+# Physical keys flanking Space. The two prompts grant separate permissions.
+UNLOCK_POSITIONS = ((3, 3), (3, 6))
 TIMEOUT_DISABLED = 0x80
 MP_VERSION = 7
 OPTIONS = slice(8, 25)
@@ -27,6 +29,47 @@ SECTION_FIELDS = {
 CONNECTION_FLAGS = 15
 AUTO_USB = 1
 INDEPENDENT_VIAL = 2
+
+
+# One bit per physical HID usage pair, in the firmware's report order.
+ALT_GUI_LEFT, ALT_GUI_RIGHT = 1, 2
+CTRL_GUI_LEFT, CTRL_GUI_RIGHT = 4, 8
+CTRL_CAPS, GRAVE_ESC, BACKSLASH_BACKSPACE = 16, 32, 64
+ALT_GUI = ALT_GUI_LEFT | ALT_GUI_RIGHT
+SWAP_PAIRS = {
+    ALT_GUI_LEFT: (0xe2, 0xe3), ALT_GUI_RIGHT: (0xe6, 0xe7),
+    CTRL_GUI_LEFT: (0xe0, 0xe3), CTRL_GUI_RIGHT: (0xe4, 0xe7),
+    CTRL_CAPS: (0xe0, 0x39), GRAVE_ESC: (0x35, 0x29), BACKSLASH_BACKSPACE: (0x31, 0x2a),
+}
+
+
+def swap_usages(mask):
+    result = {}
+    for bit, (a, b) in SWAP_PAIRS.items():
+        if mask & bit:
+            if a in result or b in result:
+                raise ValueError("Conflicting key swaps")
+            result[a], result[b] = b, a
+    return result
+
+
+def host_label(channel, host):
+    """The three-bit host code is scoped to the typing transport, even with a pinned Vial link."""
+    labels = ("Unknown", "Apple (USB signature)", "Apple (device model)", "Apple (ANCS)",
+              "Android (AIS)" if channel else "Windows (USB)",
+              "Linux-like (BlueZ)" if channel else "Linux-like (USB)", "Detecting…", "Disconnected")
+    return labels[host]
+
+
+def decode_mapping(data):
+    """Decode the three-byte typing status without an additional HID request."""
+    applied, target, route = data
+    if not applied & 0x80 or target & 0x80 or route >> 5 > 4:
+        raise ValueError("Unexpected keyboard mapping format")
+    applied &= 0x7f
+    for mask in (applied, target):
+        swap_usages(mask)  # Reject conflicting mappings before displaying either state.
+    return route & 3, (route >> 2) & 7, route >> 5, applied, applied ^ target
 
 
 def reset_section(draft, defaults, section):
@@ -56,11 +99,33 @@ def is_minimi(device):
 OPCODE = {"Read": 0, "Status": 0, "Defaults": 1, "Preview": 2, "Save": 3,
           "Toggle": 4, "ReadCombos": 5, "ApplyCombos": 6, "Firmware": 7, "PrepareDFU": 8,
           "FirmwareVersion": 9, "StartTrial": 11, "ConfirmTrial": 12, "RollbackTrial": 14,
-          "ReplaceUpload": 15}
+          "ChangeUpload": 15, "DfuAuth": 16}
 
 
 def write_payload(values, revision):
     return values.ljust(REVISION.start - OPTIONS.start, b"\0") + revision
+
+
+# Firmware reports the physical phase even before the first 100 ms tick.
+UNLOCK_READY, UNLOCK_HOLDING, UNLOCK_BLOCKED = range(3)
+
+
+def valid_unlock_progress(left, maximum, phase):
+    if phase == UNLOCK_HOLDING:
+        return 0 < left <= maximum
+    if phase == UNLOCK_BLOCKED:
+        return left == maximum
+    return phase == UNLOCK_READY and left in (0, maximum)
+
+
+def valid_unlock_poll(data):
+    """MiniMi++ reports tenths remaining and the physical hold phase in bytes 2 and 3."""
+    if len(data) != 32:
+        return False
+    unlocked, pending, left, phase = data[:4]
+    if pending == 0:
+        return unlocked in (0, 1) and not left and phase == UNLOCK_READY
+    return pending == 1 and not unlocked and left > 0 and valid_unlock_progress(left, 50, phase)
 
 
 def unlock_flags(dev, send):
@@ -122,13 +187,15 @@ class FirmwareStatus:
     def __init__(self, reply):
         if len(reply) != 32 or reply[7] or (reply[8], reply[9]) not in (
                 (2, self.UF2), (2, self.MCUBOOT), (3, self.MCUBOOT), (4, self.MCUBOOT),
-                (5, self.MCUBOOT), (6, self.MCUBOOT), (7, self.MCUBOOT)):
+                (5, self.MCUBOOT), (6, self.MCUBOOT), (7, self.MCUBOOT),
+                (8, self.UF2), (8, self.MCUBOOT)):
             raise UnsupportedFirmware("Unsupported DFU protocol. Install compatible firmware for this keyboard.")
-        self.usb_signed = reply[8] >= 3
-        self.trial_controls = reply[8] >= 4
-        self.separate_deadlines = reply[8] >= 5
-        self.trial_rollback = reply[8] >= 6
-        self.can_replace = reply[8] >= 7
+        self.independent_unlock = reply[8] == 8
+        self.usb_signed = reply[9] == self.MCUBOOT and reply[8] >= 3
+        self.trial_controls = self.usb_signed and reply[8] >= 4
+        self.separate_deadlines = self.usb_signed and reply[8] >= 5
+        self.trial_rollback = self.usb_signed and reply[8] >= 6
+        self.can_replace = self.usb_signed and reply[8] >= 7
         self.layout, self.typing, self.config, self.state, self.seconds = reply[9:14]
         self.unlocked = reply[14] == 1
         self.transferring = self.separate_deadlines and self.state == self.RECEIVING and not self.seconds
