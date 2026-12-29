@@ -56,7 +56,7 @@ def is_minimi(device):
 OPCODE = {"Read": 0, "Status": 0, "Defaults": 1, "Preview": 2, "Save": 3,
           "Toggle": 4, "ReadCombos": 5, "ApplyCombos": 6, "Firmware": 7, "PrepareDFU": 8,
           "FirmwareVersion": 9, "StartTrial": 11, "ConfirmTrial": 12, "RollbackTrial": 14,
-          "ReplaceUpload": 15}
+          "ChangeUpload": 15, "DfuAuth": 16}
 
 
 def write_payload(values, revision):
@@ -122,13 +122,15 @@ class FirmwareStatus:
     def __init__(self, reply):
         if len(reply) != 32 or reply[7] or (reply[8], reply[9]) not in (
                 (2, self.UF2), (2, self.MCUBOOT), (3, self.MCUBOOT), (4, self.MCUBOOT),
-                (5, self.MCUBOOT), (6, self.MCUBOOT), (7, self.MCUBOOT)):
+                (5, self.MCUBOOT), (6, self.MCUBOOT), (7, self.MCUBOOT),
+                (8, self.UF2), (8, self.MCUBOOT)):
             raise UnsupportedFirmware("Unsupported DFU protocol. Install compatible firmware for this keyboard.")
-        self.usb_signed = reply[8] >= 3
-        self.trial_controls = reply[8] >= 4
-        self.separate_deadlines = reply[8] >= 5
-        self.trial_rollback = reply[8] >= 6
-        self.can_replace = reply[8] >= 7
+        self.independent_unlock = reply[8] == 8
+        self.usb_signed = reply[9] == self.MCUBOOT and reply[8] >= 3
+        self.trial_controls = self.usb_signed and reply[8] >= 4
+        self.separate_deadlines = self.usb_signed and reply[8] >= 5
+        self.trial_rollback = self.usb_signed and reply[8] >= 6
+        self.can_replace = self.usb_signed and reply[8] >= 7
         self.layout, self.typing, self.config, self.state, self.seconds = reply[9:14]
         self.unlocked = reply[14] == 1
         self.transferring = self.separate_deadlines and self.state == self.RECEIVING and not self.seconds

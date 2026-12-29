@@ -46,16 +46,37 @@ async function decisions(firmware) {
     };
     let now = 0, tick;
     const storage = new Map();
+    const hold = {...dialog, querySelectorAll: () => [{}, {}, {}]};
     const context = {
         sessionStorage: {getItem: key => storage.get(key), removeItem: key => storage.delete(key)},
         module: {}, TextEncoder, crypto, AbortController, document: {
-            getElementById: id => id === "dfu_hold" ? {close() {}} : dialog,
+            getElementById: id => id === "dfu_hold" ? hold : dialog,
             createElement: () => ({style: {}, getBoundingClientRect: () => ({width: 29})})
         },
         performance: {now: () => now}, setInterval: fn => { tick = fn; }, clearInterval() {}
     };
     vm.runInNewContext(fs.readFileSync(require.resolve("../src/ble-dfu.js"), "utf8"), context);
-    const {decision, closeDecision} = context.module.exports;
+    const {decision, closeDecision, prompt, unlockProgress} = context.module.exports;
+    field("time").classList.remove = () => {};
+    prompt({stage: "dfu_unlock", seconds: 10, left: "Esc", right: "Q"});
+    assert.equal(field("progress").max, 10000);
+    assert.equal(field("time").textContent, "10.0 s");
+    assert(unlockProgress(8591));
+    assert.equal(field("progress").value, 1409);
+    assert.equal(field("time").textContent, "8.6 s");
+    unlockProgress(10000);
+    assert.equal(field("progress").value, 0);
+    unlockProgress(1);
+    assert.equal(field("time").textContent, "0.1 s");
+    assert(unlockProgress(null));
+    assert(!hold.open);
+    prompt({stage: "unlock", seconds: 0, left: "Esc", right: "Q"});
+    unlockProgress(31);
+    assert.equal(field("progress").max, 50);
+    assert.equal(field("progress").value, 19);
+    assert.equal(field("time").textContent, "6.2 s");
+    unlockProgress(null);
+    assert(!unlockProgress(200));
     const show = (step, rollback = true, seconds = step === 1 ? 0 : 10, canReplace = step === 3) => {
         decision({step, rollback, canReplace, token: step, seconds, action: step === 3 ? "Restart" : "Keep firmware",
             version: step === 4 ? "0.1.0+35" : "0.1.0+34", windowId: id,
@@ -298,10 +319,11 @@ async function test() {
         getItem: key => store.get(key) ?? null,
         removeItem: key => store.delete(key)
     };
-    const request = (op, win) => {
+    const request = (op, win, token) => {
         const data = new Uint8Array(32);
         data[5] = op;
         data.fill(win, 8, 16);
+        if (token) data.set(token, 16);
         client.attachTrialReceipt(data);
         return data.slice(16);
     };
@@ -312,6 +334,9 @@ async function test() {
     assert.deepEqual(request(12, 1), receipt);
     assert.deepEqual(request(14, 2), zero);
     assert.deepEqual(request(14, 1), receipt);
+    const grant = new Uint8Array(16).fill(37);
+    assert.deepEqual(request(12, 1, grant), grant);
+    assert.deepEqual(request(14, 1, grant), grant);
     assert.equal(client.takeRestart(), null);
     client.rememberRestart();
     const saved = client.takeRestart();
@@ -330,7 +355,8 @@ async function test() {
     assert(await client.matchesTrial(Object.assign(new Device(), {schema: 4}), saved.id));
     assert(await client.matchesTrial(Object.assign(new Device(), {schema: 6}), saved.id));
     assert(await client.matchesTrial(Object.assign(new Device(), {schema: 7}), saved.id));
-    assert(!await client.matchesTrial(Object.assign(new Device(), {schema: 8}), saved.id));
+    assert(await client.matchesTrial(Object.assign(new Device(), {schema: 8}), saved.id));
+    assert(!await client.matchesTrial(Object.assign(new Device(), {schema: 9}), saved.id));
     assert(!await client.matchesTrial(new Device(), "wrong"));
     client.clearTrialReceipt();
     assert.deepEqual(request(12, 1), zero);

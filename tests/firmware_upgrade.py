@@ -1,6 +1,6 @@
 """Run with the installed Python GUI on PYTHONPATH and Qt offscreen."""
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from PyQt5.QtCore import QEvent, QPoint
 from PyQt5.QtWidgets import QApplication, QLabel, QMessageBox, QPushButton, QWidget
@@ -841,3 +841,147 @@ assert not page.valid() and all(field.text() == "—" for field in page.details)
 page.deactivate()
 assert not page.timer.isActive()
 print("Firmware Upgrade tab, 48 routes, verified relock, DFU expiry, loader and transfer gates PASS")
+
+
+class DfuKeyboard(Keyboard):
+    """Schema 8 keeps the ordinary Vial lock separate from one DFU operation."""
+    schema = 8
+    layout = State.MCUBOOT
+    token = bytes(range(1, 17))
+    grant = pending = receipt = False
+    remaining = 0
+
+    def usb_send(self, dev, request, retries=1):
+        if request[0] == 11:
+            assert self.layout == State.UF2 and request[1:] == self.token and self.grant
+            self.grant = False
+            self.resets += 1
+            return bytes([11]) + bytes(31)
+        op, data = request[5], request[8:]
+        reply = bytearray(32)
+        reply[:7] = request[:7]
+        if op == 16:
+            if data == b"\x01":
+                self.grant, self.pending = False, True
+                reply[8:24] = self.token
+                reply[24:26] = (10000).to_bytes(2, "little")
+            elif data == b"\x02" + self.token:
+                assert self.pending
+                self.grant = not self.remaining
+                self.pending = not self.grant
+                reply[24:26] = self.remaining.to_bytes(2, "little")
+            else:
+                assert data == b"\x03" + self.token
+                self.pending = self.grant = False
+            return reply
+        if op == 8:
+            assert self.grant and data == self.token and self.state == State.READY
+            self.grant = False
+            self.state = State.RECEIVING
+            self.prepares += 1
+        elif op == 15:
+            assert data[:8] == self.window
+            if data[8:] == b"\x01":
+                assert self.state == State.RECEIVED
+                self.state = State.RECEIVING
+                self.window = b"nextfile"
+            else:
+                assert data[8:] == b"\x02"
+                self.state = State.READY
+            return reply
+        elif op in (12, 14):
+            assert self.state == State.TESTING and data[:8] == self.window
+            if not self.receipt and len(data) == 8:
+                reply[7] = 6
+                return reply
+            if not self.receipt:
+                assert self.grant and data[8:] == self.token
+            self.grant = False
+            self.state = State.READY if op == 12 else State.BUSY
+            return reply
+        else:
+            assert op in (7, 9)
+        reply = super().usb_send(dev, request[:5] + b"\x07" + request[6:]) if op == 8 else super().usb_send(dev, request)
+        if op != 9:
+            reply[:7] = request[:7]
+            reply[14] = self.grant or self.state in (State.RECEIVING, State.RECEIVED)
+        return reply
+
+
+with patch.object(firmware, "WEB", True), patch.object(firmware, "vialglue", create=True) as glue, \
+        patch.object(firmware.Unlocker, "unlock", side_effect=AssertionError("Unexpected Vial unlock")), \
+        patch.object(firmware, "DecisionDialog", firmware.WebUpgradeDialog):
+    for channel in (0, 1):
+        for manual in (False, True):
+            kb = device.keyboard = DfuKeyboard()
+            kb.typing = kb.config = channel
+            kb.unlocked = manual
+            page.rebuild(device)
+            page.refresh()
+            click = page.start_ble if channel else page.start_usb
+            glue.unlock_cancelled.return_value = True
+            click()
+            glue.dfu_prompt.assert_called_with("dfu_unlock", 10, "Esc", "Q")
+            page.dialog.poll()
+            assert not page.dialog and not kb.pending and not kb.grant
+            # Close can race the last successful status response.
+            glue.unlock_cancelled.side_effect = [False, True]
+            click()
+            page.dialog.poll()
+            assert not page.dialog and not kb.grant
+            glue.unlock_cancelled.side_effect = None
+            glue.unlock_cancelled.return_value = False
+            click()
+            kb.remaining = 4179
+            page.dialog.poll()
+            glue.unlock_status.assert_called_with(4179)
+            kb.remaining = 0
+            page.dialog.poll()
+            assert kb.grant and page.dialog.content["step"] == 1
+            page.finish_decision(page.dialog.token, 0)
+            assert not kb.grant and not page.dialog and kb.prepares == 0
+            click()
+            page.dialog.poll()
+            page.finish_decision(page.dialog.token, 1)
+            assert kb.prepares == 1 and kb.state == State.RECEIVING
+            old = kb.window
+            kb.state = State.RECEIVED
+            page.upload_event(old.hex(), "completed")
+            assert "locks Vial" not in page.dialog.content["detail"]
+            page.finish_decision(page.dialog.token, firmware.REPLACE)
+            assert kb.window != old and kb.state == State.RECEIVING
+            page.upload_event(old.hex(), "cancelled")
+            assert kb.state == State.RECEIVING
+            page.upload_event(kb.window.hex(), "cancelled")
+            assert kb.state == State.READY and kb.unlocked == manual
+            kb.state = State.RECEIVED
+            page.refresh()
+            click()
+            page.finish_decision(page.dialog.token, firmware.DISCARD)
+            assert kb.state == State.READY and not kb.trials and kb.unlocked == manual
+            for choice in (1, firmware.ROLLBACK):
+                kb.state = State.TESTING
+                page.refresh()
+                click()
+                page.finish_decision(page.dialog.token, choice)
+                assert isinstance(page.dialog, firmware.DfuUnlock)
+                page.dialog.poll()
+                assert kb.state == (State.READY if choice == 1 else State.BUSY)
+                assert not kb.grant and kb.unlocked == manual
+            kb.state, kb.receipt = State.TESTING, True
+            page.refresh()
+            click()
+            page.finish_decision(page.dialog.token, 1)
+            assert not page.dialog and kb.state == State.READY and kb.unlocked == manual
+    kb = device.keyboard = DfuKeyboard()
+    kb.layout = State.UF2
+    device.dev = kb.dev = Mock()
+    page.rebuild(device)
+    page.refresh()
+    assert not page.displayed.usb_signed and not page.displayed.trial_controls
+    page.perform(True, reboot=True)
+    page.dialog.poll()
+    assert kb.resets == 1 and not kb.unlocked
+    device.dev.close.assert_called_once()
+    page.deactivate()
+print("DFU-only unlock, cancellation, Replace/Discard, receipt fallback and UF2 PASS")

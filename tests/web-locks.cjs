@@ -77,11 +77,11 @@ async function test() {
     send(7, 42);
     assert.equal(wait, 30000);
     first.read_timeout();
-    for (const op of [11, 12, 14, 15]) {
+    for (const op of [11, 12, 14, 15, 16]) {
         let attached = false;
         first.MiniMiDfu.attachTrialReceipt = data => { attached = true; assert.equal(data[5], op); };
         send(op, 2);
-        assert.equal(attached, op !== 15);
+        assert.equal(attached, [11, 12, 14].includes(op));
         assert.equal(wait, 1500);
         assert(!first.acceptHidReport(report(7, 2)));
         assert(!first.acceptHidReport(report(op, 1)));

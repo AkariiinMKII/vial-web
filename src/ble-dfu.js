@@ -234,6 +234,8 @@ const MiniMiDfu = (() => {
     // Only the public window ID crosses the reboot in a status report.
     const receiptKey = "minimi.dfu.trial";
     function attachTrialReceipt(report) {
+        // An explicit, fresh DFU authorization takes precedence over a saved receipt.
+        if (report[5] !== 11 && report.subarray(16).some(Boolean)) return;
         const id = report.slice(8, 16).join("-");
         try {
             if (report[5] === 11) {
@@ -245,7 +247,7 @@ const MiniMiDfu = (() => {
                 if (receipt?.id === id && receipt.secret?.length === 16) report.set(receipt.secret, 16);
             }
         } catch {
-            // Storage may be unavailable. A fresh Vial unlock can authorize confirmation.
+            // Storage may be unavailable. A fresh unlock can authorize confirmation.
             report.fill(0, 16);
         }
     }
@@ -292,7 +294,7 @@ const MiniMiDfu = (() => {
                 if (data.byteLength !== 32) return;
                 const bytes = new Uint8Array(data.buffer, data.byteOffset, data.byteLength);
                 if (!report.subarray(0, 7).every((v, i) => bytes[i] === v)) return;
-                finish(bytes[7] === 0 && [4, 5, 6, 7].includes(bytes[8]) && bytes[9] === 2 &&
+                finish(bytes[7] === 0 && [4, 5, 6, 7, 8].includes(bytes[8]) && bytes[9] === 2 &&
                        bytes[12] === 5 && bytes.slice(24).join("-") === expected);
             }
             const timer = setTimeout(() => finish(false), 1500);
@@ -303,6 +305,7 @@ const MiniMiDfu = (() => {
 
     const titles = {
         unlock: "Unlock the keyboard",
+        dfu_unlock: "Authorize this firmware update",
         arm: "Open the upload window",
         trial: "Start the trial firmware",
         confirm: "Keep the trial firmware"
@@ -428,17 +431,39 @@ const MiniMiDfu = (() => {
         }
     }
 
+    let holdFrame;
     function unlockProgress(remaining) {
-        if (phase !== "unlock") return false;
+        if (phase !== "unlock" && phase !== "dfu_unlock") return false;
+        if (holdFrame !== undefined) {
+            cancelAnimationFrame(holdFrame);
+            holdFrame = undefined;
+        }
         if (remaining === null) {
             prompt({stage: "idle"});
             return true;
         }
-        // The MiniMi++ challenge counts down in 200 ms polls and resets on release.
         const dialog = document.getElementById("dfu_hold");
-        dialog.querySelector("time").textContent = (remaining / 5).toFixed(1) + " s";
         const progress = dialog.querySelector("progress");
-        progress.value = progress.max - remaining;
+        const timed = phase === "dfu_unlock";
+        const seconds = timed ? Math.ceil(remaining / 100) / 10 : remaining / 5;
+        dialog.querySelector("time").textContent = seconds.toFixed(1) + " s";
+        // Ordinary Vial reports polls. DFU reports actual milliseconds held.
+        const target = progress.max - remaining;
+        const from = progress.value;
+        // Smooth confirmed samples only. Never extrapolate through a lost reply
+        // or delay a reset, a key release or the final acknowledgement.
+        if (timed && remaining && target > from && typeof requestAnimationFrame === "function") {
+            const start = performance.now();
+            const draw = now => {
+                if (phase !== "dfu_unlock") return;
+                const ratio = Math.min(1, Math.max(0, now - start) / 100);
+                progress.value = from + (target - from) * ratio;
+                holdFrame = ratio < 1 ? requestAnimationFrame(draw) : undefined;
+            };
+            holdFrame = requestAnimationFrame(draw);
+        } else {
+            progress.value = target;
+        }
         return true;
     }
 
@@ -506,7 +531,7 @@ const MiniMiDfu = (() => {
         }
         if (!changed || uploading) return;
         if (stage === "trial" && upload.open) upload.close();
-        const unlock = stage === "unlock";
+        const unlock = stage === "unlock" || stage === "dfu_unlock";
         const keys = hold.querySelectorAll("kbd");
         keys[0].textContent = left;
         keys[1].textContent = right;
@@ -516,7 +541,9 @@ const MiniMiDfu = (() => {
             ? "Hold both keys until the bar fills, then release."
             : "Hold both modifiers, then press D.<br><strong>Hold all three for 5 seconds, then release.</strong>";
         hold.querySelector("progress").hidden = !unlock;
-        hold.querySelector("small").textContent = unlock
+        hold.querySelector("small").textContent = stage === "dfu_unlock"
+            ? "This authorizes only this update. Vial security settings stay unchanged."
+            : unlock
             ? "Unlock only on a trusted computer. Use Security → Lock when finished."
             : stage === "confirm" ? "Hiding these instructions does not confirm the update. Restarting before confirmation requests a rollback."
             : "Time left to complete the hold and release the keys.";
@@ -530,7 +557,11 @@ const MiniMiDfu = (() => {
             _vialglue_cancel_unlock();
         };
         hold.oncancel = event => { if (unlock) event.preventDefault(); };
-        if (unlock) unlockProgress(50);
+        if (unlock) {
+            const bar = hold.querySelector("progress");
+            bar.max = stage === "dfu_unlock" ? seconds * 1000 : 50;
+            unlockProgress(bar.max);
+        }
         hold.showModal();
     }
 
