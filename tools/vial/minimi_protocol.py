@@ -31,6 +31,47 @@ AUTO_USB = 1
 INDEPENDENT_VIAL = 2
 
 
+# One bit per physical HID usage pair, in the firmware's report order.
+ALT_GUI_LEFT, ALT_GUI_RIGHT = 1, 2
+CTRL_GUI_LEFT, CTRL_GUI_RIGHT = 4, 8
+CTRL_CAPS, GRAVE_ESC, BACKSLASH_BACKSPACE = 16, 32, 64
+ALT_GUI = ALT_GUI_LEFT | ALT_GUI_RIGHT
+SWAP_PAIRS = {
+    ALT_GUI_LEFT: (0xe2, 0xe3), ALT_GUI_RIGHT: (0xe6, 0xe7),
+    CTRL_GUI_LEFT: (0xe0, 0xe3), CTRL_GUI_RIGHT: (0xe4, 0xe7),
+    CTRL_CAPS: (0xe0, 0x39), GRAVE_ESC: (0x35, 0x29), BACKSLASH_BACKSPACE: (0x31, 0x2a),
+}
+
+
+def swap_usages(mask):
+    result = {}
+    for bit, (a, b) in SWAP_PAIRS.items():
+        if mask & bit:
+            if a in result or b in result:
+                raise ValueError("Conflicting key swaps")
+            result[a], result[b] = b, a
+    return result
+
+
+def host_label(channel, host):
+    """The three-bit host code is scoped to the typing transport, even with a pinned Vial link."""
+    labels = ("Unknown", "Apple (USB signature)", "Apple (device model)", "Apple (ANCS)",
+              "Android (AIS)" if channel else "Windows (USB)",
+              "Linux-like (BlueZ)" if channel else "Linux-like (USB)", "Detecting…", "Disconnected")
+    return labels[host]
+
+
+def decode_mapping(data):
+    """Decode the three-byte typing status without an additional HID request."""
+    applied, target, route = data
+    if not applied & 0x80 or target & 0x80 or route >> 5 > 4:
+        raise ValueError("Unexpected keyboard mapping format")
+    applied &= 0x7f
+    for mask in (applied, target):
+        swap_usages(mask)  # Reject conflicting mappings before displaying either state.
+    return route & 3, (route >> 2) & 7, route >> 5, applied, applied ^ target
+
+
 def reset_section(draft, defaults, section):
     result = bytearray(draft)
     for index in SECTION_FIELDS[section]:

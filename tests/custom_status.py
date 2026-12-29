@@ -12,7 +12,7 @@ class Keyboard:
     keyboard_id = MINIMI_VIAL_UID
     dev = None
     reads = 0
-    flags = 0
+    masks = (0, 0)
     offline = False
 
     def usb_send(self, dev, request):
@@ -24,7 +24,8 @@ class Keyboard:
         reply[:7] = request[:7]
         reply[OPTIONS] = bytes((2, 1, 5, 0, 1, 5, 9, 9, 13, 15, 0, 0, 1, 1, 15, 3, 30))
         # Configure over USB while typing on CH2.
-        reply[HOST] = bytes((2, 3, 4 | self.flags))
+        applied, target = self.masks
+        reply[HOST] = bytes((0x80 | applied, target, 0x2e))
         reply[REVISION] = self.reads.to_bytes(4, "little")
         return reply
 
@@ -56,15 +57,15 @@ draft, revision = page.encode(), page.revision
 bar.setValue(bar.maximum())
 assert keyboard.reads == 2 and page.mapping.text() == "Unswapped"
 assert page.configuration.text() == "USB" and page.output.text() == "Bluetooth CH2"
-keyboard.flags = 2
+keyboard.masks = (0, 3)
 page.poll_host()
 assert page.mapping.text() == "Unswapped" and not page.toggle_swap.isEnabled()
-keyboard.flags = 1
+keyboard.masks = (3, 3)
 for _ in range(8):
     page.poll_host()
 assert keyboard.reads == 7 and not page.host_timer.isActive()
 assert page.mapping.text() == "Swapped" and page.toggle_swap.isEnabled()
-keyboard.flags = 0
+keyboard.masks = (0, 0)
 page.refresh_status.click()
 assert keyboard.reads == 8 and page.mapping.text() == "Unswapped"
 assert (page.encode(), page.revision) == (draft, revision)
@@ -76,6 +77,16 @@ assert keyboard.reads == 9
 page.deactivate()
 page.poll_host()
 assert keyboard.reads == 9
+# The typing transport determines the label even if the configuration link differs.
+for channel in range(4):
+    for pin in range(5):
+        for code, usb, ble in ((4, "Windows (USB)", "Android (AIS)"),
+                               (5, "Linux-like (USB)", "Linux-like (BlueZ)")):
+            page.show_host(bytes((0x80, 0, (pin << 5) | (code << 2) | channel)))
+            assert page.host.text() == (ble if channel else usb)
+            assert page.swap_channel == channel and page.mapping.text() == "Unswapped"
+            assert page.separate_channels == bool(pin and pin - 1 != channel)
+assert (page.encode(), page.revision) == (draft, revision)
 keyboard.offline = True
 page.activate()
 page.poll_host()
