@@ -53,16 +53,13 @@ body {
     display: none;
 }
 #startup.reconnecting { background: #202124; }
-#startup:not(.reconnecting) :is(.dfu-steps, h3, .dfu-versions) { display: none; }
+#startup.reconnecting #startup_btn,
+#startup:not(.reconnecting) :is(.dfu-header, .dfu-notice),
+#ble_dfu:has(input:enabled, output.error) .dfu-notice { display: none; }
 #startup.reconnecting #connection_error {
     text-align: left;
     margin: 0;
     font-variant-numeric: tabular-nums;
-}
-#startup.reconnecting #startup_btn {
-    min-width: 0;
-    margin-top: auto;
-    align-self: end;
 }
 #version {
     position: absolute;
@@ -108,7 +105,7 @@ body {
 #startup.reconnecting #startup_inner, .dfu-dialog {
     box-sizing: border-box;
     width: min(480px, calc(100vw - 32px));
-    min-height: min(376px, calc(100dvh - 32px));
+    min-height: min(408px, calc(100dvh - 32px));
     max-height: calc(100dvh - 32px);
     overflow: auto;
     padding: 19px;
@@ -127,59 +124,81 @@ body {
     gap: 12px;
 }
 .dfu-dialog::backdrop { background: rgb(0 0 0 / 53%); }
-.dfu-dialog p, .dfu-dialog h3, #startup.reconnecting h3 { margin: 0; }
+.dfu-dialog p, .dfu-dialog h3, #startup.reconnecting :is(h3, .dfu-notice) { margin: 0; }
 .dfu-dialog h3, #startup.reconnecting h3 { font-size: 18px; line-height: 22px; }
+.dfu-notice,
 #hold_help,
 #dfu_decision[data-step="1"] .description,
-#dfu_decision[data-step="3"] .detail,
-#dfu_decision[data-step="4"] .description,
-#ble_dfu:has(input:enabled) output:not(.error) {
+#dfu_decision[data-step="4"] .description {
     font-size: 16px;
     font-weight: 600;
     line-height: 20px;
     text-wrap: balance;
 }
-.dfu-steps {
-    display: grid;
-    grid-template-columns: repeat(4, 1fr);
-    position: relative;
-    isolation: isolate;
-    background: #222529;
-    border-radius: 8px;
-    padding: 4px;
-    text-align: center;
-    font: bold 13px/28px system-ui, sans-serif;
-    color: #c2c8cf;
+.dfu-header {
+    display: flex;
+    align-items: center;
+    gap: 12px;
+    min-height: 44px;
 }
-.dfu-steps::before {
+.dfu-header h3 { flex: 1; text-wrap: balance; }
+/* Keep the same outer diameter as the Qt DFU checklist, independent of glyph metrics. */
+.dfu-steps, .upload-checklist { --bead: 20px; }
+.dfu-steps {
+    --link: 10px;
+    display: flex;
+    gap: var(--link);
+    counter-reset: step;
+}
+.dfu-steps[hidden] { display: none; }
+.dfu-steps span, .upload-checklist li::before {
+    display: grid;
+    place-items: center;
+    width: var(--bead);
+    height: var(--bead);
+    border-radius: 50%;
+    font: 700 12px/1 system-ui, sans-serif;
+    box-shadow: inset 0 0 0 1px #818992;
+}
+.dfu-steps span {
+    counter-increment: step;
+    position: relative;
+}
+.dfu-steps [aria-current]::before { content: counter(step); }
+.dfu-steps span:not(:last-child)::after {
     content: "";
     position: absolute;
-    inset: 4px auto 4px 4px;
-    width: calc((100% - 8px) / 4);
-    background: #24638c;
-    border-radius: 5px;
-    z-index: -1;
-    transform: translateX(100%);
-    animation: slide-step 260ms cubic-bezier(.3333, 1, .6667, 1);
+    left: 100%;
+    width: var(--link);
+    height: 2px;
+    background: #818992;
 }
-#startup .dfu-steps::before { transform: translateX(200%); animation: none; }
-#dfu_decision .dfu-steps::before { transform: translateX(var(--step-position)); animation: none; }
-#dfu_decision[data-step="3"] .dfu-steps::before { animation: slide-restart 260ms cubic-bezier(.3333, 1, .6667, 1); }
-@keyframes slide-restart { from { transform: translateX(100%); } }
-.dfu-steps[hidden] { display: none; }
-.dfu-steps [aria-current] { color: white; }
-@keyframes slide-step { from { transform: translateX(0); } }
-@media (prefers-reduced-motion: reduce) {
-    .dfu-steps::before, #dfu_decision[data-step="3"] .dfu-steps::before { animation: none; }
+.dfu-steps [aria-current], .upload-checklist .active::before {
+    color: #142535;
+    background: #80cbff;
+    box-shadow: none;
 }
-.dfu-dialog progress, .dfu-dialog progress[hidden] + .dfu-actions { margin-top: auto; }
+.dfu-steps span:has(~ [aria-current]), #ble_dfu .ready { color: #74df9f; }
+.dfu-steps span:has(~ [aria-current]), .upload-checklist .ready::before {
+    background: #203d34;
+    box-shadow: inset 0 0 0 1px currentColor;
+}
+.dfu-steps span:has(~ [aria-current])::before, .upload-checklist .ready::before { content: "✓"; }
+.dfu-steps span:has(~ [aria-current])::after { background: currentColor; }
+@media (prefers-reduced-motion: no-preference) {
+    .dfu-header h3 { animation: dfu-title-in 180ms ease-out; }
+}
+@keyframes dfu-title-in { from { opacity: 0; transform: translateY(4px); } }
+/* Align the bottom of the acknowledgement input with the progress bar on later steps. */
+.dfu-dialog progress, #dfu_decision strong { margin-top: auto; }
+.dfu-dialog progress, #dfu_decision input { margin-bottom: 12px; }
 .dfu-actions {
     display: flex;
     gap: 12px;
     justify-content: flex-end;
     flex-wrap: wrap;
 }
-#startup.reconnecting #startup_btn, .dfu-dialog button, #ble_dfu .file-button {
+.dfu-dialog button, #ble_dfu .file-button {
     background: #44494f;
     color: white;
     box-sizing: border-box;
@@ -196,15 +215,21 @@ body {
 .dfu-dialog :focus-visible { outline: 2px solid #80cbff; outline-offset: 2px; }
 .dfu-dialog .primary:enabled { background: #185985; border-color: #67b6ec; }
 .dfu-dialog .primary:enabled:hover { background: #226e9f; }
-#dfu_decision [hidden] { display: none; }
-#dfu_decision button {
+#dfu_rollback {
+    justify-content: center;
+    text-align: center;
+    text-wrap: balance;
+}
+#ble_dfu[data-step="3"] .primary, #dfu_decision[data-step="4"] .primary { margin-left: auto; }
+.dfu-actions button[hidden], #dfu_decision [hidden], #dfu_decision p:empty { display: none; }
+.dfu-actions button {
     display: inline-flex;
     align-items: center;
     justify-content: center;
     gap: var(--button-inset);
     font-variant-numeric: tabular-nums;
 }
-#dfu_decision button span { text-align: start; }
+.dfu-actions button span { text-align: start; }
 #dfu_decision strong { font: 700 18px/1.25 system-ui, sans-serif; cursor: text; user-select: text; }
 #dfu_decision input {
     width: 100%;
@@ -221,10 +246,17 @@ body {
     font-variant-numeric: tabular-nums;
     color: #80cbff;
 }
-.dfu-dialog time.urgent { color: #ff977c; }
+#dfu_hold time.urgent { color: #ff977c; }
+#ble_dfu time {
+    flex: 1;
+    align-self: center;
+    color: #adb3ba;
+    font-size: 12px;
+    font-weight: 400;
+    line-height: 16px;
+}
 .dfu-dialog time:empty { display: none; }
-.dfu-dialog progress { width: 100%; margin-bottom: 12px; }
-.dfu-dialog header { display: flex; align-items: baseline; justify-content: space-between; gap: 12px; }
+.dfu-dialog progress { width: 100%; }
 #dfu_hold .keys {
     display: flex;
     align-items: center;
@@ -261,9 +293,33 @@ body {
     padding: 7px;
     overflow-wrap: anywhere;
 }
-#ble_dfu output { min-height: 40px; overflow-wrap: anywhere; }
-#ble_dfu output.error { color: #ff8585; }
+#ble_dfu output { min-height: 20px; overflow-wrap: anywhere; }
+#ble_dfu .error { color: #ff9090; }
+.upload-checklist {
+    list-style: none;
+    margin: 0;
+    padding: 0;
+    font-variant-numeric: tabular-nums;
+}
+.upload-checklist li:not([hidden]) {
+    display: grid;
+    grid-template-columns: var(--bead) 1fr auto;
+    align-items: center;
+    gap: 8px;
+}
+.upload-checklist li + li { margin-top: 6px; }
+.upload-checklist .pending { color: #b4bac3; }
+.upload-checklist .pending::before, .upload-checklist .active::before { content: ""; }
+.upload-checklist .error::before {
+    content: "×";
+    background: #492d32;
+    box-shadow: inset 0 0 0 1px currentColor;
+}
 #ble_dfu label {
+    /* Give the drop target the space left by short status messages. */
+    flex-grow: 1;
+    box-sizing: border-box;
+    max-height: 86px;
     position: relative;
     border: 2px solid #8a9099;
     border-radius: 6px;
@@ -271,11 +327,11 @@ body {
     grid-template-columns: auto minmax(0, 1fr);
     align-items: center;
     gap: 10px;
-    padding: 10px 12px;
+    padding: 16px 12px;
     text-align: left;
     cursor: pointer;
 }
-#ble_dfu label:has(input:disabled) { cursor: default; opacity: .65; }
+#ble_dfu label:has(input:disabled) { display: none; }
 #ble_dfu label.dragging, #ble_dfu label:focus-within {
     border-color: #80cbff;
     background-color: #80cbff18;
@@ -292,8 +348,24 @@ body {
 }
 #ble_dfu .file-button { display: grid; place-items: center; height: 30px; }
 #ble_dfu .file-name { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+@media (max-width: 511px) {
+    .dfu-header { gap: 8px; }
+    .dfu-steps { --link: 4px; }
+    /* Reserve two lines for the connection reminder on narrow screens. */
+    #startup.reconnecting #startup_inner, .dfu-dialog {
+        min-height: min(440px, calc(100dvh - 32px));
+    }
+}
+@media (max-width: 490px) {
+    #ble_dfu[data-step="3"] button { --button-inset: 8px; font-size: 13px; }
+}
+@media (max-width: 440px) {
+    #dfu_decision[data-step="4"] button { --button-inset: 8px; font-size: 13px; }
+}
+@media (max-width: 385px) {
+    #ble_dfu[data-step="3"] button { --button-inset: 5px; font-size: 12px; }
+}
 @media (max-width: 400px) {
-    .dfu-steps { font-size: 11px; }
     .dfu-actions { gap: 8px; }
 }
 </style>
@@ -302,11 +374,13 @@ body {
 
 <div id="startup">
     <div id="startup_inner">
-        <div class="dfu-steps" role="group" aria-label="Step 3 of 4">
-            <span>1 Authorize</span><span>2 Upload</span><span aria-current="step">3 Restart</span><span>4 Confirm</span>
-        </div>
-        <h3>Reconnecting to MiniMi++</h3>
-        <div class="dfu-versions" hidden></div>
+        <header class="dfu-header">
+            <div class="dfu-steps" role="img" aria-label="Step 3 of 4">
+                <span></span><span></span><span aria-current="step"></span><span></span>
+            </div>
+            <h3>Reconnecting to keyboard…</h3>
+        </header>
+        <p class="dfu-notice">Do not close this tab or disconnect the keyboard.</p>
         <p id="connection_error" role="alert" hidden></p>
         <input id="startup_btn" type="button" onclick="connect()" value="Start Vial" disabled="true" />
         <div id="error" style="display:none">
@@ -339,40 +413,58 @@ body {
     <div class="dfu-actions"><button>Hide</button></div>
 </dialog>
 <dialog class="dfu-dialog" id="dfu_decision" aria-labelledby="decision_title">
-    <div class="dfu-steps" role="group">
-        <span>1 Authorize</span><span>2 Upload</span><span>3 Restart</span><span>4 Confirm</span>
-    </div>
-    <h3 id="decision_title"></h3>
+    <header class="dfu-header">
+        <div class="dfu-steps" role="img">
+            <span></span><span></span><span></span><span></span>
+        </div>
+        <h3 id="decision_title"></h3>
+    </header>
     <div class="dfu-versions" hidden></div>
     <p class="description"></p>
     <p class="detail"></p>
+    <p class="rollback-note"></p>
     <strong hidden></strong>
-    <input type="text" aria-label="Risk acknowledgement" placeholder="Paste or type the statement here"
+    <input type="text" aria-label="Risk acknowledgement" placeholder="Enter the statement shown above."
            autocomplete="off" spellcheck="false" hidden />
-    <progress aria-label="Time remaining" hidden></progress>
+    <progress aria-label="Confirmation countdown" hidden></progress>
     <div class="dfu-actions">
+        <button class="rollback" hidden>Rollback</button>
         <button class="primary"></button>
         <button class="close" autofocus>Cancel</button>
     </div>
 </dialog>
+<dialog class="dfu-dialog" id="dfu_rollback" aria-labelledby="rollback_title" closedby="none">
+    <h3 id="rollback_title">The keyboard is restarting...</h3>
+    <p>The previous firmware will be restored after the restart. Please keep the keyboard powered on.</p>
+    <p id="rollback_countdown" role="timer"></p>
+</dialog>
+
 <dialog class="dfu-dialog" id="ble_dfu" aria-labelledby="ble_dfu_title">
-    <div class="dfu-steps" role="group" aria-label="Step 2 of 4">
-        <span>1 Authorize</span><span aria-current="step">2 Upload</span><span>3 Restart</span><span>4 Confirm</span>
-    </div>
-    <header>
-        <h3 id="ble_dfu_title">Firmware upload</h3>
-        <time aria-label="Upload window time remaining"></time>
+    <header class="dfu-header">
+        <div class="dfu-steps" role="img" aria-label="Step 2 of 4">
+            <span></span><span aria-current="step"></span><span></span><span></span>
+        </div>
+        <h3 id="ble_dfu_title">Upload firmware</h3>
     </header>
     <div class="dfu-versions" aria-live="polite" hidden></div>
-    <output aria-live="polite"></output>
     <label>
         <input type="file" accept=".bin" aria-label="Choose a signed .bin file">
         <span class="file-button" aria-hidden="true">Choose File</span>
         <span class="file-name" dir="auto" aria-hidden="true"></span>
     </label>
+    <p class="dfu-notice">Do not close this tab or disconnect the keyboard.</p>
+    <ul class="upload-checklist" aria-label="Upload status" hidden>
+        <li>Update slot<span></span></li>
+        <li>Firmware upload<span></span></li>
+        <li>Restart<span></span></li>
+    </ul>
+    <output aria-live="polite"></output>
     <progress value="0" max="1" aria-label="Firmware upload progress"></progress>
     <div class="dfu-actions">
-        <button class="primary" disabled>Choose keyboard and upload</button>
+        <time aria-label="Upload window time remaining"></time>
+        <button class="discard" hidden>Discard</button>
+        <button class="replace" hidden>Replace</button>
+        <button class="primary" disabled>Upload</button>
         <button class="close">Close</button>
     </div>
 </dialog>
@@ -425,7 +517,7 @@ body {
     function isFirmwareReport(data) {
         // The MiniMi++ protocol echoes the version, opcode and sequence.
         return data.length === 32 && data[0] === 8 && data[1] === 0 &&
-            data[2] === 77 && data[3] === 80 && [7, 8, 9, 11, 12].includes(data[5]);
+            data[2] === 77 && data[3] === 80 && [7, 8, 9, 11, 12, 14, 15].includes(data[5]);
     }
 
     function acceptHidReport(view) {
@@ -538,7 +630,7 @@ body {
             pendingFirmwareRequest = useStandardDevice && isFirmwareReport(data) ? data.slice(0, 7) : null;
             // Sparse BLE polls can span a peripheral latency interval.
             if (pendingFirmwareRequest && data[4] === 7 && data[7] === 255 &&
-                (data[5] === 11 || data[5] === 12)) MiniMiDfu.attachTrialReceipt(data);
+                [11, 12, 14].includes(data[5])) MiniMiDfu.attachTrialReceipt(data);
             const timeout = !pendingFirmwareRequest ? 500 :
                 data[5] === 7 ? MiniMiDfu.responseTimeout(1500) : 1500;
             const timer = g_read_timeout = setTimeout(read_timeout, timeout);
@@ -565,10 +657,12 @@ body {
             const {content} = e.data;
             if (content.close) return MiniMiDfu.closeDecision(content.token);
             if (!g_device || !Number.isSafeInteger(content.token)) return;
-            MiniMiDfu.decision(content, accepted => {
+            MiniMiDfu.decision(content, choice => {
+                // Pass only the known Qt dialog result codes to the worker.
+                const result = {accept: 1, rollback: 2, replace: 3, discard: 4}[choice] ?? 0;
                 Module.canvas.focus({preventScroll: true});
                 PThread.runningWorkers[0].postMessage({
-                    cmd: "py", payload: `webmain.window.minimi_upgrade.finish_decision(${content.token}, ${accepted ? "True" : "False"})`
+                    cmd: "py", payload: `webmain.window.minimi_upgrade.finish_decision(${content.token}, ${result})`
                 });
             });
         } else if (e.data.cmd == "dfu_upload") {
@@ -680,34 +774,26 @@ body {
     }
 
     async function reconnectTrial({id, started}) {
-        const btn = document.getElementById("startup_btn");
         const message = document.getElementById("connection_error");
-        let cancelled = false;
-        const startup = document.getElementById("startup");
-        startup.className = "reconnecting";
-        MiniMiDfu.showReconnectVersions(startup, id);
-        btn.value = "Cancel";
-        btn.disabled = false;
-        btn.onclick = () => { cancelled = true; connectionError("Automatic reconnect cancelled."); };
+        document.getElementById("startup").className = "reconnecting";
         message.hidden = false;
         try {
-            while (!cancelled && Date.now() - started < MiniMiDfu.reconnectMs) {
+            while (Date.now() - started < MiniMiDfu.reconnectMs) {
                 const elapsed = Date.now() - started;
                 message.textContent = elapsed < 3000
-                    ? "Restarting the keyboard. Looking for it in " + Math.ceil((3000 - elapsed) / 1000) + " s…"
-                    : "Waiting for the keyboard to return. " + Math.ceil((MiniMiDfu.reconnectMs - elapsed) / 1000) + " s left…";
+                    ? "Restarting. Checking again in " + Math.ceil((3000 - elapsed) / 1000) + " s…"
+                    : "Waiting for the connection. " + Math.ceil((MiniMiDfu.reconnectMs - elapsed) / 1000) + " s left…";
                 if (elapsed >= 3000) {
                     const devices = (await navigator.hid.getDevices()).filter(device =>
                         device.vendorId === 0xA1CA && device.productId === 0x323E &&
                         device.collections.some(c => c.usagePage === 0xFF60 && c.usage === 0x61));
-                    if (cancelled) return;
-                    if (devices.length > 1) break;
+                    if (devices.length > 1 || Date.now() - started >= MiniMiDfu.reconnectMs) break;
                     if (devices.length === 1) return connect({device: devices[0], trialId: id});
                 }
                 await new Promise(resolve => setTimeout(resolve, 1000));
             }
         } catch { /* No automatic device access. Leave the normal chooser available. */ }
-        if (!cancelled) connectionError("Select MiniMi++ manually to check the running firmware.");
+        connectionError("Select the keyboard manually to check the running firmware.");
     }
 
     async function connect(reconnect) {
@@ -743,17 +829,40 @@ body {
         }
     }
 
+    function showRollbackNotice() {
+        const dialog = document.getElementById("dfu_rollback");
+        dialog.oncancel = event => event.preventDefault();
+        dialog.showModal();
+        const countdown = document.getElementById("rollback_countdown");
+        const deadline = performance.now() + 10000;
+        function tick() {
+            const remaining = Math.ceil(deadline - performance.now());
+            if (remaining <= 0) return location.reload();
+            const seconds = Math.ceil(remaining / 1000);
+            countdown.textContent = "Returning to the start page in " + seconds +
+                (seconds === 1 ? " second." : " seconds.");
+            // Align each tick to the deadline even after a background tab resumes.
+            setTimeout(tick, remaining % 1000 || 1000);
+        }
+        tick();
+    }
+
     function startWorker(device) {
         device.oninputreport = function(ev) {
             if (!acceptHidReport(ev.data)) return;
-            if (pendingFirmwareRequest?.[5] === 11 && ev.data.getUint8(7) === 0) {
+            const acknowledged = pendingFirmwareRequest && ev.data.getUint8(7) === 0
+                ? pendingFirmwareRequest[5] : null;
+            if ([12, 14, 15].includes(acknowledged)) MiniMiDfu.clearTrialReceipt();
+            if (acknowledged === 11) {
                 MiniMiDfu.rememberRestart();
                 restarting = true;
                 // Some platforms re-enumerate without a WebHID disconnect event.
                 restartTimeout = setTimeout(() => finishSession?.(true), 3000);
+            } else if (acknowledged === 14) {
+                // Release HID now so a disconnect cannot cut the rollback notice short.
+                finishSession(false);
+                showRollbackNotice();
             }
-            if (pendingFirmwareRequest?.[5] === 12 && ev.data.getUint8(7) === 0)
-                MiniMiDfu.clearTrialReceipt();
             pendingFirmwareRequest = null;
             clearTimeout(g_read_timeout);
             g_read_timeout = null;

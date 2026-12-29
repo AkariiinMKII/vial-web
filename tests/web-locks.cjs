@@ -3,6 +3,7 @@ const assert = require("node:assert/strict");
 const fs = require("node:fs");
 const vm = require("node:vm");
 const html = fs.readFileSync(require.resolve("../src/index.html"), "utf8");
+assert(!html.split('id="startup_inner"')[1].split('id="startup_btn"')[0].includes("dfu-versions"));
 const script = new vm.Script(html.match(/<script>([\s\S]*?)<\/script>/)[1]);
 const tick = () => new Promise(resolve => setImmediate(resolve));
 const held = new Set();
@@ -16,7 +17,7 @@ const locks = {
     }
 };
 
-function tab(productId = 0x323e) {
+function tab(productId = 0x323e, {runWorker = false} = {}) {
     const device = {
         vendorId: 0xa1ca, productId, opens: 0,
         async open() { this.opens++; this.opened = true; },
@@ -26,7 +27,7 @@ function tab(productId = 0x323e) {
     hid.requestDevice = async () => [device];
     const elements = {};
     const page = vm.createContext({
-        MiniMiDfu: {prompt() {}, closeDecision() {}, showReconnectVersions() {}, reconnectMs: 60000, responseTimeout: ms => ms},
+        MiniMiDfu: {prompt() {}, closeDecision() {}, reconnectMs: 60000, responseTimeout: ms => ms},
         navigator: {hid, locks}, window: {}, HTMLCanvasElement: class {},
         document: {getElementById: id => elements[id] ??= Object.assign(new EventTarget(), {style: {}})},
         location: {reload() { page.reloaded = true; }},
@@ -34,7 +35,7 @@ function tab(productId = 0x323e) {
     });
     page.HTMLCanvasElement.prototype.transferControlToOffscreen = () => {};
     script.runInContext(page);
-    page.startWorker = () => {};
+    if (!runWorker) page.startWorker = () => {};
     page.device = device;
     page.disconnect = (target = device) =>
         hid.dispatchEvent(Object.assign(new Event("disconnect"), {device: target}));
@@ -76,9 +77,11 @@ async function test() {
     send(7, 42);
     assert.equal(wait, 30000);
     first.read_timeout();
-    for (const op of [11, 12]) {
-        first.MiniMiDfu.attachTrialReceipt = data => { assert.equal(data[5], op); };
+    for (const op of [11, 12, 14, 15]) {
+        let attached = false;
+        first.MiniMiDfu.attachTrialReceipt = data => { attached = true; assert.equal(data[5], op); };
         send(op, 2);
+        assert.equal(attached, op !== 15);
         assert.equal(wait, 1500);
         assert(!first.acceptHidReport(report(7, 2)));
         assert(!first.acceptHidReport(report(op, 1)));
@@ -193,18 +196,20 @@ async function test() {
     await resume("trial");
     assert.equal(resumed.device.opens, opens);
     assert.match(resumed.get("connection_error").textContent, /manually/);
-    // Cancelling during device enumeration must not open a late result.
-    const cancelled = tab();
-    cancelled.device.collections = resumed.device.collections;
-    let complete;
-    cancelled.navigator.hid.getDevices = () => new Promise(resolve => { complete = resolve; });
-    const pending = cancelled.reconnectTrial({id: "trial", started: Date.now() - 4000});
-    cancelled.get("startup_btn").onclick();
-    complete([cancelled.device]);
-    await pending;
-    assert.equal(cancelled.device.opens, 0);
-    assert.equal(cancelled.get("startup_btn").value, "Start Vial");
-    assert.match(cancelled.get("connection_error").textContent, /cancelled/);
+
+    // A slow enumeration must not open the device after the reconnect deadline.
+    const late = tab();
+    late.device.collections = resumed.device.collections;
+    late.Date = {now: () => 4000};
+    late.navigator.hid.getDevices = async () => {
+        assert.equal(late.get("startup").className, "reconnecting");
+        late.Date.now = () => late.MiniMiDfu.reconnectMs;
+        return [late.device];
+    };
+    await late.reconnectTrial({id: "trial", started: 0});
+    assert.equal(late.device.opens, 0);
+    assert.equal(late.get("startup").className, "");
+    assert.equal(late.get("startup_btn").value, "Start Vial");
 
     const missing = tab();
     let elapsed = 0, attempts = 0;
@@ -216,6 +221,68 @@ async function test() {
     assert.equal(attempts, 57);
     assert.equal(missing.get("startup_btn").value, "Start Vial");
     assert.match(missing.get("connection_error").textContent, /manually/);
+    assert.equal(missing.get("startup").className, "");
+    assert.equal(missing.get("startup_btn").disabled, false);
+    const manual = missing.get("startup_btn").onclick();
+    await tick();
+    assert(missing.device.opened);
+    missing.disconnect();
+    await manual;
+
+    // Only an accepted rollback ends HID and starts the ten-second countdown.
+    const rollback = tab(0x323e, {runWorker: true});
+    const timers = new Map();
+    const noop = () => {};
+    let now = 0;
+    Object.assign(rollback, {
+        performance: {now: () => now},
+        setTimeout(fn, ms) { timers.set(ms, fn); return ms; },
+        clearTimeout(ms) { timers.delete(ms); },
+        setInterval: noop, PThread: {runningWorkers: [{postMessage: noop}]},
+        allocateUTF8: noop, _vialglue_set_device_desc: noop,
+        _malloc: () => 0, _free: noop, setValue: noop, _vialglue_set_response: noop
+    });
+    let cleared = 0;
+    rollback.MiniMiDfu.attachTrialReceipt = noop;
+    rollback.MiniMiDfu.clearTrialReceipt = () => cleared++;
+    rollback.device.sendReport = async () => {};
+    const notice = rollback.get("dfu_rollback");
+    notice.showModal = () => { notice.open = true; };
+    const rollingBack = rollback.connect();
+    await tick();
+    const requestRollback = seq => rollback.my_onmessage({
+        data: {cmd: "write_device", data: new Uint8Array(report(14, seq, 255).buffer)}
+    });
+    requestRollback(1);
+    rollback.device.oninputreport({data: report(14, 1, 1)});
+    assert(!notice.open && !timers.size && !cleared && rollback.device.opened);
+    requestRollback(2);
+    rollback.device.oninputreport({data: report(14, 1)});
+    assert(!notice.open && !cleared);
+    rollback.device.oninputreport({data: report(14, 2)});
+    rollback.disconnect();
+    rollback.message("close_device");
+    await rollingBack;
+    assert.equal(cleared, 1);
+    assert(!held.size && !rollback.device.opened && notice.open && !rollback.reloaded);
+    const countdown = rollback.get("rollback_countdown");
+    function advanceTo(time) {
+        assert.equal(timers.size, 1);
+        const [timer] = timers.values();
+        timers.clear();
+        now = time;
+        timer();
+    }
+    assert.equal(countdown.textContent, "Returning to the start page in 10 seconds.");
+    assert(timers.has(1000));
+    advanceTo(3250); // A delayed callback should skip the missed ticks.
+    assert.equal(countdown.textContent, "Returning to the start page in 7 seconds.");
+    assert(timers.has(750));
+    advanceTo(9000);
+    assert.equal(countdown.textContent, "Returning to the start page in 1 second.");
+    assert(!rollback.reloaded);
+    advanceTo(10000);
+    assert(rollback.reloaded && !timers.size);
 
     const fallback = tab();
     delete fallback.navigator.locks;

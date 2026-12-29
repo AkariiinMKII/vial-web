@@ -3,10 +3,11 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 from PyQt5.QtCore import QEvent, QPoint
-from PyQt5.QtWidgets import QApplication, QMessageBox, QPushButton, QWidget
+from PyQt5.QtWidgets import QApplication, QLabel, QMessageBox, QPushButton, QWidget
 from editor import minimi_firmware as firmware
 from main_window import MainWindow
 from vial_device import VialKeyboard
+from themes import palettes
 from editor.minimi_protocol import MINIMI_VIAL_UID, FirmwareStatus as State
 
 app = QApplication([])
@@ -18,11 +19,20 @@ host.show()
 app.processEvents()
 
 
+def check_step(dialog, step):
+    heading = dialog.findChild(QLabel, "dfuHeading")
+    assert heading.text() == dialog.windowTitle()
+    assert dialog.steps.accessibleName() == f"Step {step} of 4"
+    assert dialog.steps.step == step
+    assert dialog.steps.geometry().right() < heading.x()
+    assert abs(dialog.steps.geometry().center().y() - heading.geometry().center().y()) <= 1
+
+
 class Keyboard:
     keyboard_id = MINIMI_VIAL_UID
     dev = None
     layout, typing, config, state = State.UF2, 0, 0, State.READY
-    resets = prepares = version_reads = trials = confirms = 0
+    resets = prepares = version_reads = trials = confirms = rollbacks = replacements = 0
     window = b"12345678"
     schema = 2
     seconds = 30
@@ -49,14 +59,24 @@ class Keyboard:
             return request.ljust(32, b"\0")
         if request == b"\xfe\x05":
             return bytes((self.unlocked, 0, 0, 0, 0, 1)) + b"\xff" * 26
-        assert request[5] in (5, 7, 8, 9, 11, 12)
-        if request[5] in (11, 12):
+        assert request[5] in (5, 7, 8, 9, 11, 12, 14, 15)
+        if request[5] in (11, 12, 14, 15):
             assert self.schema >= 4 and request[8:] == self.window
             if request[5] == 11:
                 assert self.state == State.RECEIVED and self.unlocked
                 self.trials += 1
                 self.unlocked = False
                 self.state = State.TESTING
+            elif request[5] == 15:
+                assert self.schema >= 7 and self.state == State.RECEIVED and self.unlocked
+                self.state = State.RECEIVING
+                self.seconds = 180
+                self.window = bytes([self.window[0] + 1]) * 8
+                self.replacements += 1
+            elif request[5] == 14:
+                assert self.schema >= 6 and self.state == State.TESTING
+                self.rollbacks += 1
+                self.state = State.BUSY
             else:
                 assert self.state == State.TESTING and not self.unlocked
                 self.confirms += 1
@@ -96,7 +116,7 @@ assert page.valid() and page.usb.isEnabled() and not page.ble.isEnabled()
 
 
 def marks():
-    return "".join(field.text()[0] for field in page.checks if not field.isHidden())
+    return "".join(firmware.CHECK_MARKS[field.passed] for field in page.checks if not field.isHidden())
 
 
 assert marks() == "✓✓✓✓×✓"
@@ -157,6 +177,23 @@ assert marks() == "✓✓✓✓×✓"
 keyboard.schema = 1
 page.refresh()
 assert marks() == "✓×————" and not page.usb.isEnabled() and not page.ble.isEnabled()
+# Each entire checklist label follows the theme without another device read.
+original_palette = app.palette()
+for palette in palettes.values():
+    app.setPalette(palette)
+    app.processEvents()
+    passed, failed, unknown = (field.palette().windowText().color() for field in page.checks[:3])
+    assert passed.green() > max(passed.red(), passed.blue())
+    assert failed.red() > max(failed.green(), failed.blue())
+    assert unknown.saturation() < 40
+    for label, state in zip(page.checks, ("Passed", "Failed", "Not evaluated")):
+        assert label.accessibleName() == f"{label.text()}, {state}"
+        assert label.contentsRect().left() > label.diameter
+        assert label.height() >= label.diameter
+    dark = palette.window().color().lightness() < 128
+    assert all((color.lightness() > 128) == dark for color in (passed, failed, unknown))
+app.setPalette(original_palette)
+app.processEvents()
 assert page.details[2].text() == "—" and not page.timer.isActive()
 keyboard.schema = 2
 keyboard.bad_version = True
@@ -353,7 +390,7 @@ with patch.object(firmware.Unlocker, "unlock", return_value=False) as unlock:
         device.desc["web_bluetooth"] = False
         page.refresh()
         assert not page.usb.isEnabled()  # The +21 layout can only receive BLE updates.
-        assert page.checks[3].text() == "✓  Enough battery level"
+        assert page.checks[3].text() == "Enough battery level" and page.checks[3].passed
         assert marks()[-1] == "×" and "over BLE" in page.check_info[-1].toolTip()
         keyboard.typing = keyboard.config = 1
         page.refresh()
@@ -362,7 +399,7 @@ with patch.object(firmware.Unlocker, "unlock", return_value=False) as unlock:
         device.desc["web_bluetooth"] = True
         page.refresh()
         assert page.ble.isEnabled() and not page.timer.isActive()
-        assert page.checks[3].text() == "✓  Enough battery level"
+        assert page.checks[3].text() == "Enough battery level" and page.checks[3].passed
         assert "50%" in page.check_info[3].toolTip()
         # A drop after the last standby read must block even the unlock prompt.
         unlock.reset_mock()
@@ -380,7 +417,7 @@ with patch.object(firmware.Unlocker, "unlock", return_value=False) as unlock:
         unlock.side_effect = lambda _: setattr(keyboard, "state", State.NO_POWER) or True
         page.start_ble()
         unlock.side_effect = None
-        assert keyboard.prepares == 1 and page.checks[3].text().startswith("×")
+        assert keyboard.prepares == 1 and page.checks[3].passed is False
         assert page.timer.isActive()
         page.timer.timeout.emit()
         assert not page.timer.isActive()
@@ -406,7 +443,7 @@ with patch.object(firmware.Unlocker, "unlock", return_value=False) as unlock:
         for state in (State.ARMED, State.RECEIVING, State.RECEIVED, State.TESTING):
             keyboard.state = state
             page.refresh()
-            assert page.timer.isActive() and page.checks[3].text().startswith("✓")
+            assert page.timer.isActive() and page.checks[3].passed is True
             page.timer.timeout.emit()
             assert page.timer.isActive()
         page.deactivate()
@@ -463,13 +500,13 @@ with patch.object(firmware.Unlocker, "unlock", return_value=False) as unlock:
             assert page.connection_hint.text() == (
                 f"Keep the {connection} connection to this computer active for the entire update.")
             guidance = page.ble_info if ch else page.usb_info
-            assert "timer stops when you click upload" in guidance.text()
+            assert "180" not in guidance.text()
             assert "restarts in 10 seconds" in guidance.text() and "Keep firmware" in guidance.text()
             keyboard.schema = 4
             page.refresh()
             assert "180 seconds to upload and request a restart" in guidance.text()
             assert "timer stops" not in guidance.text()
-            keyboard.schema = 5
+            keyboard.schema = 6
             page.refresh()
             assert page.usb.size() == page.ble.size() and page.usb.height() >= 32
             click = page.start_ble if ch else page.start_usb
@@ -479,10 +516,12 @@ with patch.object(firmware.Unlocker, "unlock", return_value=False) as unlock:
             click()
             dialog = page.dialog
             assert dialog.isVisible() and "upload" in dialog.windowTitle()
-            assert firmware.upload_timing(page.displayed) in guidance.text()
-            assert dialog.steps.accessibleName() == "Step 1 of 4"
+            assert "180" not in guidance.text()
+            assert not firmware.decision_content(page.displayed, page.version, False)["detail"]
+            check_step(dialog, 1)
+            warning_bottom = dialog.warning.geometry().bottom()
+            assert dialog.cancel.y() - warning_bottom - 1 == 24
             assert dialog.proceed.x() < dialog.cancel.x()
-            assert dialog.steps.position == 0 and not dialog.steps.slide.isActive()
             size = dialog.size()
             assert size.width() == 480 and size.height() == 376
             assert not dialog.proceed.isEnabled()
@@ -620,19 +659,14 @@ with patch.object(firmware.Unlocker, "unlock", return_value=False) as unlock:
             glue.dfu_prompt.assert_called_with("uploaded", 30, "", "")
             unlock.reset_mock()
             assert "Restart" in page.dialog.windowTitle() and not hasattr(page.dialog, "warning")
-            assert page.dialog.size() == size and page.dialog.steps.accessibleName() == "Step 3 of 4"
+            assert page.dialog.size() == size
+            check_step(page.dialog, 3)
+            assert not hasattr(page.dialog, "replace")
             assert [slot.text() for slot in page.dialog.versions] == ["0.1.0+42", "—"]
-            steps = page.dialog.steps
-            assert steps.slide.isActive()
-            with patch.object(firmware, "monotonic", return_value=steps.started + 0.1):
-                steps.advance()
-                assert 1 < steps.position < 2
-            with patch.object(firmware, "monotonic", return_value=steps.started + 1):
-                steps.advance()
-                assert steps.position == 2 and not steps.slide.isActive()
-            assert page.dialog.progress.value() == 10000 and page.dialog.proceed.text() == "Restart\u200310 s"
+            assert page.dialog.progress.value() == 0 and page.dialog.proceed.text() == "Restart\u200310 s"
             assert page.dialog.cancel.text() == "Cancel"
             restart_bar = page.dialog.progress.geometry()
+            assert restart_bar.bottom() == warning_bottom
             assert page.dialog.cancel.y() - restart_bar.bottom() - 1 == 24
             restart_width = page.dialog.proceed.width()
             assert restart_width == page.dialog.proceed.sizeHint().width()
@@ -666,7 +700,12 @@ with patch.object(firmware.Unlocker, "unlock", return_value=False) as unlock:
             page.rebuild(device)
             page.activate()
             assert "Keep this firmware" in page.dialog.windowTitle() and not hasattr(page.dialog, "warning")
-            assert page.dialog.size() == size and page.dialog.steps.accessibleName() == "Step 4 of 4"
+            assert page.dialog.size() == size
+            check_step(page.dialog, 4)
+            notes = page.dialog.findChildren(QLabel)
+            confirm = next(label for label in notes if label.text().startswith("You can come back"))
+            rollback = next(label for label in notes if label.text().startswith("Rollback restarts"))
+            assert rollback.y() - confirm.geometry().bottom() - 1 >= 8
             assert [slot.text() for slot in page.dialog.versions] == ["—", "0.1.0+42"]
             for slot in page.dialog.versions:
                 assert slot.alignment() == firmware.Qt.AlignCenter
@@ -674,25 +713,126 @@ with patch.object(firmware.Unlocker, "unlock", return_value=False) as unlock:
                 assert slot.height() >= slot.fontMetrics().height() + 16
                 assert slot.palette().windowText().color() == page.dialog.palette().windowText().color()
             assert page.dialog.versions[0].width() == page.dialog.versions[1].width()
-            steps = page.dialog.steps
-            assert steps.position == 3 and not steps.slide.isActive()
-            assert page.dialog.progress.value() == 10000 and page.dialog.cancel.text() == "Cancel\u200310 s"
+            assert page.dialog.progress.value() == 0 and page.dialog.cancel.text() == "Cancel\u200310 s"
             assert page.dialog.progress.geometry() == restart_bar
             assert page.dialog.proceed.text() == "Keep firmware"
+            assert page.dialog.rollback.x() == page.dialog.layout().contentsMargins().left()
+            assert page.dialog.rollback.x() < page.dialog.proceed.x() < page.dialog.cancel.x()
+            assert keyboard.rollbacks == ch
             assert page.dialog.cancel.width() == page.dialog.cancel.sizeHint().width()
             assert page.dialog.proceed.x() < page.dialog.cancel.x()
             assert page.dialog.focusWidget() == page.dialog.cancel
+            with patch.object(firmware, "monotonic", return_value=page.dialog.deadline - 3):
+                page.dialog.countdown()
+                assert page.dialog.progress.value() == 7000
             page.dialog.deadline = 0
             page.dialog.countdown()
             page.refresh()
             assert page.dialog is None
             assert keyboard.confirms == ch and keyboard.state == State.TESTING
-            assert "Continue DFU, then Keep firmware" in guidance.text()
+            assert "confirm the update anytime before the next restart" in guidance.text()
             click()
             page.dialog.proceed.click()
             assert keyboard.confirms == ch + 1 and "confirmed" in page.status.text()
-            assert "Continue DFU" not in guidance.text() and "timer stops" in guidance.text()
+            assert "Continue DFU" not in guidance.text() and "180" not in guidance.text()
             assert not page.timer.isActive() and not keyboard.unlocked and not unlock.called
+
+            # A trial running schema 5 has no remote rollback command.
+            keyboard.state = State.TESTING
+            keyboard.schema = 5
+            page.rebuild(device)
+            page.activate()
+            assert not hasattr(page.dialog, "rollback")
+            page.dialog.reject()
+            keyboard.schema = 6
+            page.refresh()
+            click()
+            keyboard.window = b"87654322"
+            page.dialog.rollback.click()
+            assert keyboard.rollbacks == ch and "conditions changed" in page.status.text()
+            page.refresh()
+            click()
+            page.dialog.rollback.click()
+            assert keyboard.rollbacks == ch + 1 and keyboard.confirms == ch + 1
+            assert "Rollback requested" in page.status.text() and not page.timer.isActive()
+
+            # A replacement can start from the countdown or from Continue DFU.
+            keyboard.schema = 7
+            keyboard.state = State.READY
+            keyboard.seconds = 180
+            trials = keyboard.trials
+            for manual in (False, True):
+                keyboard.unlocked = manual
+                page.refresh()
+                authorize()
+                old = keyboard.window
+                page.upload_event(old.hex(), "started")
+                keyboard.state = State.RECEIVED
+                page.upload_event(old.hex(), "completed")
+                assert page.dialog.auto_restart
+                if manual:
+                    page.dialog.reject()
+                    click()
+                    assert not page.dialog.auto_restart
+                dialog = page.dialog
+                assert dialog.discard.x() == dialog.layout().contentsMargins().left()
+                assert dialog.discard.x() < dialog.replace.x() < dialog.proceed.x() < dialog.cancel.x()
+                assert dialog.focusWidget() == dialog.cancel
+                dialog.replace.click()
+                assert page.dialog is None and keyboard.window != old and keyboard.unlocked
+                assert keyboard.state == State.RECEIVING and keyboard.seconds == 180
+                glue.dfu_upload.assert_called_with(keyboard.window.hex(), "0.1.0+42", not ch)
+                if not manual:
+                    assert not dialog.timer.isActive()
+                page.upload_event(old.hex(), "completed")
+                assert not page.dialog and keyboard.trials == trials
+                page.upload_event(keyboard.window.hex(), "cancelled")
+                assert keyboard.unlocked == manual
+                keyboard.state = State.READY
+
+            keyboard.state = State.RECEIVED
+            page.refresh()
+            click()
+            keyboard.window = b"changed!"
+            page.dialog.replace.click()
+            assert keyboard.replacements == 2 * (ch + 1)
+            assert keyboard.trials == trials and "conditions changed" in page.status.text()
+
+            # Discard uses the standard Vial lock even after a manual unlock.
+            for schema in (5, 7):
+                keyboard.schema = schema
+                keyboard.unlocked = True
+                keyboard.state = State.RECEIVED
+                keyboard.window = bytes([schema]) * 8
+                page.refresh()
+                page.upload_event(keyboard.window.hex(), "completed")
+                assert page.dialog.auto_restart
+                assert hasattr(page.dialog, "replace") == (schema == 7)
+                if schema == 7:
+                    page.dialog.cancel.click()
+                    assert keyboard.unlocked and keyboard.state == State.RECEIVED
+                    click()
+                    assert not page.dialog.auto_restart
+                page.dialog.discard.click()
+                assert page.dialog is None and not page.timer.isActive()
+                assert not keyboard.unlocked and keyboard.state == State.READY
+                assert page.completed_window is None and "Update discarded" in page.status.text()
+                assert keyboard.trials == trials and keyboard.rollbacks == ch + 1
+                page.refresh()
+                assert not page.dialog and (page.ble if ch else page.usb).text().startswith("Start ")
+            keyboard.state = State.RECEIVED
+            keyboard.unlocked = True
+            page.refresh()
+            click()
+            keyboard.window = b"newimage"
+            page.dialog.discard.click()
+            assert keyboard.unlocked and "conditions changed" in page.status.text()
+            page.refresh()
+            click()
+            with patch.object(keyboard, "lock", side_effect=lambda: setattr(keyboard, "unlocked", False)):
+                page.dialog.discard.click()
+            assert "Could not verify" in page.status.text() and keyboard.trials == trials
+            keyboard.schema = 6
     keyboard.layout = 0
     page.refresh()
     assert not page.usb.isEnabled() and not page.ble.isEnabled()

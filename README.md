@@ -26,13 +26,18 @@ On dual-slot keyboards, Vial Web accepts a newer signed `.bin` over USB HID or
 Bluetooth. BLE requires at least 50% battery or external power. Choose the same
 keyboard in the Web Bluetooth picker. Keep the tab open during the update.
 
-1. **Authorize** — Paste or type the warning and open the upload window.
+1. **Authorize** — Enter the warning exactly as shown and open the upload window.
 2. **Upload** — Choose or drop the signed file and start the upload within
    180 seconds. On firmware with separate timers, the connection has 60 seconds
    to start and the transfer expires after 45 seconds without progress. Earlier
    firmware shares one 180-second deadline through the restart request.
-3. **Restart** — After a successful upload, Vial starts a 10-second countdown.
+3. **Restart** — Once the keyboard confirms receipt, **Restart** replaces
+   **Upload** in the same dialog. The progress bar fills over 10 seconds.
    Click **Restart** to proceed immediately or **Cancel** to stop the countdown.
+   **Discard** cancels the update and locks Vial without restarting. On supported
+   firmware, **Replace** opens a new 180-second file selection window and
+   invalidates the previous upload. Both actions remain available through
+   **Continue DFU** after you cancel the countdown, until the upload expires.
    MCUboot verifies the signature before the trial. Vial tries to reconnect.
 4. **Confirm** — Test the keyboard and click **Keep firmware** to keep the update.
    After 10 seconds the prompt closes and the trial continues. Use **Continue DFU**

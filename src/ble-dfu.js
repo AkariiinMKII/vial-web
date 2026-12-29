@@ -25,7 +25,7 @@ const MiniMiDfu = (() => {
     // Check the signed package structure and payload digest. MCUboot verifies
     // the actual signing key and signature before running a trial.
     async function readImage(file) {
-        const invalid = "Choose a MiniMi++ signed MCUboot .bin file.";
+        const invalid = "Choose a signed MCUboot .bin file for this keyboard.";
         requireValid(file && file.size > 516 && file.size <= MAX_SIZE, invalid);
         const bytes = new Uint8Array(await file.arrayBuffer());
         const view = new DataView(bytes.buffer);
@@ -230,13 +230,6 @@ const MiniMiDfu = (() => {
         return {};
     }
 
-    function showReconnectVersions(container, trialId) {
-        // Trial receipts store the same eight window bytes as decimal components.
-        const windowId = trialId.split("-").map(byte => Number(byte).toString(16).padStart(2, "0")).join("");
-        const {installed, selected} = uploadedVersions(windowId);
-        showVersions(container, installed, selected);
-    }
-
     // Bind the post-restart confirmation to the tab that requested this trial.
     // Only the public window ID crosses the reboot in a status report.
     const receiptKey = "minimi.dfu.trial";
@@ -299,7 +292,7 @@ const MiniMiDfu = (() => {
                 if (data.byteLength !== 32) return;
                 const bytes = new Uint8Array(data.buffer, data.byteOffset, data.byteLength);
                 if (!report.subarray(0, 7).every((v, i) => bytes[i] === v)) return;
-                finish(bytes[7] === 0 && [4, 5].includes(bytes[8]) && bytes[9] === 2 &&
+                finish(bytes[7] === 0 && [4, 5, 6, 7].includes(bytes[8]) && bytes[9] === 2 &&
                        bytes[12] === 5 && bytes.slice(24).join("-") === expected);
             }
             const timer = setTimeout(() => finish(false), 1500);
@@ -309,7 +302,7 @@ const MiniMiDfu = (() => {
     }
 
     const titles = {
-        unlock: "Unlock MiniMi++",
+        unlock: "Unlock the keyboard",
         arm: "Open the upload window",
         trial: "Start the trial firmware",
         confirm: "Keep the trial firmware"
@@ -328,65 +321,107 @@ const MiniMiDfu = (() => {
         currentDecision = null;
     }
 
-    function decision({token, step, title, description, detail, action, warning, seconds, version, windowId}, done) {
-        closeDecision();
-        const dialog = document.getElementById("dfu_decision");
-        const find = selector => dialog.querySelector(selector);
-        const active = currentDecision = {dialog, token};
+    function setStep(dialog, step, title) {
         dialog.dataset.step = step;
-        const steps = find(".dfu-steps");
+        const steps = dialog.querySelector(".dfu-steps");
         steps.setAttribute("aria-label", "Step " + step + " of 4");
-        steps.style.setProperty("--step-position", (step - 1) * 100 + "%");
         Array.from(steps.children).forEach((item, i) => {
             if (i === step - 1) item.setAttribute("aria-current", "step");
             else item.removeAttribute("aria-current");
         });
-        find("h3").textContent = title;
+        dialog.querySelector("h3").textContent = title;
+    }
+
+    function prepareRestart(dialog, automatic, message) {
+        clearInterval(clock);
+        dialog.querySelector("time").textContent = "";
+        dialog.querySelector("input").disabled = true;
+        dialog.querySelector(".dfu-steps").hidden = false;
+        const checklist = dialog.querySelector(".upload-checklist");
+        const [slot, firmware, restart] = checklist.children;
+        // Continue DFU can reopen this view after a cancelled countdown.
+        setUploadStep(slot, "ready", "Ready");
+        setUploadStep(firmware, "ready", "Done");
+        restart.hidden = checklist.hidden = false;
+        setUploadStep(restart, "active", "Pending");
+        setUploadStatus(dialog.querySelector("output"), message);
+        const bar = dialog.querySelector("progress");
+        bar.ariaLabel = automatic ? "Restart countdown" : "Firmware upload progress";
+        if (!automatic) {
+            bar.max = 1;
+            bar.value = 1;
+        }
+    }
+
+    function decision({token, step, title, description, detail, rollbackNote, action, warning, seconds,
+                       version, windowId, rollback, canReplace}, done) {
+        closeDecision();
+        const restart = step === 3;
+        const dialog = document.getElementById(restart ? "ble_dfu" : "dfu_decision");
+        // Closing the upload before the keyboard confirms receipt cancels auto-restart.
+        if (restart && seconds && (!dialog.open || dialog.dataset.completedWindow !== windowId)) {
+            done("cancel");
+            return;
+        }
+        const find = selector => dialog.querySelector(selector);
+        const active = currentDecision = {dialog, token};
+        setStep(dialog, step, title);
         const uploaded = uploadedVersions(windowId);
-        // Before restart the keyboard reports the source. After restart it reports the trial.
-        if (step === 3) showVersions(dialog, version, uploaded.selected);
-        else if (step === 4) showVersions(dialog, uploaded.installed, version);
-        else showVersions(dialog);
-        find(".description").textContent = description;
-        find(".detail").textContent = detail;
-        const input = find("input"), proceed = find(".primary");
-        find("strong").hidden = input.hidden = !warning;
-        find("strong").textContent = warning;
-        input.value = "";
+        const input = find("input"), proceed = find(".primary"), cancel = find(".close");
+        const finish = choice => {
+            if (currentDecision !== active || (choice === "accept" && warning && input.value !== warning)) return;
+            closeDecision(token);
+            done(choice);
+        };
+        if (restart) {
+            if (!dialog.open) showVersions(dialog, version, uploaded.selected);
+            prepareRestart(dialog, !!seconds, description + " " + detail);
+            const discard = find(".discard");
+            discard.hidden = false;
+            discard.onclick = () => finish("discard");
+            const replace = find(".replace");
+            replace.hidden = !canReplace;
+            replace.onclick = canReplace ? () => finish("replace") : null;
+        } else {
+            if (step === 4) showVersions(dialog, uploaded.installed, version);
+            else showVersions(dialog);
+            find(".description").textContent = description;
+            find(".detail").textContent = detail;
+            find(".rollback-note").textContent = rollbackNote;
+            find("strong").hidden = input.hidden = !warning;
+            find("strong").textContent = warning;
+            input.value = "";
+            input.oninput = () => { proceed.disabled = input.value !== warning; };
+            const revert = find(".rollback");
+            revert.hidden = step !== 4 || !rollback;
+            revert.onclick = revert.hidden ? null : () => finish("rollback");
+        }
         proceed.textContent = action;
         proceed.disabled = !!warning;
-        input.oninput = () => { proceed.disabled = input.value !== warning; };
-        const finish = accepted => {
-            if (currentDecision !== active || (accepted && warning && input.value !== warning)) return;
-            closeDecision(token);
-            done(accepted);
-        };
-        const cancel = find(".close");
         cancel.textContent = "Cancel";
-        cancel.onclick = () => finish(false);
-        dialog.oncancel = event => { event.preventDefault(); finish(false); };
-        proceed.onclick = () => finish(true);
-        find("progress").hidden = !seconds;
-        dialog.showModal();
+        cancel.onclick = () => finish("cancel");
+        dialog.oncancel = event => { event.preventDefault(); finish("cancel"); };
+        proceed.onclick = () => finish("accept");
+        const bar = find("progress");
+        bar.hidden = !restart && !seconds;
+        if (!dialog.open) dialog.showModal();
         (warning ? input : cancel).focus();
         if (seconds) {
-            // A new deadline for each visible decision, independent of Vial polling.
-            const bar = find("progress");
+            // Both countdowns fill forward while the button shows time left.
             bar.max = seconds;
-            const button = step === 3 ? proceed : cancel;
+            const button = restart ? proceed : cancel;
             const counter = document.createElement("span");
             counter.textContent = seconds + " s";
             button.append(" ", counter);
-            // Keep the first digit aligned when the countdown drops below ten.
             counter.style.width = counter.getBoundingClientRect().width + "px";
-            const end = performance.now() + seconds * 1000;
+            const started = performance.now();
             const tick = () => {
                 if (currentDecision !== active) return;
-                const remaining = Math.max(0, (end - performance.now()) / 1000);
-                const text = Math.ceil(remaining) + " s";
+                const elapsed = Math.min(seconds, (performance.now() - started) / 1000);
+                const text = Math.ceil(seconds - elapsed) + " s";
                 if (counter.textContent !== text) counter.textContent = text;
-                bar.value = remaining;
-                if (!remaining) finish(step === 3);
+                bar.value = elapsed;
+                if (elapsed === seconds) finish(restart ? "accept" : "cancel");
             };
             active.timer = setInterval(tick, 100);
             tick();
@@ -409,9 +444,14 @@ const MiniMiDfu = (() => {
 
     const uploadClosed = "Upload window closed. Close this dialog and refresh the firmware status.";
 
-    function setUploadStatus(output, message, isError = false) {
-        output.classList.toggle("error", isError);
+    function setUploadStatus(output, message, state = "") {
+        output.className = state;
         output.textContent = message;
+    }
+
+    function setUploadStep(row, state, detail) {
+        row.className = state;
+        row.lastElementChild.textContent = detail;
     }
 
     function prompt({stage, seconds, left, right}) {
@@ -421,20 +461,21 @@ const MiniMiDfu = (() => {
         phase = stage;
         clearInterval(clock);
         if (changed) hold.close();
+        const uploading = uploadPhase();
+        if (!uploading) upload.querySelector("time").textContent = "";
         if (stage === "uploaded") {
-            if (upload.open && !transferring) upload.close();
+            // Keep the upload dialog for the verified restart decision.
+            if (upload.open && !upload.querySelector("input").disabled) upload.close();
             return;
         }
         if (stage === "idle") {
-            upload.querySelector("time").textContent = "";
             if (upload.open && !upload.querySelector("input").disabled) {
-                setUploadStatus(upload.querySelector("output"), uploadClosed, true);
+                setUploadStatus(upload.querySelector("output"), uploadClosed, "error");
                 upload.querySelector("input").disabled = true;
                 upload.querySelector(".primary").disabled = true;
             }
             return;
         }
-        const uploading = uploadPhase();
         const time = (uploading ? upload : hold).querySelector("time");
         const timed = uploading || stage === "arm" || stage === "trial";
         if (timed) {
@@ -447,9 +488,15 @@ const MiniMiDfu = (() => {
             }
             const tick = () => {
                 const left = Math.max(0, Math.ceil((deadline - performance.now()) / 1000));
-                time.textContent = Math.floor(left / 60) + ":" + String(left % 60).padStart(2, "0");
-                time.classList.toggle("urgent", left <= 10);
                 if (!left) clearInterval(clock);
+                const remaining = Math.floor(left / 60) + ":" + String(left % 60).padStart(2, "0");
+                if (uploading) {
+                    const hint = stage === "upload_select" ? " left to choose file and upload" : " left in upload window";
+                    time.textContent = left ? remaining + hint : "";
+                } else {
+                    time.textContent = remaining;
+                    time.classList.toggle("urgent", left <= 10);
+                }
             };
             clock = setInterval(tick, 250);
             tick();
@@ -500,12 +547,24 @@ const MiniMiDfu = (() => {
         const start = dialog.querySelector(".primary");
         const close = dialog.querySelector(".close");
         const status = dialog.querySelector("output");
+        const checklist = dialog.querySelector(".upload-checklist");
+        const [slot, firmware, restart] = checklist.children;
+        checklist.hidden = true;
+        restart.hidden = phase === "upload";
+        for (const selector of [".discard", ".replace"]) {
+            const button = dialog.querySelector(selector);
+            button.hidden = true;
+            button.onclick = null;
+        }
+        delete dialog.dataset.completedWindow;
         const showSelection = (version = "pending") => showVersions(dialog, installed, version);
         showSelection();
         const progress = dialog.querySelector("progress");
         dialog.querySelector(".dfu-steps").hidden = phase === "upload";
-        dialog.querySelector("h3").textContent = "Upload firmware via " + (usb ? "USB" : "Bluetooth");
-        start.textContent = usb ? "Upload via USB" : "Choose keyboard and upload";
+        setStep(dialog, 2, "Upload firmware");
+        progress.max = 1;
+        progress.ariaLabel = "Firmware upload progress";
+        start.textContent = "Upload";
         let controller, submitted = false;
         function dismiss() {
             if (controller) return controller.abort();
@@ -525,20 +584,23 @@ const MiniMiDfu = (() => {
         let image, selectedVersion;
         const zone = dialog.querySelector("label");
         const clearDrag = () => zone.classList.remove("dragging");
+        // Suppress navigation across the modal, but accept files only inside the drop target.
+        const acceptsDrop = event => dialog.open && !file.disabled && zone.contains(event.target) &&
+            event.dataTransfer.types.includes("Files");
         dialog.ondragover = event => {
             event.preventDefault();
-            const allowed = !file.disabled && event.dataTransfer.types.includes("Files");
+            const allowed = acceptsDrop(event);
             event.dataTransfer.dropEffect = allowed ? "copy" : "none";
             zone.classList.toggle("dragging", allowed);
         };
         dialog.ondragleave = event => {
-            if (!dialog.contains(event.relatedTarget)) clearDrag();
+            if (!zone.contains(event.relatedTarget)) clearDrag();
         };
         dialog.onclose = clearDrag;
         dialog.ondrop = event => {
             event.preventDefault();
             clearDrag();
-            if (file.disabled) return;
+            if (!acceptsDrop(event) || !event.dataTransfer.files.length) return;
             file.files = event.dataTransfer.files;
             file.dispatchEvent(new Event("change"));
         };
@@ -551,7 +613,7 @@ const MiniMiDfu = (() => {
             if (file.files.length !== 1 || !/\.bin$/i.test(selected.name)) {
                 file.value = "";
                 showFileName();
-                setUploadStatus(status, "Choose one signed .bin file.", true);
+                setUploadStatus(status, "Choose one signed .bin file.", "error");
                 return;
             }
             showFileName(selected.name);
@@ -561,22 +623,20 @@ const MiniMiDfu = (() => {
                 if (!dialog.open || file.disabled || file.files[0] !== selected) return;
                 selectedVersion = checkVersion(bytes, installed, showSelection);
                 image = bytes;
-                setUploadStatus(status, usb ? "Ready to upload. Keep the USB cable connected."
-                    : "Choose the same MiniMi++ in the Bluetooth picker.");
+                setUploadStatus(status, "Firmware package ready to upload.", "ready");
                 start.disabled = false;
             } catch (error) {
                 if (dialog.open && !file.disabled && file.files[0] === selected) {
-                    setUploadStatus(status, error.message, true);
+                    setUploadStatus(status, error.message, "error");
                 }
             }
         };
         progress.value = 0;
-        setUploadStatus(status, "Choose a newer signed .bin file. " + (usb
-            ? "Then click Upload via USB." : "Then select this MiniMi++ in the Bluetooth picker."));
+        setUploadStatus(status, "");
         start.onclick = async () => {
             if (!image || controller) return;
             if (!uploadPhase() || performance.now() >= deadline) {
-                setUploadStatus(status, uploadClosed, true);
+                setUploadStatus(status, uploadClosed, "error");
                 return;
             }
             // A cancelled Bluetooth chooser can be retried in the same window.
@@ -590,19 +650,28 @@ const MiniMiDfu = (() => {
                 clearInterval(clock);
                 dialog.querySelector("time").textContent = "";
             }
-            let stage = "picker";
+            let stage = "picker", uploadedPercent;
             file.disabled = start.disabled = true;
+            setUploadStatus(status, usb ? "Starting USB upload…" : "Waiting for Bluetooth selection…");
             close.textContent = "Stop";
             controller = new AbortController();
             try {
-                const update = fraction => {
-                    progress.value = fraction;
-                    setUploadStatus(status, "Uploading " + Math.floor(fraction * 100) + (usb
-                        ? "% · Keep the USB cable connected." : "% · Stay connected and maintain sufficient charge."));
-                };
                 const beginTransfer = () => {
                     stage = "transfer";
-                    setUploadStatus(status, "Preparing the keyboard’s update slot…");
+                    setUploadStep(slot, "active", "Preparing…");
+                    setUploadStep(firmware, "pending", "Pending");
+                    setUploadStep(restart, "pending", "Pending");
+                    checklist.hidden = false;
+                    setUploadStatus(status, usb ? "" : "Maintain sufficient charge.");
+                };
+                const update = fraction => {
+                    // The first acknowledged chunk also confirms slot preparation.
+                    progress.value = fraction;
+                    const percent = Math.floor(fraction * 100);
+                    if (percent === uploadedPercent) return;
+                    if (uploadedPercent === undefined) setUploadStep(slot, "ready", "Ready");
+                    uploadedPercent = percent;
+                    setUploadStep(firmware, percent === 100 ? "ready" : "active", percent + "%");
                 };
                 const started = separateDeadlines ? beginUpload(send, windowId) : Promise.resolve();
                 if (usb) {
@@ -626,22 +695,27 @@ const MiniMiDfu = (() => {
                     setUploadStatus(status, "Checking the BLE update service and upload window…");
                     await upload(server, windowId, image, update, controller.signal, beginTransfer);
                 }
-                setUploadStatus(status, phase === "upload" ? "Upload complete. Follow the instructions in Firmware Upgrade."
-                    : "Upload complete. Keep this tab open for the restart prompt.");
+                setUploadStatus(status, phase === "upload" ? "Follow the instructions in Firmware Upgrade."
+                    : "Waiting for the keyboard to confirm receipt…");
                 if (phase !== "upload" && !controller.signal.aborted) {
                     try {
                         sessionStorage.setItem(versionsKey, JSON.stringify({windowId, installed, selected: selectedVersion}));
                     } catch { /* A missing display label must not interrupt DFU. */ }
+                    dialog.dataset.completedWindow = windowId;
                     notify("completed");
                 }
-                if (phase === "uploaded") dialog.close();
             } catch (error) {
+                if (stage === "transfer" && uploadedPercent !== 100) {
+                    const failure = controller.signal.aborted ? "Stopped" : "Failed";
+                    if (uploadedPercent === undefined) setUploadStep(slot, "error", failure);
+                    else setUploadStep(firmware, "error", failure + " at " + uploadedPercent + "%");
+                }
                 if (stage === "picker" && error.name === "NotFoundError") {
-                    setUploadStatus(status, "No keyboard selected. Retry while the timer is running. If the list stays empty, check that the keyboard is advertising the DFU service.", true);
+                    setUploadStatus(status, "No keyboard selected. Retry while the timer is running. If the list stays empty, check that the keyboard is advertising the DFU service.", "error");
                 } else if (stage === "connect") {
-                    setUploadStatus(status, "Bluetooth GATT connection failed. No image sent. " + error.message, true);
+                    setUploadStatus(status, "Bluetooth GATT connection failed. No image sent. " + error.message, "error");
                 } else {
-                    setUploadStatus(status, error.message || "Transfer stopped. Check the keyboard before retrying.", true);
+                    setUploadStatus(status, error.message || "Transfer stopped. Check the keyboard before retrying.", "error");
                 }
                 if (stage !== "transfer" && uploadPhase() && performance.now() < deadline) {
                     file.disabled = start.disabled = false;
@@ -657,7 +731,7 @@ const MiniMiDfu = (() => {
     }
 
     return {prompt, unlockProgress, decision, closeDecision, show, upload, uploadUsb, readImage, checkVersion, checkReply, responseTimeout, reconnectMs,
-            attachTrialReceipt, clearTrialReceipt, rememberRestart, takeRestart, matchesTrial, showReconnectVersions};
+            attachTrialReceipt, clearTrialReceipt, rememberRestart, takeRestart, matchesTrial};
 })();
 
 if (typeof module !== "undefined") module.exports = MiniMiDfu;

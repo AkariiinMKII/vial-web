@@ -6,7 +6,7 @@ const id = "1011121314151617";
 const controller = new AbortController();
 const file = data => new Blob([data]);
 
-async function decisions() {
+async function decisions(firmware) {
     const vm = require("node:vm");
     const fields = new Map(), outcomes = [];
     let focused;
@@ -18,31 +18,54 @@ async function decisions() {
         return fields.get(name);
     };
     const output = field("output");
-    output.classList = {toggle(name, enabled) { output[name] = enabled; }};
+    const zone = field("label");
+    zone.contains = target => [zone, field("input"), field(".file-name")].includes(target);
+    zone.classList = {
+        toggle(name, active) { zone.highlighted = active; },
+        remove() { zone.highlighted = false; }
+    };
+    const checklist = field(".upload-checklist");
+    const slot = {lastElementChild: {}}, upload = {lastElementChild: {}};
+    const restart = {lastElementChild: {}};
+    checklist.children = [slot, upload, restart];
+    field("time").classList = {toggle() {}};
     field(".dfu-versions").replaceChildren = function (...nodes) {
         this.children = nodes.filter(node => typeof node !== "string");
         this.textContent = nodes.map(node => node.textContent ?? node).join("");
     };
-    Object.assign(field(".dfu-steps"), {
-        children: [], setAttribute() {}, style: {setProperty() {}}
-    });
-    const dialog = {querySelector: field, dataset: {}, showModal() {}, close() {}};
+    const steps = field(".dfu-steps");
+    steps.setAttribute = (name, value) => { steps[name] = value; };
+    steps.children = Array.from({length: 4}, () => ({
+        setAttribute(name, value) { this[name] = value; },
+        removeAttribute(name) { delete this[name]; }
+    }));
+    const dialog = {
+        querySelector: field, dataset: {},
+        showModal() { assert(!this.open); this.open = true; },
+        close() { this.open = false; }
+    };
     let now = 0, tick;
     const storage = new Map();
     const context = {
         sessionStorage: {getItem: key => storage.get(key), removeItem: key => storage.delete(key)},
-        module: {}, TextEncoder, document: {
-            getElementById: () => dialog,
+        module: {}, TextEncoder, crypto, AbortController, document: {
+            getElementById: id => id === "dfu_hold" ? {close() {}} : dialog,
             createElement: () => ({style: {}, getBoundingClientRect: () => ({width: 29})})
         },
         performance: {now: () => now}, setInterval: fn => { tick = fn; }, clearInterval() {}
     };
     vm.runInNewContext(fs.readFileSync(require.resolve("../src/ble-dfu.js"), "utf8"), context);
     const {decision, closeDecision} = context.module.exports;
-    const show = step => decision({step, token: step, action: step === 3 ? "Restart" : "Keep firmware",
-        version: step === 4 ? "0.1.0+35" : "0.1.0+34", windowId: id,
-        warning: step === 1 ? "Check this" : "",
-        seconds: step === 1 ? 0 : 10}, yes => outcomes.push(yes));
+    const show = (step, rollback = true, seconds = step === 1 ? 0 : 10, canReplace = step === 3) => {
+        decision({step, rollback, canReplace, token: step, seconds, action: step === 3 ? "Restart" : "Keep firmware",
+            version: step === 4 ? "0.1.0+35" : "0.1.0+34", windowId: id,
+            rollbackNote: step === 4 ? "Rollback restarts the keyboard." : "",
+            warning: step === 1 ? "Check this" : "",
+            title: "Step " + step, description: "Description", detail: "Detail"}, choice => outcomes.push(choice));
+        assert.equal(field(".rollback-note").textContent, step === 4 ? "Rollback restarts the keyboard." : "");
+        assert.equal(steps["aria-label"], "Step " + step + " of 4");
+        assert.deepEqual(steps.children.filter(item => item["aria-current"] === "step"), [steps.children[step - 1]]);
+    };
     show(1);
     assert(field(".dfu-versions").hidden);
     assert.equal(focused, "input");
@@ -53,11 +76,25 @@ async function decisions() {
     assert(!field(".primary").disabled);
     field(".primary").onclick();
     storage.set("minimi.dfu.versions", JSON.stringify({windowId: id, installed: "0.1.0+34", selected: "0.1.0+35"}));
-    context.module.exports.showReconnectVersions(dialog, "16-17-18-19-20-21-22-23");
-    assert.equal(field(".dfu-versions").textContent, "0.1.0+34 → 0.1.0+35");
-    context.module.exports.showReconnectVersions(dialog, "16-17-18-19-20-21-22-24");
-    assert(field(".dfu-versions").hidden);
+    // Only a matching, still-open upload can transition to automatic restart.
+    const stale = [];
+    const automatic = {step: 3, seconds: 10, windowId: id};
+    decision(automatic, result => stale.push(result));
+    dialog.open = true;
+    dialog.dataset.completedWindow = "0000000000000000";
+    decision(automatic, result => stale.push(result));
+    assert.deepEqual(stale, ["cancel", "cancel"]);
+    dialog.dataset.completedWindow = id;
+    field("input").disabled = true;
+    field(".dfu-versions").textContent = "0.1.0+34 → 0.1.0+35";
+    context.module.exports.prompt({stage: "uploaded"});
+    assert(dialog.open);
     show(3);
+    assert.equal(restart.className, "active");
+    assert.equal(upload.lastElementChild.textContent, "Done");
+    assert.equal(restart.lastElementChild.textContent, "Pending");
+    assert.equal(field("progress").value, 0);
+    assert(field(".rollback").hidden);
     assert.equal(field(".dfu-versions").textContent, "0.1.0+34 → 0.1.0+35");
     assert.equal(focused, ".close");
     assert.equal(field(".primary").textContent, "Restart");
@@ -65,13 +102,41 @@ async function decisions() {
     assert.equal(field(".close").textContent, "Cancel");
     now += 5300;
     tick();
-    assert.equal(field("progress").value, 4.7);
+    assert.equal(field("progress").value, 5.3);
     assert.equal(field(".primary").counter.textContent, "5 s");
     assert.equal(field(".primary").counter.style.width, "29px");
     field(".close").onclick();
     now += 5000;
     tick();
-    assert.deepEqual(outcomes, [true, false]);
+    assert.deepEqual(outcomes, ["accept", "cancel"]);
+    // Neither a late tick nor a queued Restart click may override the user's decision.
+    for (const choice of ["discard", "replace"]) {
+        for (const seconds of [0, 10]) {
+            dialog.open = !!seconds;
+            show(3, false, seconds);
+            const previousRestart = field(".primary").onclick;
+            const button = field("." + choice);
+            assert(!button.hidden);
+            button.onclick();
+            now += 11000;
+            tick();
+            previousRestart();
+            assert(!dialog.open);
+            assert.equal(outcomes.pop(), choice);
+            assert.deepEqual(outcomes, ["accept", "cancel"]);
+        }
+    }
+    show(3, false, 0, false);
+    assert(!field(".discard").hidden);
+    assert(field(".replace").hidden && !field(".replace").onclick);
+    closeDecision();
+    show(3, true, 0);
+    assert.equal(upload.lastElementChild.textContent, "Done");
+    assert.equal(restart.lastElementChild.textContent, "Pending");
+    assert.equal(field("progress").value, field("progress").max);
+    assert.equal(field(".dfu-versions").textContent, "0.1.0+34 → 0.1.0+35");
+    closeDecision();
+    dialog.open = true;
     show(3);
     now += 10000;
     tick();
@@ -79,14 +144,25 @@ async function decisions() {
     assert.deepEqual(field(".dfu-versions").children.map(slot => slot.textContent), ["0.1.0+34", "0.1.0+35"]);
     assert.equal(field(".dfu-versions").textContent, "0.1.0+34 → 0.1.0+35");
     assert.equal(focused, ".close");
+    assert.equal(field("progress").value, 0);
     now += 9999;
     tick();
+    assert.equal(field("progress").value, 9.999);
     assert.equal(field(".close").textContent, "Cancel");
     assert.equal(field(".close").counter.textContent, "1 s");
     assert.equal(field(".primary").textContent, "Keep firmware");
     now++;
     tick();
-    assert.deepEqual(outcomes, [true, false, true, false]);
+    assert.deepEqual(outcomes, ["accept", "cancel", "accept", "cancel"]);
+    show(4, false);
+    assert(field(".rollback").hidden && !field(".rollback").onclick);
+    show(4);
+    assert(!field(".rollback").hidden);
+    field(".rollback").onclick();
+    now += 10000;
+    tick();
+    assert.equal(outcomes.pop(), "rollback");
+    assert.equal(outcomes.length, 4);
     // Confirm must always use the running version, even if the saved target differs.
     storage.set("minimi.dfu.versions", JSON.stringify({windowId: id, installed: "0.1.0+34", selected: "9.9.9+9"}));
     show(4);
@@ -99,6 +175,8 @@ async function decisions() {
     show(1);
     assert(field(".dfu-versions").hidden);
     assert.equal(field(".dfu-versions").textContent, "");
+    closeDecision();
+    dialog.open = true;
     show(3);
     closeDecision();
     now += 10000;
@@ -108,7 +186,14 @@ async function decisions() {
         const events = [];
         context.module.exports.show(id, "0.1.0+34", usb, null, event => events.push(event));
         assert.equal(field(".file-name").textContent, "or drag & drop here");
-        assert.equal(output.error, false);
+        assert.equal(field("h3").textContent, "Upload firmware");
+        assert.equal(field(".primary").textContent, "Upload");
+        assert(field(".replace").hidden && !field(".replace").onclick);
+        assert(field(".discard").hidden && !field(".discard").onclick);
+        assert.equal(field("progress").max, 1);
+        assert.equal(field("progress").value, 0);
+        assert.equal(output.className, "");
+        assert.equal(output.textContent, "");
         const row = field(".dfu-versions");
         assert(!row.hidden);
         assert.deepEqual(row.children.map(slot => slot.textContent), ["0.1.0+34", "pending"]);
@@ -118,7 +203,7 @@ async function decisions() {
         field(".file-name").textContent = "previous.bin";
         field("input").files = [];
         await field("input").onchange();
-        assert.equal(output.error, true);
+        assert.equal(output.className, "error");
         assert.equal(field(".file-name").textContent, "or drag & drop here");
         assert.equal(row.textContent, "0.1.0+34 → pending");
         assert(field(".primary").disabled);
@@ -126,11 +211,87 @@ async function decisions() {
         if (usb) field(".close").onclick();
         else dialog.oncancel({preventDefault() {}});
         assert.deepEqual(events, ["cancelled"]);
+
+        if (!firmware) continue;
+        const client = context.module.exports;
+        const timer = field("time");
+        client.prompt({stage: "upload_select", seconds: 180});
+        assert.equal(timer.textContent, "3:00 left to choose file and upload");
+        now += 179000;
+        tick();
+        assert.equal(timer.textContent, "0:01 left to choose file and upload");
+        now += 1000;
+        tick();
+        assert.equal(timer.textContent, "");
+        client.prompt({stage: "upload_select", seconds: 180});
+        context.navigator = {bluetooth: {
+            async requestDevice() { throw new DOMException("Cancelled", "NotFoundError"); }
+        }};
+        let authorize = false, preparing;
+        const send = async request => {
+            if (usb && !authorize) throw new Error("USB unavailable");
+            if (request[5] === 10) {
+                preparing = [slot.className, upload.className];
+                throw new Error("No first reply");
+            }
+            const reply = request.slice();
+            reply[7] = 0;
+            return reply;
+        };
+        client.show(id, "0.0.0+0", usb, send, () => {});
+        dialog.open = true;
+        const input = field("input");
+        input.files = [new File([firmware], "update.signed.bin")];
+        await input.onchange();
+        assert.equal(output.className, "ready");
+        assert.match(output.textContent, /ready to upload/i);
+        assert(!field(".primary").disabled);
+        const previous = input.files;
+        const drag = {dataTransfer: {types: ["Files"], files: []}, target: field(".file-name"),
+            preventDefault() { this.prevented = true; }};
+        dialog.ondragover(drag);
+        assert(zone.highlighted && drag.dataTransfer.dropEffect === "copy");
+        dialog.ondragleave({relatedTarget: input});
+        assert(zone.highlighted);
+        dialog.ondragleave({relatedTarget: field("h3")});
+        assert(!zone.highlighted);
+        drag.target = field("h3");
+        drag.dataTransfer.files = [new File([], "outside.bin")];
+        dialog.ondragover(drag);
+        assert(!zone.highlighted && drag.dataTransfer.dropEffect === "none");
+        drag.prevented = false;
+        dialog.ondrop(drag);
+        assert(drag.prevented && input.files === previous && !field(".primary").disabled);
+        const pending = field(".primary").onclick();
+        assert(input.disabled && field(".primary").disabled);
+        drag.target = input;
+        dialog.ondrop(drag);
+        assert.equal(input.files, previous);
+        assert.equal(timer.textContent, "");
+        client.prompt({stage: "upload_select", seconds: 179});
+        assert.equal(timer.textContent, "");
+        assert.equal(output.className, "");
+        await pending;
+        assert.equal(output.className, "error");
+        assert(!input.disabled && !field(".primary").disabled);
+        assert(checklist.hidden);
+        if (usb) {
+            authorize = true;
+            await field(".primary").onclick();
+            assert.deepEqual(preparing, ["active", "pending"]);
+            assert(!checklist.hidden);
+            assert.equal(slot.className, "error");
+            assert.equal(upload.className, "pending");
+            assert.equal(restart.className, "pending");
+            assert.equal(output.textContent, "No first reply");
+        }
+        dialog.open = false;
     }
 }
 
 async function test() {
-    await decisions();
+    const firmware = process.argv[2] && fs.readFileSync(process.argv[2]);
+    await decisions(firmware);
     const store = new Map();
     global.sessionStorage = {
         setItem: (key, val) => store.set(key, val),
@@ -149,6 +310,8 @@ async function test() {
     assert.notDeepEqual(receipt, zero);
     assert.deepEqual(request(12, 2), zero);
     assert.deepEqual(request(12, 1), receipt);
+    assert.deepEqual(request(14, 2), zero);
+    assert.deepEqual(request(14, 1), receipt);
     assert.equal(client.takeRestart(), null);
     client.rememberRestart();
     const saved = client.takeRestart();
@@ -165,13 +328,15 @@ async function test() {
     }
     assert(await client.matchesTrial(new Device(), saved.id));
     assert(await client.matchesTrial(Object.assign(new Device(), {schema: 4}), saved.id));
-    assert(!await client.matchesTrial(Object.assign(new Device(), {schema: 6}), saved.id));
+    assert(await client.matchesTrial(Object.assign(new Device(), {schema: 6}), saved.id));
+    assert(await client.matchesTrial(Object.assign(new Device(), {schema: 7}), saved.id));
+    assert(!await client.matchesTrial(Object.assign(new Device(), {schema: 8}), saved.id));
     assert(!await client.matchesTrial(new Device(), "wrong"));
     client.clearTrialReceipt();
     assert.deepEqual(request(12, 1), zero);
     delete global.sessionStorage;
     assert.deepEqual(request(11, 1), zero);
-    const bytes = process.argv[2] ? new Uint8Array(fs.readFileSync(process.argv[2])) : new Uint8Array(256123);
+    const bytes = new Uint8Array(firmware ?? 256123);
     // MCUboot encodes major, minor, revision and build in the image header.
     const header = new Uint8Array(28);
     header.set([0, 1, 0, 0, 17, 0, 0, 0], 20);
@@ -186,7 +351,7 @@ async function test() {
     assert.equal(client.checkVersion(header, "0.9.0+99"), "1.0.513+16777217");
     assert.equal(client.checkVersion(header, "1.0.513+99"), "1.0.513+16777217");
 
-    if (process.argv[2]) {
+    if (firmware) {
         assert.deepEqual(await client.readImage(file(bytes)), bytes);
         const corrupt = bytes.slice();
         corrupt[515] ^= 1;

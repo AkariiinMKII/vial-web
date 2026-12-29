@@ -50,81 +50,94 @@ STEPS = {
 }
 
 
+# Keep icons distinguishable without color, including pending or inapplicable checks.
+CHECK_MARKS = {True: "✓", False: "×", None: "—"}
+
+
+def check_colors(passed, dark):
+    if passed is None:
+        return ("#b4bac3", "#393e44") if dark else ("#5d626b", "#edf0f3")
+    if passed:
+        return ("#74df9f", "#203d34") if dark else ("#126840", "#e2f4ea")
+    return ("#ff9090", "#492d32") if dark else ("#ac2530", "#fce5e6")
+
+
+def draw_check(painter, circle, passed, dark):
+    foreground, background = check_colors(passed, dark)
+    painter.setPen(QColor(foreground))
+    painter.setBrush(QColor(background))
+    painter.drawEllipse(circle)
+    font = painter.font()
+    font.setPixelSize(12)
+    font.setBold(True)
+    painter.setFont(font)
+    painter.drawText(circle, Qt.AlignCenter, CHECK_MARKS[passed])
+
+
 class UpgradeSteps(QWidget):
-    """Read-only counterpart of the upload and reconnect indicators in index.html."""
-    labels = ("1 Authorize", "2 Upload", "3 Restart", "4 Confirm")
+    """Four linked steps beside the current dialog title, matching Vial Web."""
 
     def __init__(self, step, parent):
         super().__init__(parent)
-        self.index = step - 1
+        self.step = step
         self.setAccessibleName(f"Step {step} of 4")
-        self.setFixedHeight(36)
-        # Upload → Restart runs in this tab. Confirm opens on a fresh page after
-        # reboot, where Qt timers can pause until the first input event.
-        self.position = self.index - 1 if step == 3 else self.index
-        self.slide = QTimer(self)
-        self.slide.timeout.connect(self.advance)
-
-    def showEvent(self, event):
-        super().showEvent(event)
-        if self.position < self.index:
-            self.started = monotonic()
-            self.slide.start(16)
-
-    def advance(self):
-        progress = min(1, (monotonic() - self.started) / 0.26)
-        self.position = self.index - (1 - progress) ** 3
-        if progress == 1:
-            self.slide.stop()
-        self.update()
+        self.setFixedSize(110, 20)
 
     def paintEvent(self, event):
         painter = QPainter(self)
         painter.setRenderHint(QPainter.Antialiasing)
-        painter.setPen(Qt.NoPen)
-        painter.setBrush(QColor("#222529"))
-        painter.drawRoundedRect(QRectF(self.rect()), 8, 8)
-        width = (self.width() - 8) / len(self.labels)
-        x = 4 + width * self.position
-        painter.setBrush(QColor("#24638c"))
-        painter.drawRoundedRect(QRectF(x, 4, width, 28), 5, 5)
         font = self.font()
-        font.setPixelSize(13 if width >= 96 else 11)
+        font.setPixelSize(12)
         font.setBold(True)
         painter.setFont(font)
-        for i, text in enumerate(self.labels):
-            painter.setPen(QColor("#ffffff" if i == self.index else "#c2c8cf"))
-            painter.drawText(QRectF(4 + i * width, 4, width, 28), Qt.AlignCenter, text)
+        dark = self.palette().window().color().lightness() < 128
+        done = QColor(check_colors(True, dark)[0])
+        pending = QColor("#818992")
+        for number in range(1, 5):
+            x = (number - 1) * 30
+            circle = QRectF(x + .5, .5, 19, 19)
+            if number < 4:
+                painter.fillRect(x + 20, 9, 10, 2, done if number < self.step else pending)
+            if number < self.step:
+                draw_check(painter, circle, True, dark)
+            elif number == self.step:
+                painter.setPen(Qt.NoPen)
+                painter.setBrush(QColor("#80cbff"))
+                painter.drawEllipse(circle)
+                painter.setPen(QColor("#142535"))
+                painter.drawText(circle, Qt.AlignCenter, str(number))
+            else:
+                painter.setPen(pending)
+                painter.setBrush(Qt.NoBrush)
+                painter.drawEllipse(circle)
 
 
 DECISION_SECONDS = 10
-
-
-def upload_timing(state):
-    if state.separate_deadlines:
-        return "The 180-second timer stops when you click upload."
-    return "This firmware allows 180 seconds to upload and request a restart."
+ROLLBACK, REPLACE, DISCARD = 2, 3, 4  # Distinct from QDialog.Accepted (1) and QDialog.Rejected (0).
+SHARED_DEADLINE_NOTICE = "This firmware allows 180 seconds to upload and request a restart."
 
 
 def decision_content(state, version, auto_restart):
     step, title, action = STEPS[state.state]
+    rollback_note = ""
     if step == 1:
         description = ("This is an experimental feature. "
                        "Be aware of the risk and input the statement below to continue.")
-        detail = upload_timing(state)
+        detail = "" if state.separate_deadlines else SHARED_DEADLINE_NOTICE
     elif step == 3:
-        description = "Upload complete. MCUboot will check the signature before starting the trial."
-        if auto_restart:
-            detail = f"The keyboard restarts in {DECISION_SECONDS} seconds unless you cancel."
-        else:
-            detail = "Choose Restart to try the new firmware."
-        detail += " Keep this tab open to reconnect." if WEB else " Reconnect after the restart."
+        description = "MCUboot will verify the signature before trial boot."
+        detail = ("Cancel stops the countdown. Discard cancels the update and locks Vial." if auto_restart
+                  else "Discard ends the update and locks Vial.")
+        if not WEB:
+            detail += " Reconnect after the restart."
     else:
         description = "Test typing and connectivity before keeping this version."
-        detail = ("Cancel leaves the trial running. Choose Continue DFU to confirm later. "
-                  "Restarting before confirmation restores the previous version.")
+        detail = "You can come back here and confirm the update anytime before the next restart."
+        rollback_note = ("Rollback restarts the keyboard and restores the previous firmware." if state.trial_rollback
+                         else "Restarting without confirmation restores the previous firmware.")
     return dict(step=step, title=title, action=action, description=description, detail=detail,
-                version=version, windowId=state.window.hex(),
+                rollbackNote=rollback_note, version=version, windowId=state.window.hex(), rollback=step == 4 and state.trial_rollback,
+                canReplace=step == 3 and state.can_replace and state.unlocked,
                 warning=UPLOAD_WARNING if step == 1 else "",
                 seconds=DECISION_SECONDS if (step == 4 or (step == 3 and auto_restart)) else 0)
 
@@ -159,15 +172,18 @@ class UpgradeDialog(QDialog):
         layout = QVBoxLayout(self)
         layout.setSpacing(8)
         layout.setContentsMargins(20, 20, 20, 20)
+        header = QHBoxLayout()
+        header.setSpacing(12)
         self.steps = UpgradeSteps(step, self)
-        layout.addWidget(self.steps)
-        heading = QLabel(title)
+        header.addWidget(self.steps)
+        heading = note(title)
         heading.setObjectName("dfuHeading")
         font = heading.font()
         font.setBold(True)
         font.setPointSize(max(11, font.pointSize() + 1))
         heading.setFont(font)
-        layout.addWidget(heading)
+        header.addWidget(heading, 1)
+        layout.addLayout(header)
         self.proceed = QPushButton(action)
         self.proceed.setObjectName("dfuAction")
         self.proceed.setAutoDefault(False)
@@ -192,13 +208,17 @@ class UpgradeDialog(QDialog):
             versions.addStretch()
             layout.addLayout(versions)
         description = note(content["description"])
-        detail = note(content["detail"])
+        detail = note(content["detail"]) if content["detail"] else None
         instruction = detail if step == 3 else description
         font = heading.font()
         font.setWeight(font.DemiBold)
         instruction.setFont(font)
         layout.addWidget(description)
-        layout.addWidget(detail)
+        if detail is not None:
+            layout.addWidget(detail)
+        if content["rollbackNote"]:
+            layout.addWidget(note(content["rollbackNote"]))
+        layout.addStretch()
         if content["warning"]:
             statement = QLabel(UPLOAD_WARNING)
             statement.setTextInteractionFlags(Qt.TextSelectableByMouse | Qt.TextSelectableByKeyboard)
@@ -206,29 +226,38 @@ class UpgradeDialog(QDialog):
             statement.setWordWrap(True)
             layout.addWidget(statement)
             self.warning = QLineEdit()
-            self.warning.setPlaceholderText("Paste or type the statement here")
+            self.warning.setPlaceholderText("Enter the statement shown above.")
             self.warning.setAccessibleName("Risk acknowledgement")
             self.proceed.setEnabled(False)
             self.warning.textChanged.connect(lambda text: self.proceed.setEnabled(text == UPLOAD_WARNING))
             layout.addWidget(self.warning)
             self.warning.setFocus()
-        layout.addStretch()
         self.auto_restart = step == 3 and bool(content["seconds"])
         if content["seconds"]:
             self.progress = QProgressBar()
             self.progress.setTextVisible(False)
             self.progress.setRange(0, DECISION_SECONDS * 1000)
             self.progress.setFixedHeight(8)
-            self.progress.setAccessibleName("Time remaining")
+            self.progress.setAccessibleName("Restart countdown" if self.auto_restart else "Confirmation countdown")
             self.progress.setStyleSheet("QProgressBar {background: #222529; border: 0; border-radius: 4px;}"
                                         "QProgressBar::chunk {background: #70c7ff; border-radius: 4px;}")
             layout.addWidget(self.progress)
-            layout.addSpacing(16)
             self.timer = QTimer(self)
             self.timer.timeout.connect(self.countdown)
             self.finished.connect(lambda _: self.timer.stop())
+        if content["warning"] or content["seconds"]:
+            layout.addSpacing(16)
         row = QHBoxLayout()
-        row.addStretch()
+        if step == 3:
+            self.discard = QPushButton("Discard")
+            self.discard.setAutoDefault(False)
+            self.discard.clicked.connect(lambda: self.done(DISCARD))
+            row.addWidget(self.discard)
+        if content["canReplace"]:
+            self.replace = QPushButton("Replace")
+            self.replace.setAutoDefault(False)
+            self.replace.clicked.connect(lambda: self.done(REPLACE))
+            row.addWidget(self.replace)
         self.cancel = QPushButton("Cancel")
         if content["seconds"]:
             self.timed_button = self.proceed if self.auto_restart else self.cancel
@@ -236,6 +265,12 @@ class UpgradeDialog(QDialog):
         self.cancel.setAutoDefault(False)
         self.cancel.clicked.connect(self.reject)
         self.proceed.clicked.connect(self.accept)
+        if content["rollback"]:
+            self.rollback = QPushButton("Rollback")
+            self.rollback.setAutoDefault(False)
+            self.rollback.clicked.connect(lambda: self.done(ROLLBACK))
+            row.addWidget(self.rollback)
+        row.addStretch()
         row.addWidget(self.proceed)
         row.addWidget(self.cancel)
         layout.addLayout(row)
@@ -257,7 +292,7 @@ class UpgradeDialog(QDialog):
         if not self.timer.isActive():
             return
         left = max(0, self.deadline - monotonic())
-        self.progress.setValue(ceil(left * 1000))
+        self.progress.setValue(self.progress.maximum() - ceil(left * 1000))
         self.timed_button.setText(f"{self.timed_label}\u2003{ceil(left)} s")
         if not left:
             self.timer.stop()
@@ -315,8 +350,8 @@ def signed_guidance(state, transport):
     if state.typing != state.config:
         return "Select the same channel for typing and Vial. Independent routing can stay enabled."
     if state.state == State.TESTING and state.trial_controls:
-        return ("The trial is still running. Choose Continue DFU, then Keep firmware to make it permanent. "
-                "Restarting before confirmation restores the previous version.")
+        return ("Choose Continue DFU to confirm the update anytime before the next restart. "
+                "Restarting without confirmation restores the previous firmware.")
     if state.state == State.TESTING:
         return ("Check typing and connectivity before confirming the trial.\n"
                 + HOLD + " Restarting before confirmation requests a rollback.")
@@ -350,7 +385,8 @@ def signed_guidance(state, transport):
                 "Repeating the key hold before the upload finishes cancels it.")
     if state.state == State.RECEIVED:
         if state.trial_controls:
-            return f"Upload complete. Choose Continue DFU, then Restart within {state.seconds} s to try the update."
+            actions = "restart, replace or discard" if state.can_replace else "restart or discard"
+            return f"Upload complete. Choose Continue DFU within {state.seconds} s to {actions} the update."
         return (f"Upload complete. You have {state.seconds} s to request a trial boot.\n{HOLD} "
                 "MCUboot checks the signature before starting the trial.")
     if state.ble or state.usb:
@@ -358,24 +394,61 @@ def signed_guidance(state, transport):
         if state.trial_controls:
             if not WEB:
                 return "Authorize the update, then send a newer signed .bin file using an SMP client."
-            return (f"Use a newer signed .bin file. {upload_timing(state)}\n"
+            message = "Use a newer signed .bin file."
+            if not state.separate_deadlines:
+                message += " " + SHARED_DEADLINE_NOTICE
+            return (f"{message}\n"
                     f"After upload, the keyboard restarts in {DECISION_SECONDS} seconds unless you cancel. "
                     "Test it, then click Keep firmware.")
-        return (f"1. Have a newer signed MiniMi++ .bin file ready and click Start {channel} DFU.\n"
+        return (f"1. Have a newer signed .bin file ready and click Start {channel} DFU.\n"
                 f"2. Complete the key hold within 30 seconds. {HOLD}\n"
                 "3. Upload the file and request a trial boot within 180 seconds.")
     return "DFU is unavailable. Click Refresh to check again."
 
 
 class ChecklistLabel(QLabel):
+    diameter = 20
+
     def __init__(self):
         super().__init__()
         self.setWordWrap(True)
+        self.setMinimumHeight(self.diameter)
+        self.setContentsMargins(self.diameter + 8, 0, 0, 0)
+        self.passed = None
+
+    def set_result(self, label, passed):
+        self.passed = passed
+        self.setText(label)
+        result = "Not evaluated" if passed is None else ("Passed" if passed else "Failed")
+        self.setAccessibleName(f"{label}, {result}")
+        self.update_color()
+
+    def paintEvent(self, event):
+        super().paintEvent(event)
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.Antialiasing)
+        y = (self.height() - self.diameter) // 2
+        circle = QRectF(.5, y + .5, self.diameter - 1, self.diameter - 1)
+        draw_check(painter, circle, self.passed, self.palette().window().color().lightness() < 128)
+
+    def changeEvent(self, event):
+        super().changeEvent(event)
+        if event.type() == QEvent.PaletteChange:
+            self.update_color()
+
+    def update_color(self):
+        palette = self.palette()
+        dark = palette.window().color().lightness() < 128
+        color = QColor(check_colors(self.passed, dark)[0])
+        if palette.windowText().color() != color:
+            palette.setColor(QPalette.WindowText, color)
+            self.setPalette(palette)
 
     def sizeHint(self):
         # Keep the info icon beside the text, wrapping only when space runs out.
         metrics = self.fontMetrics()
-        return QSize(metrics.horizontalAdvance(self.text()) + 1, metrics.height())
+        width = self.contentsMargins().left() + metrics.horizontalAdvance(self.text()) + 1
+        return QSize(width, max(metrics.height(), self.diameter))
 
 
 class ChecklistTip(QLabel):
@@ -507,7 +580,7 @@ class FirmwareUpgrade(MiniMiPanel):
         self.connection_hint = note("")
         self.security_hint = note("")
         for number, hint in enumerate((
-            note("Back up your settings. Use only trusted MiniMi++ firmware. "
+            note("Back up your settings. Use trusted firmware for this keyboard. "
                  "An incompatible image or power loss may require SWD recovery."),
             self.connection_hint,
             self.security_hint,
@@ -544,7 +617,8 @@ class FirmwareUpgrade(MiniMiPanel):
     def rebuild(self, device):
         super().rebuild(device)
         self.completed_window = None
-        self.pending_selection = None
+        self.temporary_upload = None
+        self.selecting = False
         if self.dialog:
             dialog, self.dialog = self.dialog, None
             dialog.reject()
@@ -622,8 +696,8 @@ class FirmwareUpgrade(MiniMiPanel):
         self.connection_hint.setText(
             f"Keep the {connection} connection to this computer active for the entire update.")
         if testing and state.trial_controls:
-            hint = ("Use the tab that started the trial. In another tab, choose Security → Unlock before keeping it."
-                    if WEB else "Choose Security → Unlock before keeping this version.")
+            hint = ("Use the tab that started the trial. In another tab, choose Security → Unlock before continuing."
+                    if WEB else "Choose Security → Unlock before continuing.")
         elif testing:
             hint = "Confirm on the keyboard to keep this version. Vial unlock is not required."
         elif state and state.state in (State.ARMED, State.RECEIVING, State.RECEIVED):
@@ -651,8 +725,7 @@ class FirmwareUpgrade(MiniMiPanel):
             ("DFU transport ready", *transport),
         )
         for field, icon, (label, passed, tip) in zip(self.checks, self.check_info, checks):
-            mark = "—" if passed is None else "✓" if passed else "×"
-            field.setText(f"{mark}  {label}")
+            field.set_result(label, passed)
             icon.setVisible(bool(tip))
             icon.setAccessibleName(f"About {label}")
             icon.setToolTip(tip)
@@ -696,7 +769,7 @@ class FirmwareUpgrade(MiniMiPanel):
                 guidance = "Switch both typing and Vial to the same paired Bluetooth channel."
         else:
             self.usb.setText("Start USB DFU")
-            usb = ("Rebooting disconnects Vial. When the USB drive appears, copy the MiniMi++ .uf2 file "
+            usb = ("Rebooting disconnects Vial. When the USB drive appears, copy the matching .uf2 file "
                    "to the drive and wait for the keyboard to restart." if state.usb
                    else "Switch both typing and Vial to USB, then click Refresh.")
         self.usb_info.setText(usb)
@@ -727,14 +800,17 @@ class FirmwareUpgrade(MiniMiPanel):
     def check_upload_lock(self, state):
         # The keyboard owns the selection deadline. Never infer expiry from a
         # dropped poll or the browser's countdown.
-        if self.pending_selection is None:
+        if self.temporary_upload is None:
             return
-        channel, window = self.pending_selection
+        channel, window = self.temporary_upload
         if (state.unlocked and state.config == channel and state.window == window
-                and state.state == State.RECEIVING and not state.transferring):
+                and state.state in (State.RECEIVING, State.RECEIVED)):
+            # Keep track of who unlocked the keyboard in case Replace is chosen.
+            if state.transferring or state.state == State.RECEIVED:
+                self.selecting = False
             return
-        self.pending_selection = None
-        if self.can_relock(state, channel) and self.lock_device(self.device, refresh=False):
+        self.temporary_upload = None
+        if self.selecting and self.can_relock(state, channel) and self.lock_device(self.device, refresh=False):
             state.unlocked = False
 
     @staticmethod
@@ -751,11 +827,11 @@ class FirmwareUpgrade(MiniMiPanel):
         except (OSError, RuntimeError, ValueError):
             verified = False
         if verified:
-            self.pending_selection = None
+            self.temporary_upload = None
         if refresh:
             self.refresh_security(device)
         if not verified:
-            warning = QMessageBox(QMessageBox.Warning, "MiniMi++",
+            warning = QMessageBox(QMessageBox.Warning, "Vial lock",
                                   "Could not verify the keyboard lock. Retry Security → Lock before closing Vial.",
                                   QMessageBox.Ok, self.panel.window())
             warning.setAttribute(Qt.WA_DeleteOnClose)
@@ -765,8 +841,8 @@ class FirmwareUpgrade(MiniMiPanel):
     def upload_event(self, window, event):
         if not self.valid():
             return
-        if self.pending_selection and self.pending_selection[1].hex() == window:
-            self.pending_selection = None
+        if self.selecting and self.temporary_upload and self.temporary_upload[1].hex() == window:
+            self.selecting = False
             if event == "cancelled":
                 self.lock_device(self.device)
                 self.paint_status()
@@ -810,7 +886,7 @@ class FirmwareUpgrade(MiniMiPanel):
 
         # Qt WebAssembly cannot run QMessageBox.question's nested event loop.
         dialog = QMessageBox(QMessageBox.Question, "USB DFU",
-                             "Reboot into the USB bootloader? Vial will disconnect. Have your MiniMi++ .uf2 file ready.",
+                             "Reboot into the USB bootloader? Vial will disconnect. Have the matching .uf2 file ready.",
                              QMessageBox.Yes | QMessageBox.Cancel, self.panel)
         dialog.setDefaultButton(QMessageBox.Cancel)
         dialog.setModal(True)
@@ -832,13 +908,15 @@ class FirmwareUpgrade(MiniMiPanel):
     @staticmethod
     def same_step(previous, current):
         return (previous and previous.trial_controls == current.trial_controls
+                and previous.trial_rollback == current.trial_rollback
+                and previous.can_replace == current.can_replace
                 and previous.layout == current.layout and previous.config == current.config
                 and previous.state == current.state and previous.window == current.window)
 
-    def finish_decision(self, token, accepted):
+    def finish_decision(self, token, result):
         # Ignore stale replies after disconnect, cancel or a new dialog.
         if isinstance(self.dialog, WebUpgradeDialog) and self.dialog.token == token:
-            self.dialog.finished.emit(QDialog.Accepted if accepted else QDialog.Rejected)
+            self.dialog.finished.emit(result)
             # Native browser dialogs finish outside Qt's input loop. Paint the
             # new status even if confirmation stopped the last polling timer.
             self.paint_status()
@@ -848,6 +926,36 @@ class FirmwareUpgrade(MiniMiPanel):
         QCoreApplication.sendPostedEvents(None, QEvent.LayoutRequest)
         self.panel.window().repaint()
         QCoreApplication.processEvents(QEventLoop.ExcludeUserInputEvents)
+
+    def open_upload(self, current, temporary_unlock):
+        replacing = current.state == State.RECEIVED
+        if replacing:
+            temporary_unlock = self.temporary_upload == (current.config, current.window)
+            if self.request("ReplaceUpload", current.window)[7]:
+                raise ValueError("Replacement refused. Refresh and check the upload status.")
+            self.completed_window = None
+            opened = self.read_state()
+        else:
+            opened = self.read_state("PrepareDFU")
+        if (opened.state != State.RECEIVING or opened.config != current.config or not opened.unlocked
+                or opened.typing != opened.config or opened.transferring
+                or (replacing and opened.window == current.window)):
+            raise ValueError("Upload window did not open. Refresh and try again.")
+        if temporary_unlock:
+            self.temporary_upload = (opened.config, opened.window)
+            self.selecting = True
+        if WEB:
+            vialglue.dfu_upload(opened.window.hex(), self.version, opened.config == 0)
+
+    def discard_upload(self, device):
+        # Vial Lock revokes the upload on the keyboard without scheduling a swap.
+        self.completed_window = None
+        if not self.lock_device(device, refresh=False):
+            raise ValueError("Could not verify that the upload was discarded. Refresh and check Vial security.")
+        closed = self.read_state()
+        if closed.unlocked or closed.state in DFU_STAGES or closed.state == State.BUSY:
+            raise ValueError("Could not verify that the upload was discarded. Refresh and check the keyboard.")
+        self.status.setText("Update discarded. Vial is locked. The current firmware will keep running.")
 
     def ask(self, state, *, auto_restart=False, temporary_unlock=False):
         device = self.device
@@ -861,7 +969,10 @@ class FirmwareUpgrade(MiniMiPanel):
             self.dialog = None
             if device is not self.device or not self.valid():
                 return
-            if result != QDialog.Accepted:
+            rollback = result == ROLLBACK and state.state == State.TESTING and state.trial_rollback
+            replace = result == REPLACE and state.state == State.RECEIVED and state.can_replace
+            discard = result == DISCARD and state.state == State.RECEIVED
+            if result != QDialog.Accepted and not (rollback or replace or discard):
                 # Only undo the unlock initiated for this authorization prompt.
                 if temporary_unlock:
                     self.lock_device(device)
@@ -875,19 +986,19 @@ class FirmwareUpgrade(MiniMiPanel):
                         or not (self.ble if current.config else self.usb).isEnabled()
                         or (current.state != State.TESTING and not current.unlocked)):
                     raise ValueError("Update conditions changed. Refresh and try again.")
-                if current.state == State.READY:
-                    opened = self.read_state("PrepareDFU")
-                    if opened.state != State.RECEIVING or opened.config != current.config:
-                        raise ValueError("Upload window did not open. Refresh and try again.")
-                    if temporary_unlock:
-                        self.pending_selection = (opened.config, opened.window)
-                    if WEB:
-                        vialglue.dfu_upload(opened.window.hex(), self.version, opened.config == 0)
+                if current.state == State.READY or replace:
+                    self.open_upload(current, temporary_unlock)
+                elif discard:
+                    self.discard_upload(device)
                 elif current.state == State.RECEIVED:
                     if self.request("StartTrial", current.window)[7]:
                         raise ValueError("Trial boot refused. Check power and the active connection.")
                     self.disable("Restart requested. Waiting for the keyboard to reconnect…" if WEB else
                                  "Restart requested. Reconnect to test the new firmware.")
+                elif rollback:
+                    if self.request("RollbackTrial", current.window)[7]:
+                        raise ValueError("Rollback refused. Check power, choose Security → Unlock and retry.")
+                    self.disable("Rollback requested. Reconnect after the keyboard restarts to verify the firmware.")
                 else:
                     if self.request("ConfirmTrial", current.window)[7]:
                         raise ValueError("Firmware not confirmed. Check power, choose Security → Unlock and retry.")
@@ -947,7 +1058,7 @@ class FirmwareUpgrade(MiniMiPanel):
                 raise ValueError("Upgrade conditions changed. Refresh and try again.")
             if reboot:
                 self.timer.stop()
-                self.disable("Reboot requested. Copy the MiniMi++ .uf2 file to the USB drive when it appears.")
+                self.disable("Reboot requested. Copy the matching .uf2 file to the USB drive when it appears.")
                 if WEB:
                     device.dev.end_session_on_close = True
                 try:
