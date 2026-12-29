@@ -2,6 +2,7 @@
 
 #include "Python.h"
 
+#include <stdatomic.h>
 #include <emscripten.h>
 #include <emscripten/threading.h>
 
@@ -109,13 +110,49 @@ static PyObject *vialglue_host_poll(PyObject *self, PyObject *args) {
     Py_RETURN_NONE;
 }
 
-static PyObject * vialglue_ble_upload(PyObject *self, PyObject *args) {
-    const char *window_id;
-    if (!PyArg_ParseTuple(args, "s", &window_id))
+// The Qt worker runs a nested unlock loop. A queued Python message may
+// arrive too late, so let the poller consume Close through shared memory.
+static atomic_int cancel_unlock;
+
+EMSCRIPTEN_KEEPALIVE void vialglue_cancel_unlock(void) {
+    atomic_store(&cancel_unlock, 1);
+}
+
+static PyObject * vialglue_unlock_cancelled(PyObject *self, PyObject *args) {
+    return PyBool_FromLong(atomic_exchange(&cancel_unlock, 0));
+}
+
+static PyObject * vialglue_dfu_prompt(PyObject *self, PyObject *args) {
+    const char *stage, *left, *right;
+    int seconds;
+    if (!PyArg_ParseTuple(args, "siss", &stage, &seconds, &left, &right))
+        return NULL;
+    if (!strcmp(stage, "unlock")) atomic_store(&cancel_unlock, 0);
+    EM_ASM({
+        postMessage({cmd: "dfu_prompt", stage: UTF8ToString($0), seconds: $1,
+                     left: UTF8ToString($2), right: UTF8ToString($3)});
+    }, stage, seconds, left, right);
+    Py_RETURN_NONE;
+}
+
+static PyObject * vialglue_dfu_decision(PyObject *self, PyObject *args) {
+    const char *content;
+    if (!PyArg_ParseTuple(args, "s", &content))
         return NULL;
     EM_ASM({
-        postMessage({cmd: "ble_upload", windowId: UTF8ToString($0)});
-    }, window_id);
+        postMessage({cmd: "dfu_decision", content: JSON.parse(UTF8ToString($0))});
+    }, content);
+    Py_RETURN_NONE;
+}
+
+static PyObject * vialglue_dfu_upload(PyObject *self, PyObject *args) {
+    const char *window_id, *version;
+    int usb;
+    if (!PyArg_ParseTuple(args, "ssp", &window_id, &version, &usb))
+        return NULL;
+    EM_ASM({
+        postMessage({cmd: "dfu_upload", windowId: UTF8ToString($0), version: UTF8ToString($1), usb: !!$2});
+    }, window_id, version, usb);
     Py_RETURN_NONE;
 }
 
@@ -207,8 +244,11 @@ static PyMethodDef VialglueMethods[] = {
     {"standard_device", vialglue_standard_device, METH_NOARGS, ""},
     {"close_device", vialglue_close_device, METH_NOARGS, ""},
     {"host_poll", vialglue_host_poll, METH_VARARGS, ""},
-    {"ble_upload", vialglue_ble_upload, METH_VARARGS, ""},
+    {"dfu_prompt", vialglue_dfu_prompt, METH_VARARGS, ""},
+    {"dfu_decision", vialglue_dfu_decision, METH_VARARGS, ""},
+    {"dfu_upload", vialglue_dfu_upload, METH_VARARGS, ""},
     {"unlock_start",  vialglue_unlock_start, METH_VARARGS, ""},
+    {"unlock_cancelled", vialglue_unlock_cancelled, METH_NOARGS, ""},
     {"unlock_status",  vialglue_unlock_status, METH_VARARGS, ""},
     {"unlock_done",  vialglue_unlock_done, METH_VARARGS, ""},
     {"notify_ready",  vialglue_notify_ready, METH_VARARGS, ""},

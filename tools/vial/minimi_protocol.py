@@ -54,32 +54,41 @@ def is_minimi(device):
 
 
 OPCODE = {"Read": 0, "Status": 0, "Defaults": 1, "Preview": 2, "Save": 3,
-          "Toggle": 4, "ReadCombos": 5, "ApplyCombos": 6, "Firmware": 7, "PrepareBLE": 8,
-          "FirmwareVersion": 9}
+          "Toggle": 4, "ReadCombos": 5, "ApplyCombos": 6, "Firmware": 7, "PrepareDFU": 8,
+          "FirmwareVersion": 9, "StartTrial": 11, "ConfirmTrial": 12, "RollbackTrial": 14,
+          "ReplaceUpload": 15}
 
 
 def write_payload(values, revision):
     return values.ljust(REVISION.start - OPTIONS.start, b"\0") + revision
 
 
+def unlock_flags(dev, send):
+    from protocol.constants import CMD_VIA_VIAL_PREFIX, CMD_VIAL_GET_UNLOCK_STATUS
+
+    reply = send(dev, bytes((CMD_VIA_VIAL_PREFIX, CMD_VIAL_GET_UNLOCK_STATUS)), retries=2)
+    # Two flags and two key positions, followed by FF padding. Reject echoes and late polls.
+    if (len(reply) != 32 or reply[0] > 1 or reply[1] > 1 or
+            reply[6:] != bytes([0xff]) * 26):
+        raise ValueError("Unexpected unlock status")
+    return reply[:2]
+
+
+def lock_and_verify(dev, send):
+    from protocol.constants import CMD_VIA_VIAL_PREFIX, CMD_VIAL_LOCK
+
+    try:
+        send(dev, bytes((CMD_VIA_VIAL_PREFIX, CMD_VIAL_LOCK)))
+    except (OSError, RuntimeError):
+        # A lost acknowledgement does not tell us whether Lock took effect.
+        # Read the flags without sending a second command that could revoke a new window.
+        pass
+    return unlock_flags(dev, send) == bytes((0, 0))
+
+
 def cancel_interrupted_unlock(dev, send):
     """WebHID can reopen the same physical link after losing the unlock dialog."""
-    from protocol.constants import CMD_VIA_VIAL_PREFIX, CMD_VIAL_GET_UNLOCK_STATUS, CMD_VIAL_LOCK
-
-    def status():
-        reply = send(dev, bytes((CMD_VIA_VIAL_PREFIX, CMD_VIAL_GET_UNLOCK_STATUS)), retries=2)
-        # Status contains two flags and two key positions, followed by FF padding.
-        # An echoed command or a late unlock poll must not authorize a Lock.
-        if (len(reply) != 32 or reply[0] > 1 or reply[1] > 1 or
-                reply[6:] != bytes([0xff]) * 26):
-            raise ValueError("Unexpected unlock status")
-        return reply[:2]
-
-    if not status()[1]:
-        return True
-    send(dev, bytes((CMD_VIA_VIAL_PREFIX, CMD_VIAL_LOCK)))
-    # A dispatcher that ignores Lock echoes it just like a successful one.
-    return status() == bytes((0, 0))
+    return not unlock_flags(dev, send)[1] or lock_and_verify(dev, send)
 
 
 class MiniMiProtocol:
@@ -108,16 +117,25 @@ class UnsupportedFirmware(ValueError):
 class FirmwareStatus:
     UF2, MCUBOOT = 1, 2
     (UNAVAILABLE, READY, ARMED, RECEIVING, RECEIVED, TESTING, BUSY,
-     NO_POWER, NO_PEER, UNKNOWN_LOADER, SMALL_MTU) = range(11)
+     NO_POWER, NO_PEER, UNKNOWN_LOADER, SMALL_MTU, NO_SERVICE, TRIAL_NO_POWER) = range(13)
 
     def __init__(self, reply):
-        if len(reply) != 32 or reply[7] or reply[8] != 2 or reply[9] not in (self.UF2, self.MCUBOOT):
-            raise UnsupportedFirmware("Unsupported DFU protocol. Install matching MiniMi++ firmware.")
+        if len(reply) != 32 or reply[7] or (reply[8], reply[9]) not in (
+                (2, self.UF2), (2, self.MCUBOOT), (3, self.MCUBOOT), (4, self.MCUBOOT),
+                (5, self.MCUBOOT), (6, self.MCUBOOT), (7, self.MCUBOOT)):
+            raise UnsupportedFirmware("Unsupported DFU protocol. Install compatible firmware for this keyboard.")
+        self.usb_signed = reply[8] >= 3
+        self.trial_controls = reply[8] >= 4
+        self.separate_deadlines = reply[8] >= 5
+        self.trial_rollback = reply[8] >= 6
+        self.can_replace = reply[8] >= 7
         self.layout, self.typing, self.config, self.state, self.seconds = reply[9:14]
         self.unlocked = reply[14] == 1
+        self.transferring = self.separate_deadlines and self.state == self.RECEIVING and not self.seconds
         self.loader = reply[15:24].rstrip(b"\0").decode("ascii")
         self.window = reply[24:32]
-        if (max(self.typing, self.config) > 3 or self.state > self.SMALL_MTU or reply[14] > 1
+        if ((self.trial_controls and self.state == self.ARMED)
+                or max(self.typing, self.config) > 3 or self.state > self.TRIAL_NO_POWER or reply[14] > 1
                 or not re.fullmatch(r"[0-9A-Za-z.+-]*", self.loader)):
             raise ValueError("Invalid firmware status.")
 
@@ -143,9 +161,33 @@ class FirmwareStatus:
 
     @property
     def usb(self):
-        return self.layout == self.UF2 and self.state == self.READY and self.typing == self.config == 0
+        if self.typing != 0 or self.config != 0:
+            return False
+        if self.layout == self.UF2:
+            return self.state == self.READY
+        return self.usb_signed and self.signed_ready
+
+    @property
+    def signed_ready(self):
+        return (self.layout == self.MCUBOOT and bool(self.loader) and not self.transferring
+                and (self.state in (self.READY, self.RECEIVING)
+                     or (self.trial_controls and self.state in (self.RECEIVED, self.TESTING))))
+
+    @property
+    def ble_power_ready(self):
+        # Use the keyboard's gate, never a cached host battery percentage.
+        # Loader and swap failures can precede the firmware's power check.
+        if self.layout != self.MCUBOOT or self.config == 0 or self.typing != self.config:
+            return None
+        if self.state in (self.NO_POWER, self.TRIAL_NO_POWER):
+            return False
+        if self.state in (self.READY, self.ARMED, self.RECEIVING, self.RECEIVED,
+                          self.NO_PEER, self.SMALL_MTU, self.NO_SERVICE):
+            return True
+        if self.state == self.TESTING and self.usb_signed:
+            return True
+        return None
 
     @property
     def ble(self):
-        return (self.layout == self.MCUBOOT and self.config == self.typing != 0
-                and bool(self.loader) and self.state in (self.READY, self.RECEIVING))
+        return self.signed_ready and self.ble_power_ready is True

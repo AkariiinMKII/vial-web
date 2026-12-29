@@ -13,22 +13,42 @@ def replace(path, before, after, count=1):
 
 
 def install_unlock_cancellation(root):
+    # Only replace the reference image for a verified MiniMi++ with its known chord.
+    replace(root / "unlocker.py", "        lock_keys = self.keyboard.get_unlock_keys()", """        lock_keys = self.keyboard.get_unlock_keys()
+        from editor.minimi_protocol import is_minimi
+        device = self.global_main_window.autorefresh.current_device
+        self.compact_unlock = (sys.platform == "emscripten" and is_minimi(device)
+                               and device.keyboard is self.keyboard and lock_keys == [(0, 0), (0, 1)])
+        if self.compact_unlock:
+            self.keyboard_reference.hide()
+            return""")
+    replace(root / "unlocker.py", "            pixmap = self.keyboard_reference.grab()", """            if self.compact_unlock:
+                vialglue.dfu_prompt("unlock", 0, "Esc", "Q")
+                return
+            pixmap = self.keyboard_reference.grab()""")
+
     replace(root / "unlocker.py", "        data = self.keyboard.unlock_poll()", """        from editor.minimi_protocol import is_minimi
         import vialglue
 
         device = self.global_main_window.autorefresh.current_device
         mini_mi = is_minimi(device) and device.keyboard is self.keyboard
         try:
-            data = self.keyboard.unlock_poll()
+            cancelled = self.compact_unlock and (not mini_mi or vialglue.unlock_cancelled())
+            data = None if cancelled else self.keyboard.unlock_poll()
+            # A click can race the last poll. Cancel before accepting its result.
+            if self.compact_unlock and data and vialglue.unlock_cancelled():
+                data = None
         except (RuntimeError, OSError):
             if not mini_mi:
                 raise
             data = None
         # Poll flags are (unlocked, in progress). A released key just resets
         # the counter, while an external Lock clears both flags.
-        if mini_mi and (not data or data[:2] == bytes((0, 0))):
+        if (mini_mi or self.compact_unlock) and (not data or data[:2] == bytes((0, 0))):
             self.timer.stop()
             vialglue.unlock_done()
+            if mini_mi and not data:
+                self.global_main_window.minimi_upgrade.lock_device(device)
             self.reject()
             return""")
 
