@@ -82,6 +82,38 @@ if "from editor.minimi_firmware import FirmwareUpgrade" not in text:
         if text.count(anchor) != 1:
             raise SystemExit("Unsupported Vial firmware editor revision: " + anchor)
         text = text.replace(anchor, replacement)
+if args.web and 'desc.get("resume_trial")' not in text:
+    ready = "            QTimer.singleShot(100, vialglue.notify_ready)"
+    if text.count(ready) != 1:
+        raise SystemExit("Unsupported Vial Web startup sequence")
+    text = text.replace(ready, ready + """
+            device = self.autorefresh.current_device
+            if is_minimi(device) and device.desc.get("resume_trial"):
+                for i in range(self.tabs.count()):
+                    if self.tabs.widget(i).editor is self.minimi_upgrade:
+                        self.tabs.setCurrentIndex(i)
+                        break""")
+# Keep upstream Lock for other keyboards. Only MiniMi++ uses verified lock status.
+if "self.minimi_upgrade.lock_device(" not in text:
+    handler = """    def lock_keyboard(self):
+        if isinstance(self.autorefresh.current_device, VialKeyboard):
+            self.autorefresh.current_device.keyboard.lock()"""
+    refresh = "\n            self.minimi_upgrade.refresh_security(self.autorefresh.current_device)"
+    unlock = """    def unlock_keyboard(self):
+        if isinstance(self.autorefresh.current_device, VialKeyboard):
+            Unlocker.unlock(self.autorefresh.current_device.keyboard)"""
+    if text.count(handler) != 1 or text.count(unlock) != 1:
+        raise SystemExit("Unsupported Vial security handlers")
+    text = text.replace(handler + refresh, handler)
+    text = text.replace(handler, """    def lock_keyboard(self):
+        device = self.autorefresh.current_device
+        if isinstance(device, VialKeyboard):
+            if is_minimi(device):
+                self.minimi_upgrade.lock_device(device)
+            else:
+                device.keyboard.lock()""")
+    if unlock + refresh not in text:
+        text = text.replace(unlock, unlock + refresh)
 if "from editor.minimi_keymap import MiniMiKeymap" not in text:
     for before, after in [
         ("from editor.keymap_editor import KeymapEditor", "from editor.minimi_keymap import MiniMiKeymap as KeymapEditor"),

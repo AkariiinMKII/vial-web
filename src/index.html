@@ -1,4 +1,5 @@
 <head>
+    <meta charset="utf-8">
     <title>Vial Web</title>
     <link rel="icon" href="/icon.png" type="image/png">
 <style>
@@ -28,14 +29,18 @@ body {
     text-align: center;
 }
 #startup_inner {
+    box-sizing: border-box;
+    width: 100%;
     margin: auto;
     padding: 1rem;
-    min-width: 0;
 }
 #startup_btn {
+    /* Keep Start and Reload the same size while allowing longer progress text. */
+    box-sizing: border-box;
+    min-width: min(6.25em, 100%);
     max-width: 100%;
     font-size: clamp(1.25rem, 6vw, 2.5rem);
-    padding: 1em;
+    padding: 1em 0.35em;
 }
 #connection_error {
     max-width: 32rem;
@@ -44,12 +49,20 @@ body {
     overflow-wrap: anywhere;
     text-wrap: balance;
 }
-#connection_error:not([hidden]) + #startup_btn {
-    font-size: 1.125rem;
-    padding: 0.65em 1.5em;
-}
 #startup:has(#connection_error:not([hidden])) #version {
     display: none;
+}
+#startup.reconnecting { background: #202124; }
+#startup:not(.reconnecting) :is(.dfu-steps, h3, .dfu-versions) { display: none; }
+#startup.reconnecting #connection_error {
+    text-align: left;
+    margin: 0;
+    font-variant-numeric: tabular-nums;
+}
+#startup.reconnecting #startup_btn {
+    min-width: 0;
+    margin-top: auto;
+    align-self: end;
 }
 #version {
     position: absolute;
@@ -91,12 +104,209 @@ body {
 #error_msg {
     color: red;
 }
+/* The four numbered stages match UpgradeDialog and UpgradeSteps in Qt. */
+#startup.reconnecting #startup_inner, .dfu-dialog {
+    box-sizing: border-box;
+    width: min(480px, calc(100vw - 32px));
+    min-height: min(376px, calc(100dvh - 32px));
+    max-height: calc(100dvh - 32px);
+    overflow: auto;
+    padding: 19px;
+    border: 1px solid #60676f;
+    border-radius: 10px;
+    background: #303337;
+    color: #f3f5f7;
+    color-scheme: dark;
+    accent-color: #72c6ff;
+    font: 14px/1.4 system-ui, sans-serif;
+    text-align: left;
+}
+#startup.reconnecting #startup_inner, .dfu-dialog[open] {
+    display: flex;
+    flex-direction: column;
+    gap: 12px;
+}
+.dfu-dialog::backdrop { background: rgb(0 0 0 / 53%); }
+.dfu-dialog p, .dfu-dialog h3, #startup.reconnecting h3 { margin: 0; }
+.dfu-dialog h3, #startup.reconnecting h3 { font-size: 18px; line-height: 22px; }
+#hold_help,
+#dfu_decision[data-step="1"] .description,
+#dfu_decision[data-step="3"] .detail,
+#dfu_decision[data-step="4"] .description,
+#ble_dfu:has(input:enabled) output:not(.error) {
+    font-size: 16px;
+    font-weight: 600;
+    line-height: 20px;
+    text-wrap: balance;
+}
+.dfu-steps {
+    display: grid;
+    grid-template-columns: repeat(4, 1fr);
+    position: relative;
+    isolation: isolate;
+    background: #222529;
+    border-radius: 8px;
+    padding: 4px;
+    text-align: center;
+    font: bold 13px/28px system-ui, sans-serif;
+    color: #c2c8cf;
+}
+.dfu-steps::before {
+    content: "";
+    position: absolute;
+    inset: 4px auto 4px 4px;
+    width: calc((100% - 8px) / 4);
+    background: #24638c;
+    border-radius: 5px;
+    z-index: -1;
+    transform: translateX(100%);
+    animation: slide-step 260ms cubic-bezier(.3333, 1, .6667, 1);
+}
+#startup .dfu-steps::before { transform: translateX(200%); animation: none; }
+#dfu_decision .dfu-steps::before { transform: translateX(var(--step-position)); animation: none; }
+#dfu_decision[data-step="3"] .dfu-steps::before { animation: slide-restart 260ms cubic-bezier(.3333, 1, .6667, 1); }
+@keyframes slide-restart { from { transform: translateX(100%); } }
+.dfu-steps[hidden] { display: none; }
+.dfu-steps [aria-current] { color: white; }
+@keyframes slide-step { from { transform: translateX(0); } }
+@media (prefers-reduced-motion: reduce) {
+    .dfu-steps::before, #dfu_decision[data-step="3"] .dfu-steps::before { animation: none; }
+}
+.dfu-dialog progress, .dfu-dialog progress[hidden] + .dfu-actions { margin-top: auto; }
+.dfu-actions {
+    display: flex;
+    gap: 12px;
+    justify-content: flex-end;
+    flex-wrap: wrap;
+}
+#startup.reconnecting #startup_btn, .dfu-dialog button, #ble_dfu .file-button {
+    background: #44494f;
+    color: white;
+    box-sizing: border-box;
+    height: 34px;
+    --button-inset: 14px;
+    padding: 0 var(--button-inset);
+    font: inherit;
+    border: 1px solid #707880;
+    border-radius: 5px;
+    cursor: pointer;
+}
+.dfu-dialog button:enabled:hover, #ble_dfu label:has(input:enabled):hover .file-button { background: #51575e; }
+.dfu-dialog button:disabled { cursor: default; color: #adb3ba; border-color: #555d64; }
+.dfu-dialog :focus-visible { outline: 2px solid #80cbff; outline-offset: 2px; }
+.dfu-dialog .primary:enabled { background: #185985; border-color: #67b6ec; }
+.dfu-dialog .primary:enabled:hover { background: #226e9f; }
+#dfu_decision [hidden] { display: none; }
+#dfu_decision button {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: var(--button-inset);
+    font-variant-numeric: tabular-nums;
+}
+#dfu_decision button span { text-align: start; }
+#dfu_decision strong { font: 700 18px/1.25 system-ui, sans-serif; cursor: text; user-select: text; }
+#dfu_decision input {
+    width: 100%;
+    box-sizing: border-box;
+    background: #222529;
+    color: white;
+    border: 1px solid #747e88;
+    border-radius: 5px;
+    padding: 7px 9px;
+    font: inherit;
+}
+.dfu-dialog time {
+    font: 700 18px/22px system-ui, sans-serif;
+    font-variant-numeric: tabular-nums;
+    color: #80cbff;
+}
+.dfu-dialog time.urgent { color: #ff977c; }
+.dfu-dialog time:empty { display: none; }
+.dfu-dialog progress { width: 100%; margin-bottom: 12px; }
+.dfu-dialog header { display: flex; align-items: baseline; justify-content: space-between; gap: 12px; }
+#dfu_hold .keys {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    gap: .5em;
+    font-size: clamp(.9rem, 4vw, 1.125rem);
+    margin: 6px 0;
+}
+#dfu_hold kbd {
+    text-align: center;
+    background: #50565d;
+    color: white;
+    border-radius: .35em;
+    padding: .7em .55em;
+    box-shadow: 0 .22em 0 #161a21;
+    min-width: 1.6em;
+    font: inherit;
+    font-weight: 650;
+}
+#dfu_hold small { color: #d0d2d6; font-size: 13px; }
+.dfu-versions:not([hidden]) {
+    display: grid;
+    grid-template-columns: minmax(0, 11em) auto minmax(0, 11em);
+    align-items: center;
+    justify-content: center;
+    gap: 10px;
+    text-align: center;
+    user-select: text;
+}
+.dfu-versions > span {
+    border: 2px dashed #8a9099;
+    border-radius: 6px;
+    background: #464646;
+    padding: 7px;
+    overflow-wrap: anywhere;
+}
+#ble_dfu output { min-height: 40px; overflow-wrap: anywhere; }
+#ble_dfu output.error { color: #ff8585; }
+#ble_dfu label {
+    position: relative;
+    border: 2px solid #8a9099;
+    border-radius: 6px;
+    display: grid;
+    grid-template-columns: auto minmax(0, 1fr);
+    align-items: center;
+    gap: 10px;
+    padding: 10px 12px;
+    text-align: left;
+    cursor: pointer;
+}
+#ble_dfu label:has(input:disabled) { cursor: default; opacity: .65; }
+#ble_dfu label.dragging, #ble_dfu label:focus-within {
+    border-color: #80cbff;
+    background-color: #80cbff18;
+}
+/* Keep the native picker focusable across the whole drop target. */
+#ble_dfu input {
+    position: absolute;
+    inset: 0;
+    width: 100%;
+    height: 100%;
+    margin: 0;
+    opacity: 0;
+    cursor: inherit;
+}
+#ble_dfu .file-button { display: grid; place-items: center; height: 30px; }
+#ble_dfu .file-name { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+@media (max-width: 400px) {
+    .dfu-steps { font-size: 11px; }
+    .dfu-actions { gap: 8px; }
+}
 </style>
 </head>
 <body>
 
 <div id="startup">
     <div id="startup_inner">
+        <div class="dfu-steps" role="group" aria-label="Step 3 of 4">
+            <span>1 Authorize</span><span>2 Upload</span><span aria-current="step">3 Restart</span><span>4 Confirm</span>
+        </div>
+        <h3>Reconnecting to MiniMi++</h3>
+        <div class="dfu-versions" hidden></div>
         <p id="connection_error" role="alert" hidden></p>
         <input id="startup_btn" type="button" onclick="connect()" value="Start Vial" disabled="true" />
         <div id="error" style="display:none">
@@ -119,13 +329,52 @@ body {
     </div>
 </div>
 
-<dialog id="ble_dfu" style="max-width: 28em; border: 0; border-radius: 8px">
-    <h3>BLE DFU · MiniMi++</h3>
-    <p><output aria-live="polite"></output></p>
-    <input type="file" accept=".bin" aria-label="Signed MCUboot image">
-    <p><progress value="0" max="1" style="width: 100%"></progress></p>
-    <button disabled>Choose keyboard and upload</button>
-    <button>Close</button>
+<dialog class="dfu-dialog" id="dfu_hold" aria-labelledby="hold_title" aria-describedby="hold_help">
+    <h3 id="hold_title"></h3>
+    <div class="keys"><kbd></kbd> + <kbd></kbd><span>→</span><kbd>D</kbd></div>
+    <p id="hold_help"></p>
+    <time></time>
+    <small></small>
+    <progress max="50" value="0" aria-label="Unlock progress"></progress>
+    <div class="dfu-actions"><button>Hide</button></div>
+</dialog>
+<dialog class="dfu-dialog" id="dfu_decision" aria-labelledby="decision_title">
+    <div class="dfu-steps" role="group">
+        <span>1 Authorize</span><span>2 Upload</span><span>3 Restart</span><span>4 Confirm</span>
+    </div>
+    <h3 id="decision_title"></h3>
+    <div class="dfu-versions" hidden></div>
+    <p class="description"></p>
+    <p class="detail"></p>
+    <strong hidden></strong>
+    <input type="text" aria-label="Risk acknowledgement" placeholder="Paste or type the statement here"
+           autocomplete="off" spellcheck="false" hidden />
+    <progress aria-label="Time remaining" hidden></progress>
+    <div class="dfu-actions">
+        <button class="primary"></button>
+        <button class="close" autofocus>Cancel</button>
+    </div>
+</dialog>
+<dialog class="dfu-dialog" id="ble_dfu" aria-labelledby="ble_dfu_title">
+    <div class="dfu-steps" role="group" aria-label="Step 2 of 4">
+        <span>1 Authorize</span><span aria-current="step">2 Upload</span><span>3 Restart</span><span>4 Confirm</span>
+    </div>
+    <header>
+        <h3 id="ble_dfu_title">Firmware upload</h3>
+        <time aria-label="Upload window time remaining"></time>
+    </header>
+    <div class="dfu-versions" aria-live="polite" hidden></div>
+    <output aria-live="polite"></output>
+    <label>
+        <input type="file" accept=".bin" aria-label="Choose a signed .bin file">
+        <span class="file-button" aria-hidden="true">Choose File</span>
+        <span class="file-name" dir="auto" aria-hidden="true"></span>
+    </label>
+    <progress value="0" max="1" aria-label="Firmware upload progress"></progress>
+    <div class="dfu-actions">
+        <button class="primary" disabled>Choose keyboard and upload</button>
+        <button class="close">Close</button>
+    </div>
 </dialog>
 <script src="ble-dfu-@UNIQVER@.js"></script>
 <canvas id="canvas" oncontextmenu="return false;" tabindex="-1"></canvas>
@@ -137,13 +386,72 @@ body {
 
     let g_device = null;
     let g_read_timeout = null;
+    let pendingFirmwareRequest = null;
+
+    // Qt and both upload transports share the Vial HID request/reply endpoint.
+    // Each producer awaits its reply before issuing another request.
+    let dfuTransfer = null, queuedWrite = null;
+
+    function nextWrite() {
+        const next = queuedWrite;
+        queuedWrite = null;
+        next?.();
+    }
+
+    function dfuHidReport(data) {
+        return new Promise((resolve, reject) => {
+            const device = g_device;
+            function send() {
+                if (!device || device !== g_device || !useStandardDevice)
+                    return reject(new Error("Keyboard disconnected."));
+                function finish(report) {
+                    if (dfuTransfer?.finish !== finish) return;
+                    clearTimeout(timer);
+                    dfuTransfer = null;
+                    nextWrite();
+                    if (report) resolve(report);
+                    else reject(new Error("HID connection lost or keyboard response timed out."));
+                }
+                const timer = setTimeout(() => finish(), MiniMiDfu.responseTimeout(3000));
+                dfuTransfer = {finish, opcode: data[5], sequence: data[6]};
+                device.sendReport(0, data).catch(() => finish());
+            }
+            if (dfuTransfer || queuedWrite) return reject(new Error("DFU transfer already in progress."));
+            if (g_read_timeout !== null) queuedWrite = send;
+            else send();
+        });
+    }
+
+    function isFirmwareReport(data) {
+        // The MiniMi++ protocol echoes the version, opcode and sequence.
+        return data.length === 32 && data[0] === 8 && data[1] === 0 &&
+            data[2] === 77 && data[3] === 80 && [7, 8, 9, 11, 12].includes(data[5]);
+    }
+
+    function acceptHidReport(view) {
+        if (!useStandardDevice) return true;
+        const report = new Uint8Array(view.buffer, view.byteOffset, view.byteLength);
+        if (report.length === 32 && report[0] === 8 && report[1] === 0 && report[2] === 77 &&
+            report[3] === 80 && report[4] === 7 && (report[5] === 10 || report[5] === 13)) {
+            if (dfuTransfer?.opcode === report[5] && dfuTransfer.sequence === report[6] && report[7] !== 255)
+                dfuTransfer.finish(report.slice());
+            return false;
+        }
+        if (!pendingFirmwareRequest) return !isFirmwareReport(report);
+        return report.length === 32 &&
+            pendingFirmwareRequest.every((value, i) => report[i] === value) && report[7] !== 255;
+    }
+
     let hostPoll;
 
     let finishSession, useStandardDevice;
+    let restarting = false, resumeTrial = false;
+    let restartTimeout;
     let g_animation, g_animation_counter;
 
     function connectionError(message, reload = false) {
         clearInterval(g_animation);
+        document.getElementById("startup").className = "";
         const error = document.getElementById("connection_error");
         error.textContent = message;
         error.hidden = !message;
@@ -156,12 +464,12 @@ body {
 
     // Keep the Web Lock until the HID session ends, including time spent in
     // background tabs. A physical disconnect need not discard unsaved edits.
-    async function runSession(device, candidate, releaseProbe) {
+    async function runSession(device, candidate, releaseProbe, trialId) {
         await device.open();
         g_device = device;
         const ended = new Promise(resolve => { finishSession = resolve; });
         const disconnected = event => {
-            if (event.device === device) finishSession(false);
+            if (event.device === device) finishSession(restarting);
         };
         let reload;
         try {
@@ -174,15 +482,25 @@ body {
                     releaseProbe?.();
                 };
             }
+            if (trialId) {
+                if (!await MiniMiDfu.matchesTrial(device, trialId)) {
+                    connectionError("Could not verify the trial firmware. Select the keyboard manually to check the running version.");
+                    return;
+                }
+                resumeTrial = true;
+            }
             startWorker(device);
             reload = await ended;
         } finally {
+            clearTimeout(restartTimeout);
+            if (candidate) MiniMiDfu.closeDecision();
             useStandardDevice = null;
             if (candidate) navigator.hid.removeEventListener("disconnect", disconnected);
             finishSession = null;
             g_device = null;
             clearTimeout(hostPoll);
             device.oninputreport = null;
+            dfuTransfer?.finish();
             if (g_read_timeout !== null) {
                 clearTimeout(g_read_timeout);
                 read_timeout();
@@ -196,21 +514,35 @@ body {
         }
         // BLE upload uses a separate GATT connection. HID can disappear first.
         const dfu = document.getElementById("ble_dfu");
+        if (candidate) MiniMiDfu.prompt({stage: "idle"});
         if (candidate && dfu.open)
             await new Promise(resolve => dfu.addEventListener("close", resolve, {once: true}));
-        if (reload) location.reload();
+        if (reload || restarting) location.reload();
     }
 
     function read_timeout() {
+        pendingFirmwareRequest = null;
         g_read_timeout = null;
         _vialglue_set_response_error();
+        nextWrite();
     }
 
     function my_onmessage(e) {
         if (e.data.cmd == "write_device") {
             if (!g_device) return read_timeout();
-            const timer = g_read_timeout = setTimeout(read_timeout, 500);
-            g_device.sendReport(0, new Uint8Array(e.data.data)).catch(() => {
+            if (dfuTransfer) {
+                queuedWrite = () => my_onmessage(e);
+                return;
+            }
+            const data = new Uint8Array(e.data.data);
+            pendingFirmwareRequest = useStandardDevice && isFirmwareReport(data) ? data.slice(0, 7) : null;
+            // Sparse BLE polls can span a peripheral latency interval.
+            if (pendingFirmwareRequest && data[4] === 7 && data[7] === 255 &&
+                (data[5] === 11 || data[5] === 12)) MiniMiDfu.attachTrialReceipt(data);
+            const timeout = !pendingFirmwareRequest ? 500 :
+                data[5] === 7 ? MiniMiDfu.responseTimeout(1500) : 1500;
+            const timer = g_read_timeout = setTimeout(read_timeout, timeout);
+            g_device.sendReport(0, data).catch(() => {
                 if (g_read_timeout !== timer) return;
                 clearTimeout(timer);
                 read_timeout();
@@ -227,8 +559,28 @@ body {
                     cmd: "py", payload: "webmain.window.minimi.poll_host()"
                 });
             }, e.data.delay);
-        } else if (e.data.cmd == "ble_upload") {
-            MiniMiDfu.show(e.data.windowId);
+        } else if (e.data.cmd == "dfu_prompt") {
+            MiniMiDfu.prompt(e.data);
+        } else if (e.data.cmd == "dfu_decision") {
+            const {content} = e.data;
+            if (content.close) return MiniMiDfu.closeDecision(content.token);
+            if (!g_device || !Number.isSafeInteger(content.token)) return;
+            MiniMiDfu.decision(content, accepted => {
+                Module.canvas.focus({preventScroll: true});
+                PThread.runningWorkers[0].postMessage({
+                    cmd: "py", payload: `webmain.window.minimi_upgrade.finish_decision(${content.token}, ${accepted ? "True" : "False"})`
+                });
+            });
+        } else if (e.data.cmd == "dfu_upload") {
+            const {windowId, version, usb} = e.data;
+            const device = g_device;
+            if (!device || !/^[0-9a-f]{16}$/.test(windowId)) return;
+            MiniMiDfu.show(windowId, version, usb, dfuHidReport, event => {
+                if (device !== g_device || !["cancelled", "started", "completed"].includes(event)) return;
+                PThread.runningWorkers[0].postMessage({
+                    cmd: "py", payload: `webmain.window.minimi_upgrade.upload_event("${windowId}", "${event}")`
+                });
+            });
         } else if (e.data.cmd == "unlock_start") {
             var u8 = new Uint8Array(e.data.data);
             var blob = new Blob([u8], {'type': 'image/png'});
@@ -243,17 +595,22 @@ body {
             document.getElementById("unlock_inner").style.minWidth = img.style.width;
             document.getElementById("unlock").style.display = "";
         } else if (e.data.cmd == "unlock_status") {
+            if (MiniMiDfu.unlockProgress(e.data.data)) return;
             var us = document.getElementById("unlock_status");
             us.max = Math.max(us.max, e.data.data);
             us.value = us.max - e.data.data;
         } else if (e.data.cmd == "unlock_done") {
+            const compact = MiniMiDfu.unlockProgress(null);
             document.getElementById("unlock").style.display = "none";
+            if (compact) Module.canvas.focus({preventScroll: true});
         } else if (e.data.cmd == "notify_ready") {
             clearInterval(g_animation);
             if (document.getElementById("connection_error").hidden)
                 document.getElementById("startup").style.display = "none";
         } else if (e.data.cmd == "notify_alive") {
-            document.getElementById("startup_btn").disabled = false;
+            const restart = MiniMiDfu.takeRestart();
+            if (restart) reconnectTrial(restart);
+            else document.getElementById("startup_btn").disabled = false;
         } else if (e.data.cmd == "load_layout") {
             loadLayout();
         } else if (e.data.cmd == "save_layout") {
@@ -322,13 +679,45 @@ body {
         }
     }
 
-    async function connect() {
+    async function reconnectTrial({id, started}) {
+        const btn = document.getElementById("startup_btn");
+        const message = document.getElementById("connection_error");
+        let cancelled = false;
+        const startup = document.getElementById("startup");
+        startup.className = "reconnecting";
+        MiniMiDfu.showReconnectVersions(startup, id);
+        btn.value = "Cancel";
+        btn.disabled = false;
+        btn.onclick = () => { cancelled = true; connectionError("Automatic reconnect cancelled."); };
+        message.hidden = false;
+        try {
+            while (!cancelled && Date.now() - started < MiniMiDfu.reconnectMs) {
+                const elapsed = Date.now() - started;
+                message.textContent = elapsed < 3000
+                    ? "Restarting the keyboard. Looking for it in " + Math.ceil((3000 - elapsed) / 1000) + " s…"
+                    : "Waiting for the keyboard to return. " + Math.ceil((MiniMiDfu.reconnectMs - elapsed) / 1000) + " s left…";
+                if (elapsed >= 3000) {
+                    const devices = (await navigator.hid.getDevices()).filter(device =>
+                        device.vendorId === 0xA1CA && device.productId === 0x323E &&
+                        device.collections.some(c => c.usagePage === 0xFF60 && c.usage === 0x61));
+                    if (cancelled) return;
+                    if (devices.length > 1) break;
+                    if (devices.length === 1) return connect({device: devices[0], trialId: id});
+                }
+                await new Promise(resolve => setTimeout(resolve, 1000));
+            }
+        } catch { /* No automatic device access. Leave the normal chooser available. */ }
+        if (!cancelled) connectionError("Select MiniMi++ manually to check the running firmware.");
+    }
+
+    async function connect(reconnect) {
         const btn = document.getElementById("startup_btn");
         btn.disabled = true;
         document.getElementById("connection_error").hidden = true;
         btn.value = "Requesting device list...";
         try {
-            const devices = await navigator.hid.requestDevice({filters: [{usagePage: 0xFF60, usage: 0x61}]});
+            const devices = reconnect?.trialId ? [reconnect.device] :
+                await navigator.hid.requestDevice({filters: [{usagePage: 0xFF60, usage: 0x61}]});
             if (devices.length !== 1) return connectionError("");
             const device = devices[0];
             btn.value = "Connecting to the device...";
@@ -341,12 +730,12 @@ body {
                     if (!lock) return connectionError("MiniMi++ is already connected in another tab.");
                     let releaseProbe;
                     const unrelated = new Promise(resolve => { releaseProbe = resolve; });
-                    session = runSession(device, true, releaseProbe);
+                    session = runSession(device, true, releaseProbe, reconnect?.trialId);
                     return Promise.race([session, unrelated]);
                 });
                 await session;
             } else {
-                await runSession(device, candidate);
+                await runSession(device, candidate, null, reconnect?.trialId);
             }
         } catch (error) {
             console.warn("WebHID connection failed", error);
@@ -356,6 +745,16 @@ body {
 
     function startWorker(device) {
         device.oninputreport = function(ev) {
+            if (!acceptHidReport(ev.data)) return;
+            if (pendingFirmwareRequest?.[5] === 11 && ev.data.getUint8(7) === 0) {
+                MiniMiDfu.rememberRestart();
+                restarting = true;
+                // Some platforms re-enumerate without a WebHID disconnect event.
+                restartTimeout = setTimeout(() => finishSession?.(true), 3000);
+            }
+            if (pendingFirmwareRequest?.[5] === 12 && ev.data.getUint8(7) === 0)
+                MiniMiDfu.clearTrialReceipt();
+            pendingFirmwareRequest = null;
             clearTimeout(g_read_timeout);
             g_read_timeout = null;
             var ptr = _malloc(32);
@@ -364,11 +763,13 @@ body {
             }
             _vialglue_set_response(ptr);
             _free(ptr);
+            nextWrite();
         }
 
         var device_desc = {
             path: "/webhid",
             web_bluetooth: !!navigator.bluetooth?.requestDevice,
+            resume_trial: resumeTrial,
             vendor_id: g_device.vendorId,
             product_id: g_device.productId,
             serial_number: "",

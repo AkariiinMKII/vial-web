@@ -1,5 +1,5 @@
 """WebHID reconnect must never resume an abandoned MiniMi++ unlock."""
-from editor.minimi_protocol import cancel_interrupted_unlock
+from editor.minimi_protocol import cancel_interrupted_unlock, lock_and_verify
 from protocol.constants import CMD_VIA_VIAL_PREFIX, CMD_VIAL_GET_UNLOCK_STATUS, CMD_VIAL_LOCK
 
 
@@ -41,4 +41,19 @@ check(pending, False, unlocked)
 check(read.ljust(32, b"\0"), "invalid")
 check(bytes((0, 1, 49)).ljust(32, b"\0"), "invalid")
 check(pending, "invalid", b"")
+
+# Lock may take effect even if the acknowledgement never arrives.
+for after in (locked, unlocked, pending):
+    calls = []
+
+    def missing_ack(dev, request, retries=1):
+        calls.append(request)
+        if request == lock:
+            assert retries == 1
+            raise RuntimeError("lost Lock acknowledgement")
+        return after
+
+    assert lock_and_verify(None, missing_ack) == (after == locked)
+    assert calls == [lock, read]
+
 print("Interrupted unlock, unchanged sessions, stale replies and Lock readback PASS")

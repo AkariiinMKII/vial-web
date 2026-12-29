@@ -26,6 +26,7 @@ function tab(productId = 0x323e) {
     hid.requestDevice = async () => [device];
     const elements = {};
     const page = vm.createContext({
+        MiniMiDfu: {prompt() {}, closeDecision() {}, showReconnectVersions() {}, reconnectMs: 60000, responseTimeout: ms => ms},
         navigator: {hid, locks}, window: {}, HTMLCanvasElement: class {},
         document: {getElementById: id => elements[id] ??= Object.assign(new EventTarget(), {style: {}})},
         location: {reload() { page.reloaded = true; }},
@@ -47,6 +48,76 @@ async function test() {
     const session = first.connect();
     await tick();
     assert(first.device.opened);
+
+    // A late firmware poll must not finish the retry or a different request.
+    const report = (op, seq, status = 0) => {
+        const bytes = new Uint8Array(32);
+        bytes.set([8, 0, 77, 80, 7, op, seq, status]);
+        return new DataView(bytes.buffer);
+    };
+    let wait;
+    first.setTimeout = (_, delay) => { wait = delay; return 1; };
+    first._vialglue_set_response_error = () => {};
+    first.device.sendReport = async () => {};
+    const send = (op, seq) => first.my_onmessage({
+        data: {cmd: "write_device", data: new Uint8Array(report(op, seq, 255).buffer)}
+    });
+    send(7, 255);
+    assert.equal(wait, 1500);
+    first.read_timeout();
+    assert(!first.acceptHidReport(report(7, 255)));
+    send(7, 0);
+    assert(!first.acceptHidReport(report(7, 255)));
+    assert(!first.acceptHidReport(report(7, 0, 255)));
+    assert(!first.acceptHidReport(report(8, 0)));
+    assert(first.acceptHidReport(report(7, 0)));
+    first.read_timeout();
+    first.MiniMiDfu.responseTimeout = () => 30000;
+    send(7, 42);
+    assert.equal(wait, 30000);
+    first.read_timeout();
+    for (const op of [11, 12]) {
+        first.MiniMiDfu.attachTrialReceipt = data => { assert.equal(data[5], op); };
+        send(op, 2);
+        assert.equal(wait, 1500);
+        assert(!first.acceptHidReport(report(7, 2)));
+        assert(!first.acceptHidReport(report(op, 1)));
+        assert(first.acceptHidReport(report(op, 2)));
+        first.read_timeout();
+        assert(!first.acceptHidReport(report(op, 2)));
+    }
+    send(4, 1);
+    assert.equal(wait, 500);
+    assert(!first.acceptHidReport(report(7, 0)));
+    assert(first.acceptHidReport(report(4, 1)));
+    first.read_timeout();
+    assert(other.acceptHidReport(report(7, 0)));
+
+    first.MiniMiDfu.responseTimeout = ms => ms;
+    // WebHID must not let the uploader and Qt poll overwrite each other.
+    const sent = [];
+    first.device.sendReport = async (_, bytes) => { sent.push(bytes[5]); };
+    send(7, 1);
+    const fragment = first.dfuHidReport(new Uint8Array(report(10, 3, 255).buffer));
+    assert.deepEqual(sent, [7]);
+    first.read_timeout();
+    assert.deepEqual(sent, [7, 10]);
+    send(7, 2);
+    assert(!first.acceptHidReport(report(10, 2)));
+    assert.deepEqual(sent, [7, 10]);
+    assert(!first.acceptHidReport(report(10, 3, 5)));
+    assert.equal((await fragment)[7], 5);
+    assert.deepEqual(sent, [7, 10, 7]);
+    assert(!first.acceptHidReport(report(10, 3)));
+    assert(first.acceptHidReport(report(7, 2)));
+    first.read_timeout();
+    const started = first.dfuHidReport(new Uint8Array(report(13, 12, 255).buffer));
+    assert(!first.acceptHidReport(report(10, 12)));
+    assert(!first.acceptHidReport(report(13, 12, 255)));
+    assert(!first.acceptHidReport(report(13, 12)));
+    assert.equal((await started)[5], 13);
+    const lost = assert.rejects(first.dfuHidReport(new Uint8Array(report(10, 4, 255).buffer)), /connection lost/);
+
     first.disconnect(other.device);
     const unrelated = other.connect();
     await second.connect();
@@ -62,6 +133,7 @@ async function test() {
     const dialog = first.get("ble_dfu");
     dialog.open = true;
     first.disconnect();
+    await lost;
     await tick();
     assert(!first.device.opened);
     await second.connect();
@@ -99,6 +171,51 @@ async function test() {
     verified.disconnect();
     await active;
     assert.equal(held.size, 0);
+
+    // Reconnect only a single, already granted Vial collection after a trial.
+    const resumed = tab();
+    resumed.Date = Date;
+    resumed.device.collections = [{usagePage: 0xff60, usage: 0x61}];
+    resumed.navigator.hid.requestDevice = () => { throw Error("must not request access"); };
+    resumed.navigator.hid.getDevices = async () => [resumed.device];
+    resumed.MiniMiDfu.matchesTrial = async (d, id) => d === resumed.device && id === "trial";
+    const resume = id => resumed.reconnectTrial({id, started: Date.now() - 4000});
+    await resume("wrong");
+    assert.equal(resumed.device.opened, false);
+    assert.match(resumed.get("connection_error").textContent, /verify/);
+    const resumedSession = resume("trial");
+    await tick();
+    assert(resumed.device.opened && held.size === 1);
+    resumed.disconnect();
+    await resumedSession;
+    resumed.navigator.hid.getDevices = async () => [resumed.device, resumed.device];
+    const opens = resumed.device.opens;
+    await resume("trial");
+    assert.equal(resumed.device.opens, opens);
+    assert.match(resumed.get("connection_error").textContent, /manually/);
+    // Cancelling during device enumeration must not open a late result.
+    const cancelled = tab();
+    cancelled.device.collections = resumed.device.collections;
+    let complete;
+    cancelled.navigator.hid.getDevices = () => new Promise(resolve => { complete = resolve; });
+    const pending = cancelled.reconnectTrial({id: "trial", started: Date.now() - 4000});
+    cancelled.get("startup_btn").onclick();
+    complete([cancelled.device]);
+    await pending;
+    assert.equal(cancelled.device.opens, 0);
+    assert.equal(cancelled.get("startup_btn").value, "Start Vial");
+    assert.match(cancelled.get("connection_error").textContent, /cancelled/);
+
+    const missing = tab();
+    let elapsed = 0, attempts = 0;
+    missing.Date = {now: () => elapsed};
+    missing.setTimeout = (fn, ms) => { elapsed += ms; fn(); };
+    missing.navigator.hid.getDevices = async () => { attempts++; return []; };
+    await missing.reconnectTrial({id: "trial", started: 0});
+    assert.equal(elapsed, 60000);
+    assert.equal(attempts, 57);
+    assert.equal(missing.get("startup_btn").value, "Start Vial");
+    assert.match(missing.get("connection_error").textContent, /manually/);
 
     const fallback = tab();
     delete fallback.navigator.locks;

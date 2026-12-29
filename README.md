@@ -17,16 +17,26 @@ Python files only. The desktop launcher uses a separate local checkout.
 
 ## Firmware Upgrade (experimental)
 
-The paired firmware must report its layout and current routes. Both USB DFU and
-BLE DFU require matching typing and configuration channels and standard Vial
-unlock. USB restarts an ordinary board into its UF2 bootloader. BLE requires a
-verified MCUboot bench build, USB power and physical confirmation. Never copy
-an ordinary UF2 onto a board using the dual-slot layout.
+Use the same channel for typing and Vial. Start DFU and follow the Vial unlock
+prompt. A standard UF2 keyboard restarts into its USB bootloader. Copy the
+matching MiniMi++ `.uf2` to the drive that appears. Never copy a standard UF2
+onto a board with the dual-slot MCUboot layout.
 
-The web client uses WebHID for Vial and a separate Web Bluetooth permission to
-upload a local signed image. The desktop editor supports preparation for an
-external SMP client. The browser checks the window ID, image format and digest.
-MCUboot verifies the signature during the user-requested trial boot.
+On dual-slot keyboards, Vial Web accepts a newer signed `.bin` over USB HID or
+Bluetooth. BLE requires at least 50% battery or external power. Choose the same
+keyboard in the Web Bluetooth picker. Keep the tab open during the update.
+
+1. **Authorize** — Paste or type the warning and open the upload window.
+2. **Upload** — Choose or drop the signed file and start the upload within
+   180 seconds. On firmware with separate timers, the connection has 60 seconds
+   to start and the transfer expires after 45 seconds without progress. Earlier
+   firmware shares one 180-second deadline through the restart request.
+3. **Restart** — After a successful upload, Vial starts a 10-second countdown.
+   Click **Restart** to proceed immediately or **Cancel** to stop the countdown.
+   MCUboot verifies the signature before the trial. Vial tries to reconnect.
+4. **Confirm** — Test the keyboard and click **Keep firmware** to keep the update.
+   After 10 seconds the prompt closes and the trial continues. Use **Continue DFU**
+   to reopen it. Restarting before confirmation restores the previous version.
 
 Run `node tests/ble-dfu.cjs [signed-image.bin]` with Node 22 or later to simulate
 a transfer. With the patched desktop Python tree on `PYTHONPATH`, run

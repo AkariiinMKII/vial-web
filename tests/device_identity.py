@@ -36,7 +36,6 @@ for vid, pid, keyboard_id in product((0xA1CA, 1), (0x323E, 2), (uid, 3)):
             raise AssertionError("Sent a MiniMi++ request to an unrelated device")
     panels[-1].start_usb()
     panels[-1].start_ble()
-    panels[-1].unlock_keyboard()
     lighting = MiniMiLighting.__new__(MiniMiLighting)
     lighting.device = device
     with patch.object(RGBConfigurator, "activate") as activate, patch.object(RGBConfigurator, "on_save") as save:
