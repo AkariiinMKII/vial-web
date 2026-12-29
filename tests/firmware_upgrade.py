@@ -58,7 +58,7 @@ class Keyboard:
             self.lock()
             return request.ljust(32, b"\0")
         if request == b"\xfe\x05":
-            return bytes((self.unlocked, 0, 0, 0, 0, 1)) + b"\xff" * 26
+            return bytes((self.unlocked, 0, 3, 3, 3, 6)) + b"\xff" * 26
         assert request[5] in (5, 7, 8, 9, 11, 12, 14, 15)
         if request[5] in (11, 12, 14, 15):
             assert self.schema >= 4 and request[8:] == self.window
@@ -848,7 +848,7 @@ class DfuKeyboard(Keyboard):
     schema = 8
     layout = State.MCUBOOT
     token = bytes(range(1, 17))
-    grant = pending = receipt = False
+    grant = pending = receipt = blocked = False
     remaining = 0
 
     def usb_send(self, dev, request, retries=1):
@@ -864,12 +864,13 @@ class DfuKeyboard(Keyboard):
             if data == b"\x01":
                 self.grant, self.pending = False, True
                 reply[8:24] = self.token
-                reply[24:26] = (10000).to_bytes(2, "little")
+                reply[24:26] = (5000).to_bytes(2, "little")
             elif data == b"\x02" + self.token:
                 assert self.pending
                 self.grant = not self.remaining
                 self.pending = not self.grant
                 reply[24:26] = self.remaining.to_bytes(2, "little")
+                reply[26] = 2 if self.blocked else int(0 < self.remaining < 5000)
             else:
                 assert data == b"\x03" + self.token
                 self.pending = self.grant = False
@@ -921,7 +922,7 @@ with patch.object(firmware, "WEB", True), patch.object(firmware, "vialglue", cre
             click = page.start_ble if channel else page.start_usb
             glue.unlock_cancelled.return_value = True
             click()
-            glue.dfu_prompt.assert_called_with("dfu_unlock", 10, "Esc", "Q")
+            glue.dfu_prompt.assert_called_with("dfu_unlock", 5)
             page.dialog.poll()
             assert not page.dialog and not kb.pending and not kb.grant
             # Close can race the last successful status response.
@@ -934,7 +935,14 @@ with patch.object(firmware, "WEB", True), patch.object(firmware, "vialglue", cre
             click()
             kb.remaining = 4179
             page.dialog.poll()
-            glue.unlock_status.assert_called_with(4179)
+            glue.unlock_status.assert_called_with(4179, 1)
+            kb.remaining, kb.blocked = 5000, True
+            page.dialog.poll()
+            glue.unlock_status.assert_called_with(5000, 2)
+            assert not kb.grant and kb.pending
+            kb.blocked = False
+            page.dialog.poll()
+            glue.unlock_status.assert_called_with(5000, 0)
             kb.remaining = 0
             page.dialog.poll()
             assert kb.grant and page.dialog.content["step"] == 1

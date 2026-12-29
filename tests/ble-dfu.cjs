@@ -46,7 +46,8 @@ async function decisions(firmware) {
     };
     let now = 0, tick;
     const storage = new Map();
-    const hold = {...dialog, querySelectorAll: () => [{}, {}, {}]};
+    const keys = [{}, {}, {}];
+    const hold = {...dialog, querySelectorAll: () => keys};
     const context = {
         sessionStorage: {getItem: key => storage.get(key), removeItem: key => storage.delete(key)},
         module: {}, TextEncoder, crypto, AbortController, document: {
@@ -58,25 +59,65 @@ async function decisions(firmware) {
     vm.runInNewContext(fs.readFileSync(require.resolve("../src/ble-dfu.js"), "utf8"), context);
     const {decision, closeDecision, prompt, unlockProgress} = context.module.exports;
     field("time").classList.remove = () => {};
-    prompt({stage: "dfu_unlock", seconds: 10, left: "Esc", right: "Q"});
-    assert.equal(field("progress").max, 10000);
-    assert.equal(field("time").textContent, "10.0 s");
-    assert(unlockProgress(8591));
-    assert.equal(field("progress").value, 1409);
-    assert.equal(field("time").textContent, "8.6 s");
-    unlockProgress(10000);
-    assert.equal(field("progress").value, 0);
-    unlockProgress(1);
-    assert.equal(field("time").textContent, "0.1 s");
-    assert(unlockProgress(null));
-    assert(!hold.open);
-    prompt({stage: "unlock", seconds: 0, left: "Esc", right: "Q"});
-    unlockProgress(31);
-    assert.equal(field("progress").max, 50);
-    assert.equal(field("progress").value, 19);
-    assert.equal(field("time").textContent, "6.2 s");
-    unlockProgress(null);
-    assert(!unlockProgress(200));
+    for (const [stage, max] of [["unlock", 50], ["dfu_unlock", 5000]]) {
+        let frame, finish;
+        context.setTimeout = fn => { finish = fn; return 1; };
+        context.clearTimeout = () => { finish = undefined; };
+        context.requestAnimationFrame = callback => { frame = callback; return 1; };
+        context.cancelAnimationFrame = () => { frame = undefined; };
+        prompt({stage, seconds: stage === "unlock" ? 0 : 5});
+        const bar = field("progress");
+        const help = field("#hold_help");
+        assert(!field(".unlock-keys").hidden && field(".keys").hidden);
+        const instructions = "Press and hold both blue keys beside the space bar.";
+        assert.equal(help.textContent, instructions);
+        assert.equal(bar.max, max);
+        assert.equal(bar.value, 0);
+        assert(field("time").hidden && !field("time").textContent);
+        const cue = field("#unlock_action");
+        assert(!cue.hidden && cue.textContent === "Press");
+        assert(unlockProgress(max, 1));
+        assert.equal(cue.textContent, "Keep holding");
+        assert.equal(bar.value, 0);
+        assert(unlockProgress(max / 2, 1));
+        frame(now + 50);
+        assert.equal(bar.value, max / 4);
+        // Only interpolate to the most recent confirmed sample, even after a long stall.
+        frame(now + 4000);
+        assert.equal(bar.value, max / 2);
+        unlockProgress(1, 1);
+        unlockProgress(max, 2);
+        assert.equal(cue.textContent, "Release");
+        assert.equal(frame, undefined);
+        assert.equal(bar.value, 0);
+        assert.match(help.textContent, /Release all keys/);
+        unlockProgress(max);
+        assert.equal(help.textContent, instructions);
+        assert.equal(cue.textContent, "Press");
+        unlockProgress(1, 1);
+        frame(now + 5000);
+        assert.equal(bar.value, max - 1);
+        unlockProgress(0);
+        assert.equal(bar.value, max);
+        assert.equal(cue.textContent, "Release");
+        assert(unlockProgress(null));
+        assert(hold.open && field("button").disabled);
+        finish();
+        assert(!hold.open && !unlockProgress(200));
+        prompt({stage, seconds: stage === "unlock" ? 0 : 5});
+        unlockProgress(1, 1);
+        unlockProgress(null);
+        assert(!hold.open && !finish && !frame);
+        delete context.setTimeout;
+        delete context.clearTimeout;
+        delete context.requestAnimationFrame;
+        delete context.cancelAnimationFrame;
+    }
+    // A separate modifier prompt still needs its actual key names.
+    prompt({stage: "confirm", left: "Left-Shift", right: "Right-Shift"});
+    assert(field(".unlock-keys").hidden && !field(".keys").hidden);
+    assert.deepEqual(keys.slice(0, 2).map(key => key.textContent), ["Left-Shift", "Right-Shift"]);
+    prompt({stage: "idle"});
     const show = (step, rollback = true, seconds = step === 1 ? 0 : 10, canReplace = step === 3) => {
         decision({step, rollback, canReplace, token: step, seconds, action: step === 3 ? "Restart" : "Keep firmware",
             version: step === 4 ? "0.1.0+35" : "0.1.0+34", windowId: id,

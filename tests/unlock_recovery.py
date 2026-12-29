@@ -1,11 +1,20 @@
 """WebHID reconnect must never resume an abandoned MiniMi++ unlock."""
-from editor.minimi_protocol import cancel_interrupted_unlock, lock_and_verify
+from editor.minimi_protocol import cancel_interrupted_unlock, lock_and_verify, valid_unlock_poll
 from protocol.constants import CMD_VIA_VIAL_PREFIX, CMD_VIAL_GET_UNLOCK_STATUS, CMD_VIAL_LOCK
 
 
 def status(unlocked, pending):
-    return bytes((unlocked, pending, 0, 0, 0, 1)) + b"\xff" * 26
+    return bytes((unlocked, pending, 3, 3, 3, 6)) + b"\xff" * 26
 
+
+# Only a confirmed success can fill the bar. Reject stale status packets,
+# inconsistent flags and an interrupted hold with nonzero progress.
+for fields in ((0, 1, 50, 0), (0, 1, 50, 1), (0, 1, 50, 2), (0, 1, 1, 1), (1, 0, 0, 0), (0, 0, 0, 0)):
+    assert valid_unlock_poll(bytes(fields) + bytes(28))
+for reply in (status(1, 0), status(0, 1), bytes((0, 1, 0, 0)), bytes((0, 1, 50, 3)),
+              bytes((1, 1, 1, 0)), bytes((0, 1, 10, 2)), bytes((0, 1, 10, 0)), bytes((0, 1, 51, 0))):
+    assert not valid_unlock_poll(reply.ljust(32, b"\0"))
+assert not valid_unlock_poll(b"") and not valid_unlock_poll(bytes(3))
 
 locked = status(0, 0)
 pending = status(0, 1)

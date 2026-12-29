@@ -407,8 +407,17 @@ const MiniMiDfu = (() => {
         proceed.onclick = () => finish("accept");
         const bar = find("progress");
         bar.hidden = !restart && !seconds;
-        if (!dialog.open) dialog.showModal();
-        (warning ? input : cancel).focus();
+        const showDecision = () => {
+            if (currentDecision !== active) return;
+            if (!dialog.open) dialog.showModal();
+            (warning ? input : cancel).focus();
+        };
+        // Let the successful Release cue finish before the risk statement.
+        if (releaseTimer !== undefined && warning) {
+            document.getElementById("dfu_hold").addEventListener("close", showDecision, {once: true});
+        } else {
+            showDecision();
+        }
         if (seconds) {
             // Both countdowns fill forward while the button shows time left.
             bar.max = seconds;
@@ -431,31 +440,44 @@ const MiniMiDfu = (() => {
         }
     }
 
-    let holdFrame;
-    function unlockProgress(remaining) {
+    const holding = 1, blocked = 2;
+    let holdFrame, releaseTimer;
+    function unlockProgress(remaining, holdPhase = 0) {
         if (phase !== "unlock" && phase !== "dfu_unlock") return false;
         if (holdFrame !== undefined) {
             cancelAnimationFrame(holdFrame);
             holdFrame = undefined;
         }
-        if (remaining === null) {
-            prompt({stage: "idle"});
-            return true;
-        }
         const dialog = document.getElementById("dfu_hold");
         const progress = dialog.querySelector("progress");
-        const timed = phase === "dfu_unlock";
-        const seconds = timed ? Math.ceil(remaining / 100) / 10 : remaining / 5;
-        dialog.querySelector("time").textContent = seconds.toFixed(1) + " s";
-        // Ordinary Vial reports polls. DFU reports actual milliseconds held.
-        const target = progress.max - remaining;
+        if (remaining === null) {
+            // Only the final keyboard acknowledgement can fill the bar.
+            // Keep the cue visible briefly without holding up the worker.
+            if (progress.value === progress.max) {
+                dialog.querySelector("button").disabled = true;
+                releaseTimer = setTimeout(() => prompt({stage: "idle"}), 600);
+            } else {
+                prompt({stage: "idle"});
+            }
+            return true;
+        }
+        const releaseRequired = holdPhase === blocked;
+        const action = dialog.querySelector("#unlock_action");
+        const cue = releaseRequired || !remaining ? "Release" : holdPhase === holding ? "Keep holding" : "Press";
+        if (action.textContent !== cue) action.textContent = cue;
+        const help = dialog.querySelector("#hold_help");
+        const instructions = releaseRequired
+            ? "Release all keys before trying again."
+            : "Press and hold both blue keys beside the space bar.";
+        if (help.textContent !== instructions) help.textContent = instructions;
+        const target = releaseRequired ? 0 : progress.max - remaining;
         const from = progress.value;
         // Smooth confirmed samples only. Never extrapolate through a lost reply
         // or delay a reset, a key release or the final acknowledgement.
-        if (timed && remaining && target > from && typeof requestAnimationFrame === "function") {
+        if (remaining && target > from && typeof requestAnimationFrame === "function") {
             const start = performance.now();
             const draw = now => {
-                if (phase !== "dfu_unlock") return;
+                if (phase !== "dfu_unlock" && phase !== "unlock") return;
                 const ratio = Math.min(1, Math.max(0, now - start) / 100);
                 progress.value = from + (target - from) * ratio;
                 holdFrame = ratio < 1 ? requestAnimationFrame(draw) : undefined;
@@ -482,9 +504,13 @@ const MiniMiDfu = (() => {
     function prompt({stage, seconds, left, right}) {
         const hold = document.getElementById("dfu_hold");
         const upload = document.getElementById("ble_dfu");
-        const changed = phase !== stage;
+        const changed = phase !== stage || releaseTimer !== undefined;
         phase = stage;
         clearInterval(clock);
+        if (releaseTimer !== undefined) {
+            clearTimeout(releaseTimer);
+            releaseTimer = undefined;
+        }
         if (changed) hold.close();
         const uploading = uploadPhase();
         if (!uploading) upload.querySelector("time").textContent = "";
@@ -532,14 +558,18 @@ const MiniMiDfu = (() => {
         if (!changed || uploading) return;
         if (stage === "trial" && upload.open) upload.close();
         const unlock = stage === "unlock" || stage === "dfu_unlock";
-        const keys = hold.querySelectorAll("kbd");
-        keys[0].textContent = left;
-        keys[1].textContent = right;
-        keys[2].hidden = hold.querySelector("span").hidden = unlock;
+        hold.querySelector(".unlock-keys").hidden = !unlock;
+        hold.querySelector(".keys").hidden = unlock;
         hold.querySelector("h3").textContent = titles[stage];
-        hold.querySelector("#hold_help").innerHTML = unlock
-            ? "Hold both keys until the bar fills, then release."
-            : "Hold both modifiers, then press D.<br><strong>Hold all three for 5 seconds, then release.</strong>";
+        hold.querySelector("time").hidden = unlock;
+        hold.querySelector("#unlock_action").hidden = !unlock;
+        if (!unlock) {
+            const keys = hold.querySelectorAll(".keys kbd");
+            keys[0].textContent = left;
+            keys[1].textContent = right;
+            hold.querySelector("#hold_help").innerHTML =
+                "Hold both modifiers, then press D.<br><strong>Hold all three for 5 seconds, then release.</strong>";
+        }
         hold.querySelector("progress").hidden = !unlock;
         hold.querySelector("small").textContent = stage === "dfu_unlock"
             ? "This authorizes only this update. Vial security settings stay unchanged."

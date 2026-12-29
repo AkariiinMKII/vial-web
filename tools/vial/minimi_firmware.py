@@ -12,7 +12,10 @@ from PyQt5.QtWidgets import (
 )
 from editor.minimi_panel import MiniMiPanel, note
 from editor.minimi_combos import KEY_NAMES, MOD_POSITIONS
-from editor.minimi_protocol import COMBO_FIELDS, FirmwareStatus as State, UnsupportedFirmware, lock_and_verify
+from editor.minimi_protocol import (
+    COMBO_FIELDS, UNLOCK_BLOCKED, FirmwareStatus as State,
+    UnsupportedFirmware, lock_and_verify, valid_unlock_progress,
+)
 from unlocker import Unlocker
 
 WEB = sys.platform == "emscripten"
@@ -160,8 +163,11 @@ class DfuUnlock(QDialog):
             self.setModal(True)
             self.setWindowTitle("Authorize this firmware update")
             layout = QVBoxLayout(self)
-            layout.addWidget(QLabel("Hold Esc and Q until the bar fills, then release."))
+            self.instructions = "Hold the two keys on either side of Space until the bar fills, then release."
+            self.hint = QLabel(self.instructions)
+            layout.addWidget(self.hint)
             self.bar = QProgressBar()
+            self.bar.setTextVisible(False)
             layout.addWidget(self.bar)
             close = QPushButton("Close")
             close.clicked.connect(self.reject)
@@ -174,7 +180,7 @@ class DfuUnlock(QDialog):
             raise ValueError("Release all keys and check the active connection before starting DFU.")
         self.token = reply[8:24]
         if WEB:
-            vialglue.dfu_prompt("dfu_unlock", self.duration // 1000, "Esc", "Q")
+            vialglue.dfu_prompt("dfu_unlock", self.duration // 1000)
         else:
             self.bar.setRange(0, self.duration)
             self.show()
@@ -187,8 +193,9 @@ class DfuUnlock(QDialog):
         try:
             reply = self.request("DfuAuth", self.POLL + self.token)
             left = int.from_bytes(reply[24:26], "little")
-            if reply[7] or left > self.duration:
-                raise ValueError("DFU authorization expired. Release both keys and try again.")
+            phase = reply[26]
+            if reply[7] or not valid_unlock_progress(left, self.duration, phase):
+                raise ValueError("DFU authorization expired. Release all keys and try again.")
         except (OSError, RuntimeError, ValueError) as error:
             self.error = error
             self.reject()
@@ -197,10 +204,10 @@ class DfuUnlock(QDialog):
             if vialglue.unlock_cancelled():
                 self.reject()
                 return
-            vialglue.unlock_status(left)
+            vialglue.unlock_status(left, phase)
         else:
             self.bar.setValue(self.duration - left)
-            self.bar.setFormat(f"{ceil(left / 100) / 10:.1f} s")
+            self.hint.setText("Release all keys before trying again." if phase == UNLOCK_BLOCKED else self.instructions)
         if left:
             self.timer.start(100)
         else:

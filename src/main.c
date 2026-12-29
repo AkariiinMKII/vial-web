@@ -123,9 +123,9 @@ static PyObject * vialglue_unlock_cancelled(PyObject *self, PyObject *args) {
 }
 
 static PyObject * vialglue_dfu_prompt(PyObject *self, PyObject *args) {
-    const char *stage, *left, *right;
+    const char *stage, *left = "", *right = "";
     int seconds;
-    if (!PyArg_ParseTuple(args, "siss", &stage, &seconds, &left, &right))
+    if (!PyArg_ParseTuple(args, "si|ss", &stage, &seconds, &left, &right))
         return NULL;
     if (!strcmp(stage, "unlock") || !strcmp(stage, "dfu_unlock")) atomic_store(&cancel_unlock, 0);
     EM_ASM({
@@ -174,12 +174,13 @@ static PyObject * vialglue_unlock_start(PyObject *self, PyObject *args) {
 static PyObject * vialglue_unlock_status(PyObject *self, PyObject *args) {
     unsigned long status;
 
-    if (!PyArg_ParseTuple(args, "k", &status))
+    int hold_phase = 0;
+    if (!PyArg_ParseTuple(args, "k|i", &status, &hold_phase))
         return NULL;
 
     EM_ASM({
-        postMessage({cmd: "unlock_status", data: $0});
-    }, status);
+        postMessage({cmd: "unlock_status", data: $0, holdPhase: $1});
+    }, status, hold_phase);
 
     return PyLong_FromLong(0);
 }

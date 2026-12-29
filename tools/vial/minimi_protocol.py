@@ -4,6 +4,8 @@ import re
 MINIMI_VID = 0xA1CA
 MINIMI_PID = 0x323E
 MINIMI_VIAL_UID = 0x4AAC8091BFB987CF
+# Physical keys flanking Space. The two prompts grant separate permissions.
+UNLOCK_POSITIONS = ((3, 3), (3, 6))
 TIMEOUT_DISABLED = 0x80
 MP_VERSION = 7
 OPTIONS = slice(8, 25)
@@ -61,6 +63,28 @@ OPCODE = {"Read": 0, "Status": 0, "Defaults": 1, "Preview": 2, "Save": 3,
 
 def write_payload(values, revision):
     return values.ljust(REVISION.start - OPTIONS.start, b"\0") + revision
+
+
+# Firmware reports the physical phase even before the first 100 ms tick.
+UNLOCK_READY, UNLOCK_HOLDING, UNLOCK_BLOCKED = range(3)
+
+
+def valid_unlock_progress(left, maximum, phase):
+    if phase == UNLOCK_HOLDING:
+        return 0 < left <= maximum
+    if phase == UNLOCK_BLOCKED:
+        return left == maximum
+    return phase == UNLOCK_READY and left in (0, maximum)
+
+
+def valid_unlock_poll(data):
+    """MiniMi++ reports tenths remaining and the physical hold phase in bytes 2 and 3."""
+    if len(data) != 32:
+        return False
+    unlocked, pending, left, phase = data[:4]
+    if pending == 0:
+        return unlocked in (0, 1) and not left and phase == UNLOCK_READY
+    return pending == 1 and not unlocked and left > 0 and valid_unlock_progress(left, 50, phase)
 
 
 def unlock_flags(dev, send):
