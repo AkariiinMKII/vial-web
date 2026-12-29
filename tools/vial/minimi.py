@@ -1,12 +1,41 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
-from PyQt5.QtWidgets import QMessageBox
+import sys
+
+from PyQt5.QtCore import Qt
+from PyQt5.QtWidgets import QAction, QMessageBox
 from editor.rgb_configurator import RGBConfigurator
 from protocol.constants import CMD_VIA_LIGHTING_SAVE
 from editor.minimi_combos import ModCombos
 from editor.minimi_custom import MiniMi
 from editor.minimi_protocol import is_minimi
 
-__all__ = ["MiniMi", "ModCombos", "MiniMiLighting"]
+__all__ = ["MiniMi", "ModCombos", "MiniMiLighting", "add_akatech_about"]
+
+
+def add_akatech_about(window):
+    def show_about():
+        client = "Vial Web" if sys.platform == "emscripten" else "Vial"
+        dialog = QMessageBox(window)
+        dialog.setAttribute(Qt.WA_DeleteOnClose)
+        dialog.setWindowTitle("About AkaTech Edition")
+        dialog.setTextFormat(Qt.RichText)
+        dialog.setText(
+            f"<b>{client} — AkaTech Edition</b><br><br>"
+            f"A customized version of {client} for AkaTech keyboards running ZMK firmware.<br><br>"
+            'Based on <a href="https://github.com/vial-kb/vial-web">Vial Web</a>.<br>'
+            'Modified by AkaTech.<br><br>'
+            '<a href="https://github.com/AkariiinMKII/vial-web">Source Code</a>'
+        )
+        dialog.setStandardButtons(QMessageBox.Ok)
+        dialog.setModal(True)
+        dialog.show()
+
+    window.about_menu.addSeparator()
+    action = QAction("About AkaTech Edition...", window)
+    # Keep the second About action in this menu on macOS.
+    action.setMenuRole(QAction.NoRole)
+    action.triggered.connect(show_about)
+    window.about_menu.addAction(action)
 
 
 class MiniMiLighting(RGBConfigurator):

@@ -23,6 +23,13 @@ if "from editor.minimi import MiniMi" not in text:
         if text.count(before) != 1:
             raise SystemExit("Unsupported Vial GUI revision: " + before)
         text = text.replace(before, after)
+if "add_akatech_about(self)" not in text:
+    anchor = "        self.about_menu.addAction(about_vial_act)"
+    if text.count(anchor) != 1:
+        raise SystemExit("Unsupported Vial About menu")
+    text = text.replace(anchor, anchor + """
+        from editor.minimi import add_akatech_about
+        add_akatech_about(self)""")
 # The desktop launcher reuses its patched checkout on every start.
 text = text.replace('(self.minimi, "Custom"), (self.mod_combos, "Mod Combos"),',
                     '(self.mod_combos, "Mod Combos"), (self.minimi, "Custom"),')

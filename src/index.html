@@ -730,6 +730,12 @@ body {
             const restart = MiniMiDfu.takeRestart();
             if (restart) reconnectTrial(restart);
             else document.getElementById("startup_btn").disabled = false;
+        } else if (e.data.cmd == "open_project_link") {
+            const {url} = e.data;
+            if (url === "https://github.com/vial-kb/vial-web" ||
+                url === "https://github.com/AkariiinMKII/vial-web") {
+                window.open(url, "_blank", "noopener,noreferrer");
+            }
         } else if (e.data.cmd == "load_layout") {
             loadLayout();
         } else if (e.data.cmd == "save_layout") {
