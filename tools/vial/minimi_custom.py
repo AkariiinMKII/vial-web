@@ -1,14 +1,24 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
+import sys
+
 from PyQt5.QtCore import Qt, QTimer, pyqtSignal
 from PyQt5.QtGui import QColor, QIcon, QPainter, QPen, QPixmap
 from PyQt5.QtWidgets import (
-    QCheckBox, QComboBox, QFrame, QGridLayout, QHBoxLayout, QLabel, QPushButton, QSlider, QToolButton,
+    QCheckBox, QFrame, QGridLayout, QHBoxLayout, QLabel, QPushButton, QToolButton,
     QVBoxLayout,
 )
-from editor.minimi_panel import MiniMiPanel, caption, indicator_grid, note
+from editor.minimi_panel import MiniMiPanel, PanelComboBox, PanelSlider, caption, indicator_grid, note
 from editor.minimi_protocol import (
-    AUTO_USB, HOST, INDEPENDENT_VIAL, OPTIONS, REVISION, TIMEOUT_DISABLED, reset_section, write_payload,
+    AUTO_USB, HOST, INDEPENDENT_VIAL, OPTIONS, REVISION, TIMEOUT_DISABLED, is_minimi, reset_section, write_payload,
 )
+
+WEB = sys.platform == "emscripten"
+if WEB:
+    import vialglue
+
+# BLE requests count as activity for automatic sleep. Never poll indefinitely.
+STATUS_INTERVAL_MS = 2000
+STATUS_FOLLOWUPS = 5
 
 LOCKS = [(0, "Disabled"), (1, "Num Lock"), (2, "Caps Lock"), (4, "Scroll Lock"),
          (8, "Compose"), (16, "Kana")]
@@ -35,7 +45,7 @@ def swap_icon(color):
 
 
 def color_picker():
-    picker = QComboBox()
+    picker = PanelComboBox()
     for i, name in enumerate(COLORS):
         color = QColor.fromHsv(i * 30, 255, 255) if i < 12 else QColor(name.split()[0])
         swatch = QPixmap(16, 16)
@@ -52,6 +62,7 @@ def color_picker():
 
 class MiniMi(MiniMiPanel):
     transport_changed = pyqtSignal(str)
+    mapping_changed = pyqtSignal(object, bool)
 
     def __init__(self, device_list=None):
         super().__init__()
@@ -86,7 +97,7 @@ class MiniMi(MiniMiPanel):
             grid.addWidget(caption(title), 1, col)
         for row, pair in enumerate(("Left", "Right"), 2):
             grid.addWidget(QLabel(pair), row, 0)
-            source = QComboBox()
+            source = PanelComboBox()
             for value, name in LOCKS:
                 source.addItem(name, value)
             off, on = color_picker(), color_picker()
@@ -94,7 +105,7 @@ class MiniMi(MiniMiPanel):
             for col, (field, label) in enumerate(((source, "lock"), (on, "on color"), (off, "off color")), 1):
                 field.setAccessibleName(f"{pair} {label}")
                 grid.addWidget(field, row, col)
-        duration = QSlider(Qt.Horizontal)
+        duration = PanelSlider(Qt.Horizontal)
         duration.setRange(2, 30)  # Firmware units are 100 ms.
         duration.setPageStep(5)
         duration.setAccessibleName("Lock indicator timeout")
@@ -138,7 +149,7 @@ class MiniMi(MiniMiPanel):
         def timer(row, name, intervals):
             enabled = QCheckBox(f"Enable {name}")
             label = QLabel("After")
-            interval = QComboBox()
+            interval = PanelComboBox()
             interval.setAccessibleName(f"{name.capitalize()} after")
             for value, text in intervals:
                 interval.addItem(text, value)
@@ -156,8 +167,8 @@ class MiniMi(MiniMiPanel):
             (60, "1 min"), (120, "2 min"), (121, "3 min"), (122, "5 min"), (123, "10 min")])
         self.deep_sleep_enabled, self.deep_sleep_interval = timer(1, "deep sleep", [
             (n, "1 h" if n == 60 else f"{n} min") for n in (5, 10, 15, 20, 30, 60)])
-        grid.addWidget(note("Idle pauses background RGB and battery updates on USB and BLE.\n"
-                            "Deep sleep runs on battery only. Travel mode has its own 5 s timer."),
+        grid.addWidget(note("On battery, Idle pauses background RGB and battery updates. USB power wakes Idle.\n"
+                            "Deep sleep also requires battery power. Travel mode has its own 5 s timer."),
                        2, 0, 1, 4)
 
         experimental = self.section("Experimental")
@@ -217,10 +228,22 @@ class MiniMi(MiniMiPanel):
         hint = caption("Host detection and Alt/GUI follow the typing output. With Auto-swap on, switching "
                        "outputs or reconnecting resets manual changes. Bluetooth detection is experimental.")
         hint.setWordWrap(True)
-        layout.addWidget(hint)
-        self.host_timer = QTimer(experimental)
-        self.host_timer.setInterval(2000)
-        self.host_timer.timeout.connect(self.refresh_host)
+        details = QHBoxLayout()
+        details.addWidget(hint, 1)
+        self.refresh_status = QPushButton("Refresh status")
+        self.refresh_status.setToolTip("Check the typing output, host and Alt/GUI for 10 seconds without replacing edits.")
+        self.refresh_status.clicked.connect(self.watch_host)
+        details.addWidget(self.refresh_status)
+        layout.addLayout(details)
+        self.custom_active = False
+        self.keymap_view = None
+        self.host_visible = False
+        self.followups = 0
+        if not WEB:
+            self.host_timer = QTimer(experimental)
+            self.host_timer.setSingleShot(True)
+            self.host_timer.timeout.connect(self.poll_host)
+        self.panel.verticalScrollBar().valueChanged.connect(self.check_host_visibility)
         self.clear_host()
 
         actions = self.footer()
@@ -284,11 +307,16 @@ class MiniMi(MiniMiPanel):
     @staticmethod
     def dropdown_title(device, transport=None):
         # Keep the canonical device title for About and other Vial screens.
+        if not is_minimi(device):
+            return device.title()
         link = transport or device.desc.get("minimi_transport")
         return f"{device.title()} [{link}]" if link else device.title()
 
     def rebuild(self, device):
         super().rebuild(device)
+        self.host_visible = False
+        if self.followups:
+            self.schedule_host_poll(0)
         self.revision = None
         self.clear_host()
         self.panel.setEnabled(False)
@@ -351,21 +379,71 @@ class MiniMi(MiniMiPanel):
             self.buttons[action].setEnabled(True)
 
     def activate(self):
-        self.refresh_host()
-        self.host_timer.start()
+        self.custom_active = True
+        self.check_host_visibility()
 
     def deactivate(self):
-        self.host_timer.stop()
+        self.custom_active = False
+        self.check_host_visibility()
 
-    def refresh_host(self):
-        if (self.valid() and self.panel.isEnabled()
-                and self.panel.isActiveWindow() and not self.host.visibleRegion().isEmpty()):
-            self.exchange("Status")
+    def set_keymap_view(self, indicator):
+        self.keymap_view = indicator
+        if indicator is None:
+            self.schedule_host_poll(0)
+        elif self.host_in_view():
+            self.watch_host()
+        elif self.panel.isEnabled():
+            # On initial connection Qt activates Keymap before showing the window.
+            # Rebuild already read the mapping. Check visibility on the next tick.
+            self.schedule_host_poll(STATUS_FOLLOWUPS)
+
+    def host_in_view(self):
+        if not self.valid() or not self.panel.isEnabled():
+            return False
+        if self.keymap_view is not None:
+            return self.keymap_view.isVisible() and self.keymap_view.isActiveWindow()
+        return self.custom_active and self.panel.isActiveWindow() and not self.mapping.visibleRegion().isEmpty()
+
+    def check_host_visibility(self):
+        if self.keymap_view is not None:
+            return
+        visible = self.host_in_view()
+        if self.host_visible == visible:
+            return
+        self.host_visible = visible
+        if visible:
+            self.watch_host()
+        else:
+            self.schedule_host_poll(0)
+
+    def schedule_host_poll(self, remaining):
+        self.followups = remaining
+        if WEB:
+            # Qt timers can stall until the next browser input event.
+            vialglue.host_poll(STATUS_INTERVAL_MS if remaining else 0)
+        elif remaining:
+            self.host_timer.start(STATUS_INTERVAL_MS)
+        else:
+            self.host_timer.stop()
+
+    def watch_host(self):
+        if not self.valid() or not self.panel.isEnabled():
+            return
+        self.schedule_host_poll(STATUS_FOLLOWUPS)
+        self.exchange("Status")
+
+    def poll_host(self):
+        if not self.followups or not self.host_in_view():
+            self.followups = 0
+            return
+        self.schedule_host_poll(self.followups - 1)
+        self.exchange("Status")
 
     def clear_host(self, message="Host detection unavailable"):
         for value in (self.configuration, self.output, self.host, self.mapping):
             value.setText("—")
         self.separate_channels = False
+        self.mapping_changed.emit(None, False)
         self.swap_channel = None
         self.toggle_swap.setEnabled(False)
         self.host_error.setText(message)
@@ -398,6 +476,7 @@ class MiniMi(MiniMiPanel):
         self.host.setText(hosts[host])
         mapping = "Swapped" if swapped else "Unswapped"
         self.mapping.setText("—" if host == 7 else mapping)
+        self.mapping_changed.emit(None if host == 7 else swapped, pending)
 
     def exchange(self, action, section=None):
         writing = action in ("Preview", "Save")
@@ -420,6 +499,8 @@ class MiniMi(MiniMiPanel):
             if reply[7] or (writing and reply[OPTIONS] != payload[:OPTIONS.stop - OPTIONS.start]):
                 raise ValueError("Settings rejected. Read again to check current values.")
             self.show_host(reply[HOST])
+            if action == "Toggle" and reply[HOST][2] & 2:
+                self.schedule_host_poll(STATUS_FOLLOWUPS)
             if action in ("Status", "Toggle"):
                 return
             values = reply[OPTIONS]
@@ -446,6 +527,7 @@ class MiniMi(MiniMiPanel):
                 "Save": "Saved to keyboard. These settings will persist after restart.",
             }[action])
         except (RuntimeError, OSError, ValueError, TypeError) as error:
+            self.schedule_host_poll(0)
             self.set_transport("unknown")
             self.clear_host("Check the Vial connection and reconnect to the configuration device.")
             if action != "Status":

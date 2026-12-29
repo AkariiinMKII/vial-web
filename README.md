@@ -3,7 +3,7 @@
 ## MiniMi++
 
 This fork integrates the MiniMi++ Mod Combos, Custom and Firmware Upgrade tabs and lighting controls into Vial Web.
-The editor appears only for the matching keyboard UID. Use a WebHID browser
+The editors require matching USB or Bluetooth VID, PID and Vial UID. Use a WebHID browser
 and [firmware with MP v7](https://github.com/AkariiinMKII/zmk-minimi_pp).
 Custom contains Lock indicators, Layer indicators, Connectivity, Power and Experimental.
 Each Reset restores only its section in the form. Preview or save to apply.

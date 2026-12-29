@@ -1,10 +1,12 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
 import sys
 
-from PyQt5.QtCore import QTimer
-from PyQt5.QtWidgets import QMessageBox, QPushButton, QVBoxLayout
+from PyQt5.QtCore import QEvent, Qt, QTimer
+from PyQt5.QtWidgets import (
+    QBoxLayout, QGridLayout, QGroupBox, QHBoxLayout, QLabel, QMessageBox, QPushButton, QVBoxLayout,
+)
 from editor.minimi_panel import MiniMiPanel, note
-from editor.minimi_protocol import FirmwareStatus as State
+from editor.minimi_protocol import FirmwareStatus as State, UnsupportedFirmware
 from unlocker import Unlocker
 
 WEB = sys.platform == "emscripten"
@@ -12,16 +14,55 @@ if WEB:
     import vialglue
 
 CHANNELS = ("USB", "BLE CH1", "BLE CH2", "BLE CH3")
-HOLD = "Hold both configured modifiers first, then physical D for 5 seconds. Release all keys."
-REASONS = {
-    State.TESTING: "Trial boot. Verify typing and connectivity, then repeat the hold with USB power "
-                   "to confirm. Restarting before confirmation requests rollback.",
-    State.BUSY: "Another operation is pending. Wait for it to finish.",
-    State.NO_POWER: "Connect USB power, then select the Bluetooth typing host.",
-    State.SMALL_MTU: "This connection needs a Bluetooth ATT MTU of at least 165 bytes. Reconnect or try another host.",
-    State.NO_PEER: "Connect an encrypted, bonded Bluetooth host.",
-    State.UNKNOWN_LOADER: "The installed MCUboot image does not match this firmware.",
+DFU_STAGES = {
+    State.ARMED: "Ready for key hold",
+    State.RECEIVING: "Upload window open",
+    State.RECEIVED: "Image received",
+    State.TESTING: "Trial firmware running",
 }
+HOLD = ("Hold both modifiers from Mod Combos, then press the physical D key. "
+        "Hold all three for 5 seconds and release.")
+REASONS = {
+    State.BUSY: "Another operation is in progress. Wait for it to finish.",
+    State.NO_POWER: "Connect USB power, select the same Bluetooth channel for typing and Vial, then click Refresh.",
+    State.SMALL_MTU: "Reconnect or try another host. BLE DFU requires an ATT MTU of at least 165 bytes.",
+    State.NO_PEER: "Reconnect to a paired Bluetooth host with encryption enabled.",
+    State.UNKNOWN_LOADER: "The installed MCUboot loader does not match this firmware.",
+}
+
+
+def ble_guidance(state, browser_supported):
+    if state.layout != State.MCUBOOT:
+        return "This keyboard uses the UF2 layout. BLE updates require MCUboot."
+    if state.typing != state.config:
+        channel = "channel" if state.state == State.TESTING else "Bluetooth channel"
+        return f"Select the same {channel} for typing and Vial. Independent routing can stay enabled."
+    if state.state == State.TESTING:
+        return ("Test typing and connectivity. To confirm the trial, keep USB power connected.\n"
+                + HOLD + " Restarting before confirmation requests a rollback.")
+    if state.state in REASONS and (state.state != State.NO_PEER or state.config):
+        return REASONS[state.state]
+    if not state.loader:
+        return "Vial could not verify the MCUboot loader."
+    if not state.config:
+        return "Switch both typing and Vial to the same paired Bluetooth channel."
+    if not browser_supported:
+        return "Use a browser with Web Bluetooth over HTTPS or localhost."
+    if state.state == State.ARMED:
+        return f"{state.seconds} s to complete the hold and open the upload window.\n{HOLD}"
+    if state.state == State.RECEIVING:
+        method = ("Choose the newer signed .bin file and select this keyboard in the Bluetooth picker."
+                  if WEB else "Send the newer signed .bin file using an SMP client.")
+        return (f"{state.seconds} s left to upload and request a trial boot.\n{method} "
+                "Repeating the key hold before the upload finishes cancels it.")
+    if state.state == State.RECEIVED:
+        return (f"Upload complete. You have {state.seconds} s to request a trial boot.\n{HOLD} "
+                "MCUboot checks the signature before starting the trial.")
+    if state.ble:
+        return ("1. Have a newer signed MiniMi++ .bin file ready and click Prepare BLE DFU.\n"
+                f"2. Complete the key hold within 30 seconds. {HOLD}\n"
+                "3. Upload the file and request a trial boot within 180 seconds.")
+    return "BLE DFU is unavailable. Click Refresh to check again."
 
 
 class FirmwareUpgrade(MiniMiPanel):
@@ -31,18 +72,56 @@ class FirmwareUpgrade(MiniMiPanel):
         self.timer = QTimer(self.panel)
         self.timer.setInterval(2000)
         self.timer.timeout.connect(self.refresh)
-        self.sections.addWidget(note(
-            "Back up your settings. Use only trusted MiniMi++ firmware. A wrong image or power loss "
-            "can require SWD recovery. Keep USB power connected and stay on the same host."))
-        self.sections.addWidget(note(
-            "Connect USB before unlocking. When prompted, hold only the two keys shown (Esc and Q), "
-            "then release both before using a combo. Use Security → Lock when finished."))
-        self.connection = note("")
-        self.sections.addWidget(self.connection)
+        self.version = None
+        self.overview = QBoxLayout(QBoxLayout.TopToBottom)
+        self.overview.setSpacing(self.sections.spacing())
+        self.sections.addLayout(self.overview)
+        self.panel.viewport().installEventFilter(self)
 
-        def block(title, description, label, callback):
+        device = QGroupBox("Device information")
+        self.overview.addWidget(device, 1)
+        grid = QGridLayout(device)
+        grid.setHorizontalSpacing(16)
+        grid.setColumnStretch(1, 1)
+        self.details = []
+        for row, title in enumerate(("Model", "Bootloader", "Firmware", "Typing", "Vial")):
+            grid.addWidget(QLabel(title), row, 0)
+            value = note("")
+            grid.addWidget(value, row, 1)
+            self.details.append(value)
+
+        readiness = QGroupBox("DFU checklist")
+        self.overview.addWidget(readiness, 1)
+        checklist = QVBoxLayout(readiness)
+        unlock_row = QHBoxLayout()
+        self.checks = [note("") for _ in range(5)]
+        for check in self.checks[:-1]:
+            checklist.addWidget(check)
+        checklist.addLayout(unlock_row)
+        unlock_row.addWidget(self.checks[-1])
+        self.unlock_button = QPushButton("Unlock")
+        self.unlock_button.setEnabled(False)
+        self.unlock_button.clicked.connect(self.unlock_keyboard)
+        unlock_row.addWidget(self.unlock_button)
+        unlock_row.addStretch()
+        grid.setRowMinimumHeight(grid.rowCount() - 1, self.unlock_button.sizeHint().height())
+
+        self.sections.setAlignment(Qt.AlignTop)
+        precautions = QGridLayout(self.section("Update precautions"))
+        precautions.setHorizontalSpacing(16)
+        precautions.setColumnStretch(1, 1)
+        self.security_hint = note("")
+        for row, (title, hint) in enumerate((
+            ("Firmware", note("Back up your settings. Use only trusted MiniMi++ firmware. "
+                              "An incompatible image or power loss may require SWD recovery.")),
+            ("Connection", note("Connect USB power before unlocking. Stay connected to the same host.")),
+            ("Security", self.security_hint),
+        )):
+            precautions.addWidget(QLabel(title), row, 0, Qt.AlignTop)
+            precautions.addWidget(hint, row, 1)
+
+        def block(title, label, callback):
             layout = QVBoxLayout(self.section(title))
-            layout.addWidget(note(description))
             reason = note("")
             layout.addWidget(reason)
             button = QPushButton(label)
@@ -51,16 +130,17 @@ class FirmwareUpgrade(MiniMiPanel):
             layout.addWidget(button)
             return button, reason
 
-        self.usb, self.usb_info = block(
-            "USB DFU", "Restart into the USB bootloader, then copy a compatible .uf2 file to the "
-            "mounted drive. Vial will disconnect.", "Reboot to bootloader", self.start_usb)
-        self.ble, self.ble_info = block(
-            "BLE DFU", "Experimental · Requires the matching MCUboot loader and a newer signed .bin. "
-            "After preparation, complete the hold within 30 seconds. Upload and request a trial "
-            "within the next 180 seconds. " + HOLD, "Prepare BLE DFU", self.start_ble)
+        self.usb, self.usb_info = block("USB DFU", "Reboot to bootloader", self.start_usb)
+        self.ble, self.ble_info = block("BLE DFU (experimental)", "Prepare BLE DFU", self.start_ble)
         self.refresh_button = QPushButton("Refresh")
         self.refresh_button.clicked.connect(self.refresh)
         self.footer().addWidget(self.refresh_button)
+
+    def eventFilter(self, obj, event):
+        if event.type() == QEvent.Resize and obj is self.panel.viewport():
+            direction = QBoxLayout.LeftToRight if event.size().width() >= 660 else QBoxLayout.TopToBottom
+            self.overview.setDirection(direction)
+        return super().eventFilter(obj, event)
 
     def rebuild(self, device):
         super().rebuild(device)
@@ -76,58 +156,76 @@ class FirmwareUpgrade(MiniMiPanel):
     def disable(self, message):
         self.usb.setEnabled(False)
         self.ble.setEnabled(False)
-        self.connection.clear()
+        self.version = None
+        self.show_device(None, unsupported=isinstance(message, UnsupportedFirmware))
+        self.ble.setText("Prepare BLE DFU")
         self.usb_info.clear()
         self.ble_info.clear()
-        self.status.setText(message)
+        self.status.setText(str(message))
 
-    def display(self, state):
+    def show_device(self, state, unsupported=False):
+        supported = self.valid()
+        values = ("MiniMi++" if supported else "—", state.bootloader if state else "—",
+                  self.version or "—", CHANNELS[state.typing] if state else "—",
+                  CHANNELS[state.config] if state else "—")
+        for field, value in zip(self.details, values):
+            field.setText(value)
+
+        available = state and (self.usb.isEnabled() or self.ble.isEnabled())
+        self.unlock_button.setEnabled(bool(available and not state.unlocked))
+        if state and state.state in (State.ARMED, State.RECEIVING, State.RECEIVED):
+            hint = "Keep Vial unlocked. Locking it now cancels the update."
+        elif state and state.unlocked:
+            hint = "When finished, choose Security → Lock to lock the keyboard again."
+        elif available:
+            hint = ("Click Unlock or use the update button. When prompted, hold only Esc and Q "
+                    "until the bar fills, then release both keys.")
+        else:
+            hint = "Unlock is available when an update method is ready."
+        self.security_hint.setText(hint)
+        stage = DFU_STAGES.get(state.state) if state else None
+        checks = (
+            ("Supported device", supported),
+            ("Supported firmware protocol", True if state else (False if unsupported else None)),
+            ("Typing and Vial channels match", state and state.typing == state.config),
+            (stage or "DFU action available", True if stage else available),
+            ("Keyboard unlocked", state and state.unlocked),
+        )
+        for field, (label, passed) in zip(self.checks, checks):
+            mark = "—" if passed is None else "✓" if passed else "×"
+            field.setText(f"{mark}  {label}")
+
+    def read_state(self, action="Firmware"):
+        state = State(self.request(action))
+        if self.version is None:
+            self.version = state.version_label(self.request("FirmwareVersion"))
         self.status.clear()
-        links = f"Typing   {CHANNELS[state.typing]}     ·     Vial   {CHANNELS[state.config]}"
-        if state.loader:
-            links += f"     ·     MCUboot {state.loader}"
-        self.connection.setText(links)
         self.usb.setEnabled(state.usb)
         browser_supported = not WEB or self.device.desc.get("web_bluetooth", False)
         self.ble.setEnabled(state.ble and browser_supported and (WEB or state.state == State.READY))
-        self.ble.setText("Upload signed image…" if state.state == State.RECEIVING else "Prepare BLE DFU")
-        split = state.typing != state.config
+        self.ble.setText({
+            State.ARMED: "Waiting for key hold…",
+            State.RECEIVING: "Upload signed image…" if WEB else "Waiting for SMP upload…",
+            State.RECEIVED: "Waiting for trial boot request…",
+            State.TESTING: "Waiting for confirmation…",
+        }.get(state.state, "Prepare BLE DFU"))
         if state.layout == State.MCUBOOT:
-            usb = "Disabled. A standard UF2 would overwrite MCUboot."
+            usb = "USB DFU is disabled. A standard UF2 image would overwrite MCUboot."
         elif not state.usb:
-            usb = "Select USB for both typing and Vial."
+            usb = "Switch both typing and Vial to USB, then click Refresh."
         else:
-            usb = "Ready over USB."
+            usb = ("Rebooting disconnects Vial. When the USB drive appears, copy the MiniMi++ .uf2 file "
+                   "to the drive and wait for the keyboard to restart.")
         self.usb_info.setText(usb)
-        if state.layout != State.MCUBOOT:
-            ble = "This firmware uses the UF2 layout. BLE updates require MCUboot."
-        elif split:
-            ble = "Typing and Vial must use the same Bluetooth channel. You can leave independent routing enabled."
-        elif state.state in REASONS and (state.state != State.NO_PEER or state.config):
-            ble = REASONS[state.state]
-        elif not state.loader:
-            ble = "No verified loader was reported."
-        elif not state.config:
-            ble = "Select the same Bluetooth channel for typing and Vial."
-        elif not browser_supported:
-            ble = "This browser does not support Web Bluetooth. Use a supported browser over HTTPS or localhost."
-        elif state.state == State.ARMED:
-            ble = f"{state.seconds} s to complete the hold. " + HOLD
-        elif state.state == State.RECEIVING:
-            method = "Select the same keyboard in the Bluetooth picker." if WEB else "Use an SMP upload client."
-            ble = f"{state.seconds} s remaining. {method} Repeat the hold before upload finishes to cancel."
-        elif state.state == State.RECEIVED:
-            ble = f"Image received. Repeat the hold within {state.seconds} s for a trial boot. MCUboot verifies the signature."
-        else:
-            ble = "Ready to prepare." if state.ble else "BLE upgrade unavailable."
-        self.ble_info.setText(ble)
+        self.ble_info.setText(ble_guidance(state, browser_supported))
+        self.show_device(state)
+        return state
 
     def refresh(self):
         if self.busy or not self.valid():
             return
         try:
-            state = State(self.request("Firmware"))
-            self.display(state)
+            state = self.read_state()
             # Do not keep a battery-powered keyboard awake with HID polling.
             if state.state == State.NO_POWER or (state.layout == State.UF2 and state.config):
                 self.timer.stop()
@@ -135,24 +233,42 @@ class FirmwareUpgrade(MiniMiPanel):
                 self.timer.start()
         except (OSError, RuntimeError, ValueError) as error:
             self.timer.stop()
-            self.disable(str(error))
+            self.disable(error)
+
+    def unlock_keyboard(self):
+        if self.busy or not self.valid():
+            return
+        device = self.device
+        self.busy = True
+        try:
+            # Recheck the active route before asking the user to hold Esc and Q.
+            self.read_state()
+            if device is not self.device or not self.unlock_button.isEnabled():
+                return
+            Unlocker.unlock(device.keyboard)
+        except (OSError, RuntimeError, ValueError) as error:
+            self.disable(error)
+            return
+        finally:
+            self.busy = False
+        if device is self.device:
+            self.refresh()
 
     def start_usb(self):
         if self.busy or not self.valid():
             return
         device = self.device
         try:
-            state = State(self.request("Firmware"))
-            self.display(state)
+            state = self.read_state()
             if not state.usb:
                 return
         except (OSError, RuntimeError, ValueError) as error:
-            self.disable(str(error))
+            self.disable(error)
             return
 
         # Qt WebAssembly cannot run QMessageBox.question's nested event loop.
         dialog = QMessageBox(QMessageBox.Question, "USB DFU",
-                             "Disconnect Vial and reboot into the USB bootloader?",
+                             "Reboot into the USB bootloader? Vial will disconnect. Have your MiniMi++ .uf2 file ready.",
                              QMessageBox.Yes | QMessageBox.Cancel, self.panel)
         dialog.setDefaultButton(QMessageBox.Cancel)
         dialog.setModal(True)
@@ -178,8 +294,7 @@ class FirmwareUpgrade(MiniMiPanel):
         device = self.device
         keyboard = device.keyboard
         try:
-            before = State(self.request("Firmware"))
-            self.display(before)
+            before = self.read_state()
             if not (self.usb if usb else self.ble).isEnabled():
                 return
             if device is not self.device or not Unlocker.unlock(keyboard):
@@ -187,13 +302,13 @@ class FirmwareUpgrade(MiniMiPanel):
             # The modal unlock dialog processes device-change and routing events.
             if device is not self.device or keyboard.get_unlock_status() != 1:
                 raise ValueError("Keyboard changed or locked. Refresh and try again.")
-            state = State(self.request("Firmware"))
-            if (state.config != before.config or state.state != before.state or state.window != before.window
-                    or not (state.usb if usb else state.ble)):
+            state = self.read_state()
+            if (not state.unlocked or state.config != before.config or state.state != before.state
+                    or state.window != before.window or not (state.usb if usb else state.ble)):
                 raise ValueError("Upgrade conditions changed. Refresh and try again.")
             if usb:
                 self.timer.stop()
-                self.disable("Reboot requested. Check for the USB drive.")
+                self.disable("Reboot requested. Copy the MiniMi++ .uf2 file to the USB drive when it appears.")
                 if WEB:
                     device.dev.end_session_on_close = True
                 try:
@@ -202,10 +317,10 @@ class FirmwareUpgrade(MiniMiPanel):
                     # USB can disappear before the bootloader command is acknowledged.
                     device.dev.close()
             elif state.state == State.READY:
-                self.display(State(self.request("PrepareBLE")))
+                self.read_state("PrepareBLE")
             elif WEB:
                 vialglue.ble_upload(state.window.hex())
         except (OSError, RuntimeError, ValueError) as error:
-            self.disable(str(error))
+            self.disable(error)
         finally:
             self.busy = False
