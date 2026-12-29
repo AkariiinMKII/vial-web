@@ -1,8 +1,8 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
 from PyQt5.QtCore import Qt
 from PyQt5.QtWidgets import (
-    QFrame, QGridLayout, QGroupBox, QHBoxLayout, QLabel, QScrollArea, QSizePolicy, QVBoxLayout,
-    QWidget,
+    QComboBox, QFrame, QGridLayout, QGroupBox, QHBoxLayout, QLabel, QScrollArea, QSizePolicy, QVBoxLayout,
+    QSlider, QWidget,
 )
 from editor.basic_editor import BasicEditor
 from editor.minimi_protocol import MiniMiProtocol, is_minimi
@@ -33,6 +33,18 @@ def indicator_grid(group):
     for col in range(1, 4):
         grid.setColumnStretch(col, 1)
     return grid
+
+
+# Let wheel gestures reach the panel even when a field passes under the pointer.
+# An open combo popup has its own item view to handle scrolling.
+class PanelComboBox(QComboBox):
+    def wheelEvent(self, event):
+        event.ignore()
+
+
+class PanelSlider(QSlider):
+    def wheelEvent(self, event):
+        event.ignore()
 
 
 class MiniMiPanel(BasicEditor):
@@ -74,4 +86,6 @@ class MiniMiPanel(BasicEditor):
         return is_minimi(self.device)
 
     def request(self, action, payload=b""):
+        if not self.valid():
+            raise ValueError("Select a verified MiniMi++ keyboard.")
         return self.protocol.request(self.device.keyboard, action, payload)

@@ -20,14 +20,36 @@ body {
     width: 100%;
     height: 100%;
     z-index: 90;
+    /* Qt may already be drawing its empty-device screen behind this overlay. */
+    background-color: #ccc;
+    color: #222;
     display: flex;
-    justify-content: center;
-    align-items: center;
+    overflow: auto;
     text-align: center;
 }
+#startup_inner {
+    margin: auto;
+    padding: 1rem;
+    min-width: 0;
+}
 #startup_btn {
-    font-size: 250%;
+    max-width: 100%;
+    font-size: clamp(1.25rem, 6vw, 2.5rem);
     padding: 1em;
+}
+#connection_error {
+    max-width: 32rem;
+    margin: 0 auto 1.25rem;
+    line-height: 1.5;
+    overflow-wrap: anywhere;
+    text-wrap: balance;
+}
+#connection_error:not([hidden]) + #startup_btn {
+    font-size: 1.125rem;
+    padding: 0.65em 1.5em;
+}
+#startup:has(#connection_error:not([hidden])) #version {
+    display: none;
 }
 #version {
     position: absolute;
@@ -36,6 +58,11 @@ body {
     margin: 1em;
     color: #aaa;
     text-align: right;
+}
+@media (max-width: 32rem), (max-height: 20rem) {
+    #version {
+        display: none;
+    }
 }
 #unlock {
     position: fixed;
@@ -70,7 +97,8 @@ body {
 
 <div id="startup">
     <div id="startup_inner">
-        <input id="startup_btn" type="button" onclick="connect()" value="Start Vial" disabled="true" /><br>
+        <p id="connection_error" role="alert" hidden></p>
+        <input id="startup_btn" type="button" onclick="connect()" value="Start Vial" disabled="true" />
         <div id="error" style="display:none">
             <p id="error_msg"></p>
             <p>You can check web browser support at <a href="https://caniuse.com/webhid" target="_blank">caniuse.com</a>.<br>
@@ -91,6 +119,15 @@ body {
     </div>
 </div>
 
+<dialog id="ble_dfu" style="max-width: 28em; border: 0; border-radius: 8px">
+    <h3>BLE DFU · MiniMi++</h3>
+    <p><output aria-live="polite"></output></p>
+    <input type="file" accept=".bin" aria-label="Signed MCUboot image">
+    <p><progress value="0" max="1" style="width: 100%"></progress></p>
+    <button disabled>Choose keyboard and upload</button>
+    <button>Close</button>
+</dialog>
+<script src="ble-dfu-@UNIQVER@.js"></script>
 <canvas id="canvas" oncontextmenu="return false;" tabindex="-1"></canvas>
 
 <script>
@@ -100,23 +137,68 @@ body {
 
     let g_device = null;
     let g_read_timeout = null;
+    let hostPoll;
 
-    async function closeDevice() {
-        const device = g_device;
-        if (!device) return;
-        g_device = null;
-        clearTimeout(g_read_timeout);
-        g_read_timeout = null;
-        device.oninputreport = null;
+    let finishSession, useStandardDevice;
+    let g_animation, g_animation_counter;
+
+    function connectionError(message, reload = false) {
+        clearInterval(g_animation);
+        const error = document.getElementById("connection_error");
+        error.textContent = message;
+        error.hidden = !message;
+        document.getElementById("startup").style.display = "";
+        const button = document.getElementById("startup_btn");
+        button.value = reload ? "Reload Vial" : "Start Vial";
+        button.onclick = reload ? () => location.reload() : connect;
+        button.disabled = false;
+    }
+
+    // Keep the Web Lock until the HID session ends, including time spent in
+    // background tabs. A physical disconnect need not discard unsaved edits.
+    async function runSession(device, candidate, releaseProbe) {
+        await device.open();
+        g_device = device;
+        const ended = new Promise(resolve => { finishSession = resolve; });
+        const disconnected = event => {
+            if (event.device === device) finishSession(false);
+        };
+        let reload;
         try {
-            if (device.opened) await device.close();
-        } catch (error) {
-            // The keyboard may already have disconnected to enter its bootloader.
-            console.warn("WebHID close failed", error);
+            if (candidate) {
+                navigator.hid.addEventListener("disconnect", disconnected);
+                useStandardDevice = () => {
+                    navigator.hid.removeEventListener("disconnect", disconnected);
+                    candidate = false;
+                    useStandardDevice = null;
+                    releaseProbe?.();
+                };
+            }
+            startWorker(device);
+            reload = await ended;
         } finally {
-            // The Qt worker owns one device session per page.
-            location.reload();
+            useStandardDevice = null;
+            if (candidate) navigator.hid.removeEventListener("disconnect", disconnected);
+            finishSession = null;
+            g_device = null;
+            clearTimeout(hostPoll);
+            device.oninputreport = null;
+            if (g_read_timeout !== null) {
+                clearTimeout(g_read_timeout);
+                read_timeout();
+            }
+            try {
+                if (device.opened) await device.close();
+            } catch (error) {
+                // USB may already have disappeared during a reboot.
+                console.warn("WebHID close failed", error);
+            }
         }
+        // BLE upload uses a separate GATT connection. HID can disappear first.
+        const dfu = document.getElementById("ble_dfu");
+        if (candidate && dfu.open)
+            await new Promise(resolve => dfu.addEventListener("close", resolve, {once: true}));
+        if (reload) location.reload();
     }
 
     function read_timeout() {
@@ -133,8 +215,20 @@ body {
                 clearTimeout(timer);
                 read_timeout();
             });
+        } else if (e.data.cmd == "standard_device") {
+            useStandardDevice?.();
         } else if (e.data.cmd == "close_device") {
-            closeDevice();
+            finishSession?.(true);
+        } else if (e.data.cmd == "host_poll") {
+            clearTimeout(hostPoll);
+            if (e.data.delay) hostPoll = setTimeout(() => {
+                if (!g_device || document.hidden || !document.hasFocus()) return;
+                PThread.runningWorkers[0].postMessage({
+                    cmd: "py", payload: "webmain.window.minimi.poll_host()"
+                });
+            }, e.data.delay);
+        } else if (e.data.cmd == "ble_upload") {
+            MiniMiDfu.show(e.data.windowId);
         } else if (e.data.cmd == "unlock_start") {
             var u8 = new Uint8Array(e.data.data);
             var blob = new Blob([u8], {'type': 'image/png'});
@@ -156,7 +250,8 @@ body {
             document.getElementById("unlock").style.display = "none";
         } else if (e.data.cmd == "notify_ready") {
             clearInterval(g_animation);
-            document.getElementById("startup").style.display = "none";
+            if (document.getElementById("connection_error").hidden)
+                document.getElementById("startup").style.display = "none";
         } else if (e.data.cmd == "notify_alive") {
             document.getElementById("startup_btn").disabled = false;
         } else if (e.data.cmd == "load_layout") {
@@ -164,7 +259,8 @@ body {
         } else if (e.data.cmd == "save_layout") {
             saveLayout(e.data.layout);
         } else if (e.data.cmd == "fatal_error") {
-            alert(e.data.msg);
+            finishSession?.(false);
+            connectionError(e.data.msg, true);
         }
     }
 
@@ -227,19 +323,39 @@ body {
     }
 
     async function connect() {
-        var btn = document.getElementById("startup_btn");
-
+        const btn = document.getElementById("startup_btn");
         btn.disabled = true;
+        document.getElementById("connection_error").hidden = true;
         btn.value = "Requesting device list...";
-        devices = await navigator.hid.requestDevice({filters: [{usagePage: 0xFF60, usage: 0x61}]});
-        if (devices.length != 1) {
-            btn.value = "Start Vial";
-            btn.disabled = false;
-            return;
+        try {
+            const devices = await navigator.hid.requestDevice({filters: [{usagePage: 0xFF60, usage: 0x61}]});
+            if (devices.length !== 1) return connectionError("");
+            const device = devices[0];
+            btn.value = "Connecting to the device...";
+            const candidate = device.vendorId === 0xA1CA && device.productId === 0x323E;
+            if (candidate && navigator.locks) {
+                // Reserve before opening HID so a second tab cannot interrupt an unlock.
+                // A different Vial UID releases the reservation without closing the device.
+                let session;
+                await navigator.locks.request("vial:minimi-pp", {ifAvailable: true}, lock => {
+                    if (!lock) return connectionError("MiniMi++ is already connected in another tab.");
+                    let releaseProbe;
+                    const unrelated = new Promise(resolve => { releaseProbe = resolve; });
+                    session = runSession(device, true, releaseProbe);
+                    return Promise.race([session, unrelated]);
+                });
+                await session;
+            } else {
+                await runSession(device, candidate);
+            }
+        } catch (error) {
+            console.warn("WebHID connection failed", error);
+            connectionError("Could not connect to the keyboard. Check the connection and try again.");
         }
-        btn.value = "Connecting to the device...";
-        await devices[0].open();
-        devices[0].oninputreport = function(ev) {
+    }
+
+    function startWorker(device) {
+        device.oninputreport = function(ev) {
             clearTimeout(g_read_timeout);
             g_read_timeout = null;
             var ptr = _malloc(32);
@@ -250,9 +366,9 @@ body {
             _free(ptr);
         }
 
-        g_device = devices[0];
         var device_desc = {
             path: "/webhid",
+            web_bluetooth: !!navigator.bluetooth?.requestDevice,
             vendor_id: g_device.vendorId,
             product_id: g_device.productId,
             serial_number: "",
@@ -265,7 +381,7 @@ body {
         };
         _vialglue_set_device_desc(allocateUTF8(JSON.stringify(device_desc)));
 
-        btn.value = "Starting up....";
+        document.getElementById("startup_btn").value = "Starting up....";
         PThread.runningWorkers[0].postMessage({cmd: "py", payload: "import webmain;webmain.main(qtApp)"});
 
         g_animation = setInterval(update_animation, 500);

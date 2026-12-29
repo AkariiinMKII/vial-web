@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
 from PyQt5.QtCore import Qt
-from PyQt5.QtWidgets import QCheckBox, QComboBox, QHBoxLayout, QLabel, QPushButton, QSlider
-from editor.minimi_panel import MiniMiPanel, indicator_grid, note
+from PyQt5.QtWidgets import QCheckBox, QHBoxLayout, QLabel, QPushButton
+from editor.minimi_panel import MiniMiPanel, PanelComboBox, PanelSlider, indicator_grid, note
 from editor.minimi_protocol import COMBO_DEFAULTS, COMBO_DISABLED, COMBO_FIELDS, REVISION, write_payload
 
 # Indices follow the 47-key firmware transform. These are the printed positions,
@@ -35,7 +35,7 @@ class ModCombos(MiniMiPanel):
         self.loading = False
 
         def picker(title, positions):
-            field = QComboBox()
+            field = PanelComboBox()
             field.setAccessibleName(title)
             for pos in positions:
                 field.addItem(KEY_NAMES[pos].replace("-", " "), pos)
@@ -84,7 +84,7 @@ class ModCombos(MiniMiPanel):
             grid.addWidget(trigger, 1, 1)
             if i == 0:
                 continue
-            slider = QSlider(Qt.Horizontal)
+            slider = PanelSlider(Qt.Horizontal)
             slider.setRange(1, 5)
             slider.setPageStep(1)
             slider.setSingleStep(1)
@@ -176,6 +176,11 @@ class ModCombos(MiniMiPanel):
             reply = self.request("ApplyCombos" if writing else "ReadCombos", payload)
             if reply[7] or (writing and reply[COMBO_FIELDS] != payload[:len(COMBO_DEFAULTS)]):
                 raise ValueError("Combo settings rejected. Read again to check the keyboard.")
+            # Bench firmware reserves D for the physical DFU confirmation.
+            position = KEY_NAMES.index("D")
+            reserved = reply[COMBO_FIELDS.stop] == position
+            for picker in self.key_pickers[2:]:
+                picker.model().item(picker.findData(position)).setEnabled(not reserved)
             self.display(reply[COMBO_FIELDS])
             self.revision = reply[REVISION]
             self.panel.setEnabled(True)

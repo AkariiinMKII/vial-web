@@ -2,7 +2,12 @@ var old_msg = self.onmessage;
 
 self.onmessage = function(e) {
     if (e.data.cmd == "py") {
-        _PyRun_SimpleString(allocateUTF8(e.data.payload));
+        const code = allocateUTF8(e.data.payload);
+        try {
+            _PyRun_SimpleString(code);
+        } finally {
+            _free(code);
+        }
     } else {
         old_msg(e);
     }

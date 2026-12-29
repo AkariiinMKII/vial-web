@@ -54,6 +54,13 @@ static PyObject * vialglue_write_device(PyObject *self, PyObject *args) {
     return PyLong_FromLong(33); // TODO: wait until successfully sent?
 }
 
+static PyObject * vialglue_standard_device(PyObject *self, PyObject *args) {
+    EM_ASM({
+        postMessage({cmd: "standard_device"});
+    });
+    Py_RETURN_NONE;
+}
+
 static PyObject * vialglue_close_device(PyObject *self, PyObject *args) {
     EM_ASM({
         postMessage({cmd: "close_device"});
@@ -90,6 +97,26 @@ const char *g_device_desc;
 
 void vialglue_set_device_desc(const char *s) {
     g_device_desc = s;
+}
+
+static PyObject *vialglue_host_poll(PyObject *self, PyObject *args) {
+    int delay;
+    if (!PyArg_ParseTuple(args, "i", &delay))
+        return NULL;
+    EM_ASM({
+        postMessage({cmd: "host_poll", delay: $0});
+    }, delay);
+    Py_RETURN_NONE;
+}
+
+static PyObject * vialglue_ble_upload(PyObject *self, PyObject *args) {
+    const char *window_id;
+    if (!PyArg_ParseTuple(args, "s", &window_id))
+        return NULL;
+    EM_ASM({
+        postMessage({cmd: "ble_upload", windowId: UTF8ToString($0)});
+    }, window_id);
+    Py_RETURN_NONE;
 }
 
 static PyObject * vialglue_unlock_start(PyObject *self, PyObject *args) {
@@ -177,7 +204,10 @@ static PyObject* vialglue_fatal_error(PyObject *self, PyObject *args) {
 static PyMethodDef VialglueMethods[] = {
     {"write_device",  vialglue_write_device, METH_VARARGS, ""},
     {"read_device",  vialglue_read_device, METH_VARARGS, ""},
+    {"standard_device", vialglue_standard_device, METH_NOARGS, ""},
     {"close_device", vialglue_close_device, METH_NOARGS, ""},
+    {"host_poll", vialglue_host_poll, METH_VARARGS, ""},
+    {"ble_upload", vialglue_ble_upload, METH_VARARGS, ""},
     {"unlock_start",  vialglue_unlock_start, METH_VARARGS, ""},
     {"unlock_status",  vialglue_unlock_status, METH_VARARGS, ""},
     {"unlock_done",  vialglue_unlock_done, METH_VARARGS, ""},

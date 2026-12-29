@@ -11,7 +11,10 @@ match = re.search(r'<script src="(main-[a-f0-9]{64})\.js"', html)
 if not match or re.search(r"@[A-Z_]+@", html):
     raise SystemExit("Unresolved Vial Web version or missing entry script")
 base = match.group(1)
-files = ["index.html", "icon.png"] + [base + suffix for suffix in
+dfu = base.replace("main-", "ble-dfu-") + ".js"
+if f'<script src="{dfu}"' not in html:
+    raise SystemExit("Missing BLE upload client")
+files = ["index.html", "icon.png", dfu] + [base + suffix for suffix in
                                     (".js", ".worker.js", ".data", ".wasm")]
 for name in files:
     if not (source / name).stat().st_size:
@@ -23,7 +26,7 @@ payload = (source / (base + ".data")).read_bytes()
 markers = (b'(self.mod_combos, "Mod Combos"), (self.minimi, "Custom")', b'class MiniMi(',
            b'idle mode', b'deep sleep',
            b'Automatically switch to USB', b'Experimental',
-           b'Global modifiers', b'Factory reset')
+           b'Firmware Upgrade', b'USB DFU', b'BLE DFU', b'Global modifiers', b'Factory reset')
 if not all(marker in payload for marker in markers):
     raise SystemExit("Missing embedded MiniMi++ editors")
 static = output / "static"
