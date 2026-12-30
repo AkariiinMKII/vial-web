@@ -123,15 +123,14 @@ static PyObject * vialglue_unlock_cancelled(PyObject *self, PyObject *args) {
 }
 
 static PyObject * vialglue_dfu_prompt(PyObject *self, PyObject *args) {
-    const char *stage, *left = "", *right = "";
+    const char *stage;
     int seconds;
-    if (!PyArg_ParseTuple(args, "si|ss", &stage, &seconds, &left, &right))
+    if (!PyArg_ParseTuple(args, "si", &stage, &seconds))
         return NULL;
     if (!strcmp(stage, "unlock") || !strcmp(stage, "dfu_unlock")) atomic_store(&cancel_unlock, 0);
     EM_ASM({
-        postMessage({cmd: "dfu_prompt", stage: UTF8ToString($0), seconds: $1,
-                     left: UTF8ToString($2), right: UTF8ToString($3)});
-    }, stage, seconds, left, right);
+        postMessage({cmd: "dfu_prompt", stage: UTF8ToString($0), seconds: $1});
+    }, stage, seconds);
     Py_RETURN_NONE;
 }
 
@@ -146,13 +145,13 @@ static PyObject * vialglue_dfu_decision(PyObject *self, PyObject *args) {
 }
 
 static PyObject * vialglue_dfu_upload(PyObject *self, PyObject *args) {
-    const char *window_id, *version;
+    const char *window_id, *version, *target;
     int usb;
-    if (!PyArg_ParseTuple(args, "ssp", &window_id, &version, &usb))
+    if (!PyArg_ParseTuple(args, "ssps", &window_id, &version, &usb, &target))
         return NULL;
     EM_ASM({
-        postMessage({cmd: "dfu_upload", windowId: UTF8ToString($0), version: UTF8ToString($1), usb: !!$2});
-    }, window_id, version, usb);
+        postMessage({cmd: "dfu_upload", windowId: UTF8ToString($0), version: UTF8ToString($1), usb: !!$2, target: UTF8ToString($3)});
+    }, window_id, version, usb, target);
     Py_RETURN_NONE;
 }
 

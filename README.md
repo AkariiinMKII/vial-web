@@ -4,7 +4,7 @@
 
 This fork integrates the MiniMi++ Mod Combos, Custom and Firmware Upgrade tabs and lighting controls into Vial Web.
 The editors require matching USB or Bluetooth VID, PID and Vial UID. Use a WebHID browser
-and [firmware with MP v7](https://github.com/AkariiinMKII/zmk-minimi_pp).
+and [firmware with MM v1](https://github.com/AkariiinMKII/zmk-minimi_pp).
 Custom contains Lock indicators, Layer indicators, Connectivity, Power and Experimental.
 Each Reset restores only its section in the form. Preview or save to apply.
 Power controls idle mode and deep sleep independently.
@@ -18,14 +18,15 @@ Python files only. The desktop launcher uses a separate local checkout.
 ## Firmware Upgrade (experimental)
 
 Use the same channel for typing and Vial. Start DFU and follow the unlock
-prompt. On schema 8 firmware, release all keys first, then hold the physical
+prompt. Release all keys first, then hold the physical
 MO1 and MO2 keys on either side of Space for 5 seconds. Security → Unlock
 uses the same 5-second hold in its own prompt. Release all keys when prompted.
 A full bar means success. An empty bar with **Release** means you need to try again. After
 3 seconds without a valid unlock poll, start a new unlock request.
-Each prompt authorizes only its own operation. DFU preserves the current Vial lock state. A standard UF2 keyboard restarts into its USB bootloader. Copy the
-matching MiniMi++ `.uf2` to the drive that appears. Never copy a standard UF2
-onto a board with the dual-slot MCUboot layout.
+Each prompt authorizes only its own operation. DFU preserves the current Vial lock state.
+Use MM v1 with the matching dual-slot MCUboot loader. Never copy a standard UF2
+onto a dual-slot board. The file picker checks the application against the
+keyboard's loader fingerprint. MCUboot verifies the signature before trial boot.
 
 On dual-slot keyboards, Vial Web accepts a newer signed `.bin` over USB HID or
 Bluetooth. BLE requires at least 50% battery or external power. Choose the same
@@ -33,15 +34,13 @@ keyboard in the Web Bluetooth picker. Keep the tab open during the update.
 
 1. **Authorize** — Enter the warning exactly as shown and open the upload window.
 2. **Upload** — Choose or drop the signed file and start the upload within
-   180 seconds. On firmware with separate timers, the connection has 60 seconds
-   to start and the transfer expires after 45 seconds without progress. Earlier
-   firmware shares one 180-second deadline through the restart request.
+   180 seconds. The connection has 60 seconds to start and the transfer
+   expires after 45 seconds without progress.
 3. **Restart** — Once the keyboard confirms receipt, **Restart** replaces
    **Upload** in the same dialog. The progress bar fills over 10 seconds.
    Click **Restart** to proceed immediately or **Cancel** to stop the countdown.
-   **Discard** ends the update without restarting. On schema 8 this leaves
-   Vial security unchanged. Earlier versions lock Vial. On supported
-   firmware, **Replace** opens a new 180-second file selection window and
+   **Discard** ends the update without restarting. Vial security stays
+   unchanged. **Replace** opens a new 180-second file selection window and
    invalidates the previous upload. Both actions remain available through
    **Continue DFU** after you cancel the countdown, until the upload expires.
    MCUboot verifies the signature before the trial. Vial tries to reconnect.

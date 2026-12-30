@@ -11,12 +11,10 @@ from PyQt5.QtWidgets import (
     QProgressBar, QPushButton, QVBoxLayout, QWidget,
 )
 from editor.minimi_panel import MiniMiPanel, note
-from editor.minimi_combos import KEY_NAMES, MOD_POSITIONS
 from editor.minimi_protocol import (
-    COMBO_FIELDS, UNLOCK_BLOCKED, FirmwareStatus as State,
+    firmware_identity, UNLOCK_BLOCKED, FirmwareStatus as State,
     UnsupportedFirmware, lock_and_verify, valid_unlock_progress,
 )
-from unlocker import Unlocker
 
 WEB = sys.platform == "emscripten"
 if WEB:
@@ -24,15 +22,11 @@ if WEB:
 
 CHANNELS = ("USB", "BLE CH1", "BLE CH2", "BLE CH3")
 DFU_STAGES = {
-    State.ARMED: "Ready for key hold",
     State.RECEIVING: "Upload window open",
     State.RECEIVED: "Image received",
     State.TESTING: "Trial firmware running",
     State.TRIAL_NO_POWER: "Trial awaiting power",
 }
-HOLD = ("Hold both modifiers from Mod Combos, then press the physical D key. "
-        "Hold all three for 5 seconds and release.")
-UNLOCK_TIP = "Choose Security → Unlock and follow the on-screen instructions."
 REASONS = {
     State.BUSY: "Another operation is in progress. Wait for it to finish.",
     State.NO_POWER: "Battery low or unavailable. Charge to at least 50% or connect power, then click Refresh.",
@@ -118,7 +112,6 @@ class UpgradeSteps(QWidget):
 DECISION_SECONDS = 10
 DFU_AUTH_REQUIRED = 6
 ROLLBACK, REPLACE, DISCARD = 2, 3, 4  # Distinct from QDialog.Accepted (1) and QDialog.Rejected (0).
-SHARED_DEADLINE_NOTICE = "This firmware allows 180 seconds to upload and request a restart."
 
 
 def decision_content(state, version, auto_restart):
@@ -127,21 +120,20 @@ def decision_content(state, version, auto_restart):
     if step == 1:
         description = ("This is an experimental feature. "
                        "Be aware of the risk and input the statement below to continue.")
-        detail = "" if state.separate_deadlines else SHARED_DEADLINE_NOTICE
+        detail = ""
     elif step == 3:
         description = "MCUboot will verify the signature before trial boot."
         detail = "Cancel stops the countdown. " if auto_restart else ""
-        detail += "Discard ends the update." if state.independent_unlock else "Discard ends the update and locks Vial."
+        detail += "Discard ends the update."
         if not WEB:
             detail += " Reconnect after the restart."
     else:
         description = "Test typing and connectivity before keeping this version."
         detail = "You can come back here and confirm the update anytime before the next restart."
-        rollback_note = ("Rollback restarts the keyboard and restores the previous firmware." if state.trial_rollback
-                         else "Restarting without confirmation restores the previous firmware.")
+        rollback_note = "Rollback restarts the keyboard and restores the previous firmware."
     return dict(step=step, title=title, action=action, description=description, detail=detail,
-                rollbackNote=rollback_note, version=version, windowId=state.window.hex(), rollback=step == 4 and state.trial_rollback,
-                canReplace=step == 3 and state.can_replace and state.unlocked,
+                rollbackNote=rollback_note, version=version, windowId=state.window.hex(), rollback=step == 4,
+                canReplace=step == 3 and state.unlocked,
                 warning=UPLOAD_WARNING if step == 1 else "",
                 seconds=DECISION_SECONDS if (step == 4 or (step == 3 and auto_restart)) else 0)
 
@@ -390,23 +382,16 @@ def transport_check(state, browser_supported):
         return None, "The transfer is complete. Trial confirmation requires no further upload."
 
     usb = state.config == 0
-    if state.layout == State.UF2:
-        if not usb:
-            return False, "This keyboard uses the UF2 layout. Connect Vial over USB."
-        ready_tip = "The USB bootloader can receive a .uf2 file."
-    else:
-        if state.state == State.UNKNOWN_LOADER or not state.loader:
-            return False, REASONS[State.UNKNOWN_LOADER]
-        if usb and not state.usb_signed:
-            return False, "This firmware only accepts signed updates over BLE. Do not copy a standard UF2 over MCUboot."
-        if usb and not WEB:
-            return False, "Use Vial Web to upload a signed image over USB."
-        if not usb and not browser_supported:
-            return False, "Use a browser with Web Bluetooth over HTTPS or localhost."
-        ready_tip = ("USB HID supports signed firmware uploads." if usb else
-                     "The paired Bluetooth connection and update service are ready.")
+    if state.state == State.UNKNOWN_LOADER or not state.loader:
+        return False, REASONS[State.UNKNOWN_LOADER]
+    if usb and not WEB:
+        return False, "Use Vial Web to upload a signed image over USB."
+    if not usb and not browser_supported:
+        return False, "Use a browser with Web Bluetooth over HTTPS or localhost."
+    ready_tip = ("USB HID supports signed firmware uploads." if usb else
+                 "The paired Bluetooth connection and update service are ready.")
 
-    if state.state in (State.READY, State.ARMED, State.RECEIVING, State.RECEIVED):
+    if state.state in (State.READY, State.RECEIVING, State.RECEIVED):
         return True, ready_tip
     if state.state == State.BUSY or (not usb and state.state in (State.NO_SERVICE, State.SMALL_MTU)):
         return False, REASONS[state.state]
@@ -422,30 +407,21 @@ def transport_check(state, browser_supported):
 
 
 def signed_guidance(state, transport):
-    if state.layout != State.MCUBOOT:
-        return "This keyboard uses the UF2 layout. BLE updates require MCUboot."
     if state.typing != state.config:
         return "Select the same channel for typing and Vial. Independent routing can stay enabled."
-    if state.state == State.TESTING and state.trial_controls:
+    if state.state == State.TESTING:
         return ("Choose Continue DFU to confirm the update anytime before the next restart. "
                 "Restarting without confirmation restores the previous firmware.")
-    if state.state == State.TESTING:
-        return ("Check typing and connectivity before confirming the trial.\n"
-                + HOLD + " Restarting before confirmation requests a rollback.")
     usb = state.config == 0
     if usb and state.state in (State.NO_POWER, State.TRIAL_NO_POWER):
         return "Check the USB data cable and click Refresh."
     if state.state == State.TRIAL_NO_POWER:
         return REASONS[state.state]
-    if state.state == State.NO_POWER and not state.usb_signed:
-        return "This firmware requires external power. Connect a charger, then click Refresh."
     if state.state == State.NO_POWER:
         return REASONS[state.state]
     ready, reason = transport
     if not ready:
         return reason
-    if state.state == State.ARMED:
-        return f"{state.seconds} s to complete the hold and open the upload window.\n{HOLD}"
     if state.state == State.RECEIVING:
         if state.transferring:
             return ("Uploading firmware. Keep the keyboard connected. "
@@ -454,32 +430,15 @@ def signed_guidance(state, transport):
                   if WEB else "Send the newer signed .bin file using an SMP client.")
         if usb:
             method = "Choose the newer signed .bin file and upload via this USB connection."
-        if state.separate_deadlines:
-            return f"{state.seconds} s left to start the transfer.\n{method}"
-        if state.trial_controls:
-            return f"{state.seconds} s left to upload and request a trial boot.\n{method}"
-        return (f"{state.seconds} s left to upload and request a trial boot.\n{method} "
-                "Repeating the key hold before the upload finishes cancels it.")
+        return f"{state.seconds} s left to start the transfer.\n{method}"
     if state.state == State.RECEIVED:
-        if state.trial_controls:
-            actions = "restart, replace or discard" if state.can_replace else "restart or discard"
-            return f"Upload complete. Choose Continue DFU within {state.seconds} s to {actions} the update."
-        return (f"Upload complete. You have {state.seconds} s to request a trial boot.\n{HOLD} "
-                "MCUboot checks the signature before starting the trial.")
+        return f"Upload complete. Choose Continue DFU within {state.seconds} s to restart, replace or discard the update."
     if state.ble or state.usb:
-        channel = "USB" if usb else "BLE"
-        if state.trial_controls:
-            if not WEB:
-                return "Authorize the update, then send a newer signed .bin file using an SMP client."
-            message = "Use a newer signed .bin file."
-            if not state.separate_deadlines:
-                message += " " + SHARED_DEADLINE_NOTICE
-            return (f"{message}\n"
-                    f"After upload, the keyboard restarts in {DECISION_SECONDS} seconds unless you cancel. "
-                    "Test it, then click Keep firmware.")
-        return (f"1. Have a newer signed .bin file ready and click Start {channel} DFU.\n"
-                f"2. Complete the key hold within 30 seconds. {HOLD}\n"
-                "3. Upload the file and request a trial boot within 180 seconds.")
+        if not WEB:
+            return "Authorize the update, then send a newer signed .bin file using an SMP client."
+        return ("Use a newer signed .bin file.\n"
+                f"After upload, the keyboard restarts in {DECISION_SECONDS} seconds unless you cancel. "
+                "Test it, then click Keep firmware.")
     return "DFU is unavailable. Click Refresh to check again."
 
 
@@ -604,11 +563,10 @@ class FirmwareUpgrade(MiniMiPanel):
         self.busy = False
         self.dialog = self.displayed = self.last_prompt = None
         self.prompt_stage = "idle"
-        self.modifiers = ("", "")
         self.timer = QTimer(self.panel)
         self.timer.setInterval(2000)
         self.timer.timeout.connect(self.refresh)
-        self.version = self.confirmed_version = None
+        self.version = self.target = self.confirmed_version = None
         self.power_retry = False
         self.overview = QBoxLayout(QBoxLayout.TopToBottom)
         self.overview.setSpacing(self.sections.spacing())
@@ -694,8 +652,6 @@ class FirmwareUpgrade(MiniMiPanel):
     def rebuild(self, device):
         super().rebuild(device)
         self.completed_window = None
-        self.temporary_upload = None
-        self.selecting = False
         if self.dialog:
             dialog, self.dialog = self.dialog, None
             dialog.reject()
@@ -722,24 +678,10 @@ class FirmwareUpgrade(MiniMiPanel):
         if not WEB:
             return
         stage = "idle"
-        if state and state.layout == State.MCUBOOT and state.typing == state.config:
-            if state.trial_controls:
-                upload = "upload_select" if state.separate_deadlines else "upload_step"
-                stage = {State.RECEIVING: upload, State.RECEIVED: "uploaded"}.get(state.state, "idle")
-            else:
-                stage = {State.ARMED: "arm", State.RECEIVING: "upload",
-                         State.RECEIVED: "trial", State.TESTING: "confirm"}.get(state.state, "idle")
-        if stage != self.prompt_stage:
-            self.modifiers = ("", "")
-            if stage in ("arm", "trial", "confirm"):
-                # Use physical positions even when the user has remapped the base layer.
-                reply = self.query("ReadCombos")
-                left, right = reply[COMBO_FIELDS][:2]
-                if reply[7] or left == right or left not in MOD_POSITIONS or right not in MOD_POSITIONS:
-                    raise ValueError("Cannot identify the DFU modifiers. Check Mod Combos and refresh.")
-                self.modifiers = (KEY_NAMES[left], KEY_NAMES[right])
+        if state and state.typing == state.config:
+            stage = {State.RECEIVING: "upload_select", State.RECEIVED: "uploaded"}.get(state.state, "idle")
         if stage != "idle" or self.prompt_stage != "idle":
-            vialglue.dfu_prompt(stage, 0 if stage == "idle" else state.seconds, *self.modifiers)
+            vialglue.dfu_prompt(stage, 0 if stage == "idle" else state.seconds)
         self.prompt_stage = stage
 
     def disable(self, message):
@@ -749,7 +691,7 @@ class FirmwareUpgrade(MiniMiPanel):
         self.update_prompt(None)
         self.usb.setEnabled(False)
         self.ble.setEnabled(False)
-        self.version = self.confirmed_version = None
+        self.version = self.target = self.confirmed_version = None
         self.show_device(None, transport_check(None, False), unsupported=isinstance(message, UnsupportedFirmware))
         self.usb.setText("Start USB DFU")
         self.ble.setText("Start BLE DFU")
@@ -765,45 +707,28 @@ class FirmwareUpgrade(MiniMiPanel):
         for field, value in zip(self.details, values):
             field.setText(value)
 
-        available = state and (self.usb.isEnabled() or self.ble.isEnabled())
         testing = state is not None and state.state in (State.TESTING, State.TRIAL_NO_POWER)
         connection = "USB or Bluetooth"
         if state:
-            connection = "Bluetooth" if state.layout == State.MCUBOOT and state.config else "USB"
+            connection = "Bluetooth" if state.config else "USB"
         self.connection_hint.setText(
             f"Keep the {connection} connection to this computer active for the entire update.")
-        if state and state.independent_unlock:
+        if state:
             hint = ("Use the original tab to finish the trial or follow the DFU unlock prompt."
                     if testing else "DFU authorization applies only to this update." if state.unlocked
                     else "Start DFU and follow the prompt. Your Vial lock setting stays unchanged.")
-        elif testing and state.trial_controls:
-            hint = ("Use the tab that started the trial. In another tab, choose Security → Unlock before continuing."
-                    if WEB else "Choose Security → Unlock before continuing.")
-        elif testing:
-            hint = "Confirm on the keyboard to keep this version. Vial unlock is not required."
-        elif state and state.state in (State.ARMED, State.RECEIVING, State.RECEIVED):
-            hint = "Keep Vial unlocked. Locking it now cancels the update."
-        elif state and state.unlocked:
-            hint = "When finished, choose Security → Lock to lock the keyboard again."
-        elif available:
-            hint = "Start the update below and follow the unlock prompt."
         else:
-            hint = "Unlock is available when an update method is ready."
+            hint = "Start DFU and follow the authorization prompt."
         self.security_hint.setText(hint)
         power_ok = state and (state.config == 0 or state.ble_power_ready)
         power_tip = "BLE DFU requires at least 50% battery or external power."
-        if state and state.layout == State.MCUBOOT and not state.usb_signed:
-            power_tip = "This firmware requires external power for BLE DFU, regardless of battery level."
         checks = (
             ("Supported device", supported, ""),
             ("Supported firmware protocol", True if state else (False if unsupported else None), ""),
             ("Typing and Vial channels match", state and state.typing == state.config,
              "Connect Vial to the same USB or Bluetooth channel used for typing."),
             ("Enough battery level", power_ok, power_tip),
-            ("Trial confirmation", None, hint) if testing and state.trial_controls else
-            ("Vial unlock not required", None, hint) if testing else
-            ("DFU authorized", state.unlocked, hint) if state and state.independent_unlock else
-            ("Keyboard unlocked", state and state.unlocked, hint if state and state.unlocked else UNLOCK_TIP),
+            ("Trial confirmation", None, hint) if testing else ("DFU authorized", state and state.unlocked, hint),
             ("DFU transport ready", *transport),
         )
         for field, icon, (label, passed, tip) in zip(self.checks, self.check_info, checks):
@@ -818,47 +743,33 @@ class FirmwareUpgrade(MiniMiPanel):
             return self.request(action)
         except (OSError, RuntimeError):
             # One new sequence for a lost read. Never replay Prepare or a write.
-            if action not in ("Firmware", "FirmwareVersion", "ReadCombos") or self.device is not device:
+            if action not in ("Firmware", "FirmwareVersion") or self.device is not device:
                 raise
             return self.request(action)
 
     def read_state(self, action="Firmware", payload=b""):
         state = State(self.request(action, payload) if payload else self.query(action))
-        self.check_upload_lock(state)
         if self.version is None:
-            self.version = state.version_label(self.query("FirmwareVersion"))
+            self.version, self.target = firmware_identity(self.query("FirmwareVersion"))
+        if not self.target and state.loader:
+            raise UnsupportedFirmware("The keyboard did not report an update target.")
         self.status.setText("Uploading firmware" if state.transferring else DFU_STAGES.get(state.state, ""))
         browser_supported = not WEB or self.device.desc.get("web_bluetooth", False)
-        self.usb.setEnabled(state.usb and (state.layout == State.UF2 or WEB))
-        final_step = state.trial_controls and state.state in (State.RECEIVED, State.TESTING)
+        self.usb.setEnabled(state.usb and WEB)
+        final_step = state.state in (State.RECEIVED, State.TESTING)
         self.ble.setEnabled(state.ble and (final_step or (browser_supported and (WEB or state.state == State.READY))))
-        label = {
-            State.ARMED: "Waiting for key hold…",
-            State.RECEIVING: "Upload signed image…" if WEB else "Waiting for SMP upload…",
-            State.RECEIVED: "Waiting for trial boot request…",
-            State.TESTING: "Confirm on the keyboard",
-            State.TRIAL_NO_POWER: "Waiting for power…",
-        }.get(state.state)
-        if state.trial_controls and state.state in (State.RECEIVING, State.RECEIVED, State.TESTING):
+        label = "Waiting for power…" if state.state == State.TRIAL_NO_POWER else None
+        if state.state in (State.RECEIVING, State.RECEIVED, State.TESTING):
             label = "Uploading…" if state.transferring else "Continue DFU…"
         transport = transport_check(state, browser_supported)
         guidance = signed_guidance(state, transport)
         self.ble.setText(label if state.config and label else "Start BLE DFU")
-        if state.layout == State.MCUBOOT:
-            self.usb.setText(label if not state.config and label else "Start USB DFU")
-            usb = guidance if not state.config else "Switch both typing and Vial to USB to upload a signed image."
-            if not state.config:
-                guidance = "Switch both typing and Vial to the same paired Bluetooth channel."
-        else:
-            self.usb.setText("Start USB DFU")
-            usb = ("Rebooting disconnects Vial. When the USB drive appears, copy the matching .uf2 file "
-                   "to the drive and wait for the keyboard to restart." if state.usb
-                   else "Switch both typing and Vial to USB, then click Refresh.")
+        self.usb.setText(label if not state.config and label else "Start USB DFU")
+        usb = guidance if not state.config else "Switch both typing and Vial to USB to upload a signed image."
+        if not state.config:
+            guidance = "Switch both typing and Vial to the same paired Bluetooth channel."
         self.usb_info.setText(usb)
         self.ble_info.setText(guidance)
-        if (self.prompt_stage == "confirm" and state.layout == State.MCUBOOT and
-                state.state in (State.READY, State.NO_PEER, State.NO_POWER, State.SMALL_MTU)):
-            self.confirmed_version = self.version
         if self.confirmed_version == self.version and state.state not in DFU_STAGES:
             self.status.setText(f"Firmware {self.version} confirmed. You can now restart the keyboard.")
         self.show_device(state, transport)
@@ -866,9 +777,9 @@ class FirmwareUpgrade(MiniMiPanel):
         self.displayed = state
         # Standby reads count as BLE activity. Poll only during a live update.
         # An idle keyboard may need one extra read after it schedules an ADC sample.
-        retry = state.usb_signed and state.ble_power_ready is False and not self.power_retry
+        retry = state.ble_power_ready is False and not self.power_retry
         self.power_retry = retry
-        if retry or state.state in (State.ARMED, State.RECEIVING, State.RECEIVED, State.TESTING):
+        if retry or state.state in (State.RECEIVING, State.RECEIVED, State.TESTING):
             if not self.timer.isActive():
                 self.timer.start()
         else:
@@ -879,29 +790,7 @@ class FirmwareUpgrade(MiniMiPanel):
         if device is self.device and self.panel.isVisible():
             self.refresh()
 
-    def check_upload_lock(self, state):
-        # The keyboard owns the selection deadline. Never infer expiry from a
-        # dropped poll or the browser's countdown.
-        if state.independent_unlock or self.temporary_upload is None:
-            return
-        channel, window = self.temporary_upload
-        if (state.unlocked and state.config == channel and state.window == window
-                and state.state in (State.RECEIVING, State.RECEIVED)):
-            # Keep track of who unlocked the keyboard in case Replace is chosen.
-            if state.transferring or state.state == State.RECEIVED:
-                self.selecting = False
-            return
-        self.temporary_upload = None
-        if self.selecting and self.can_relock(state, channel) and self.lock_device(self.device, refresh=False):
-            state.unlocked = False
-
-    @staticmethod
-    def can_relock(state, channel):
-        return (state and not state.independent_unlock and state.unlocked and state.trial_controls
-                and state.config == channel
-                and state.state not in DFU_STAGES)
-
-    def lock_device(self, device, *, refresh=True):
+    def lock_device(self, device):
         if device is not self.device or not self.valid():
             return False
         keyboard = device.keyboard
@@ -909,10 +798,7 @@ class FirmwareUpgrade(MiniMiPanel):
             verified = lock_and_verify(keyboard.dev, keyboard.usb_send)
         except (OSError, RuntimeError, ValueError):
             verified = False
-        if verified:
-            self.temporary_upload = None
-        if refresh:
-            self.refresh_security(device)
+        self.refresh_security(device)
         if not verified:
             warning = QMessageBox(QMessageBox.Warning, "Vial lock",
                                   "Could not verify the keyboard lock. Retry Security → Lock before closing Vial.",
@@ -925,7 +811,7 @@ class FirmwareUpgrade(MiniMiPanel):
         if not self.valid():
             return
         state = self.displayed
-        if (event == "cancelled" and state and state.independent_unlock and state.state == State.RECEIVING
+        if (event == "cancelled" and state and state.state == State.RECEIVING
                 and state.window.hex() == window and not state.transferring):
             try:
                 self.discard_upload(state)
@@ -933,12 +819,6 @@ class FirmwareUpgrade(MiniMiPanel):
                 self.disable(error)
             self.paint_status()
             return
-        if self.selecting and self.temporary_upload and self.temporary_upload[1].hex() == window:
-            self.selecting = False
-            if event == "cancelled":
-                self.lock_device(self.device)
-                self.paint_status()
-                return
         # Only the tab that received the last SMP acknowledgement may auto-restart.
         if event == "completed" and self.displayed and self.displayed.window.hex() == window:
             self.completed_window = self.displayed.window
@@ -951,7 +831,7 @@ class FirmwareUpgrade(MiniMiPanel):
             state = self.read_state()
             # Reopening the page or reading another tab's upload never arms a restart.
             restart = state.state == State.RECEIVED and self.completed_window == state.window
-            if (state.trial_controls and (restart or state.state == State.TESTING)
+            if ((restart or state.state == State.TESTING)
                     and (self.ble if state.config else self.usb).isEnabled()
                     and self.last_prompt != (state.state, state.window)):
                 self.ask(state, auto_restart=restart)
@@ -959,51 +839,14 @@ class FirmwareUpgrade(MiniMiPanel):
             self.disable(error)
 
     def start_usb(self):
-        if self.busy or self.dialog or not self.valid():
-            return
-        if self.displayed and self.displayed.trial_controls:
-            self.perform(True)
-            return
-        device = self.device
-        try:
-            state = self.read_state()
-            if not self.usb.isEnabled():
-                return
-            if state.usb_signed:
-                self.perform(True)
-                return
-        except (OSError, RuntimeError, ValueError) as error:
-            self.disable(error)
-            return
-
-        # Qt WebAssembly cannot run QMessageBox.question's nested event loop.
-        dialog = QMessageBox(QMessageBox.Question, "USB DFU",
-                             "Reboot into the USB bootloader? Vial will disconnect. Have the matching .uf2 file ready.",
-                             QMessageBox.Yes | QMessageBox.Cancel, self.panel)
-        dialog.setDefaultButton(QMessageBox.Cancel)
-        dialog.setModal(True)
-
-        def confirmed(result):
-            self.busy = False
-            # Unlocker pumps Qt events. Keep the emitting dialog alive until it returns.
-            if result == QMessageBox.Yes and device is self.device:
-                self.perform(True, reboot=True)
-            dialog.deleteLater()
-
-        self.busy = True
-        dialog.finished.connect(confirmed)
-        dialog.show()
+        self.perform(True)
 
     def start_ble(self):
         self.perform(False)
 
     @staticmethod
     def same_step(previous, current):
-        return (previous and previous.independent_unlock == current.independent_unlock
-                and previous.trial_controls == current.trial_controls
-                and previous.trial_rollback == current.trial_rollback
-                and previous.can_replace == current.can_replace
-                and previous.layout == current.layout and previous.config == current.config
+        return (previous and previous.config == current.config and previous.typing == current.typing
                 and previous.state == current.state and previous.window == current.window)
 
     def finish_decision(self, token, result):
@@ -1067,34 +910,16 @@ class FirmwareUpgrade(MiniMiPanel):
             dialog.deleteLater()
             raise
 
-    def start_authorized(self, state, token):
-        if state.layout == State.MCUBOOT:
-            self.ask(state, grant=token)
-            return
-        keyboard = self.device.keyboard
-        reply = keyboard.usb_send(keyboard.dev, b"\x0b" + token)
-        if len(reply) != 32 or reply[0] != 0x0b or any(reply[1:]):
-            raise ValueError("USB bootloader request refused. Check the keyboard and try again.")
-        self.disable("Reboot requested. Copy the matching .uf2 file to the USB drive when it appears.")
-        if WEB:
-            self.device.dev.end_session_on_close = True
-        self.device.dev.close()
-
     def change_upload(self, current, *, replace):
-        # Schema 7 only supports replacement. Schema 8 closes the same window
-        # for both actions and rotates its ID only when replacing.
-        payload = current.window
-        if current.independent_unlock:
-            payload += b"\x01" if replace else b"\x02"
+        payload = current.window + (b"\x01" if replace else b"\x02")
         if self.request("ChangeUpload", payload)[7]:
             raise ValueError("Update window changed. Refresh and check the upload status.")
         self.completed_window = None
         return self.read_state()
 
-    def open_upload(self, current, temporary_unlock, grant=b""):
+    def open_upload(self, current, grant=b""):
         replacing = current.state == State.RECEIVED
         if replacing:
-            temporary_unlock = self.temporary_upload == (current.config, current.window)
             opened = self.change_upload(current, replace=True)
         else:
             opened = self.read_state("PrepareDFU", grant)
@@ -1102,47 +927,39 @@ class FirmwareUpgrade(MiniMiPanel):
                 or opened.typing != opened.config or opened.transferring
                 or (replacing and opened.window == current.window)):
             raise ValueError("Upload window did not open. Refresh and try again.")
-        if temporary_unlock:
-            self.temporary_upload = (opened.config, opened.window)
-            self.selecting = True
         if WEB:
-            vialglue.dfu_upload(opened.window.hex(), self.version, opened.config == 0)
+            self.show_uploader(opened)
+
+    def show_uploader(self, state):
+        vialglue.dfu_upload(state.window.hex(), self.version, state.config == 0, self.target)
 
     def discard_upload(self, current):
-        if current.independent_unlock:
-            closed = self.change_upload(current, replace=False)
-        else:
-            self.completed_window = None
-            if not self.lock_device(self.device, refresh=False):
-                raise ValueError("Could not verify that the upload was discarded. Refresh and check Vial security.")
-            closed = self.read_state()
+        closed = self.change_upload(current, replace=False)
         if closed.unlocked or closed.state in DFU_STAGES or closed.state == State.BUSY:
             raise ValueError("Could not verify that the upload was discarded. Refresh and check the keyboard.")
-        self.status.setText("Update discarded. The current firmware will keep running." if current.independent_unlock
-                            else "Update discarded. Vial is locked. The current firmware will keep running.")
+        self.status.setText("Update discarded. The current firmware will keep running.")
 
     def finish_trial(self, current, rollback, grant=b""):
         action = "RollbackTrial" if rollback else "ConfirmTrial"
         status = self.request(action, current.window + grant)[7]
         # Missing receipt is an explicit refusal. Do not repeat an ambiguous write.
-        if current.independent_unlock and status == DFU_AUTH_REQUIRED and not grant:
+        if status == DFU_AUTH_REQUIRED and not grant:
             self.authorize_dfu(current, lambda state, token: self.finish_trial(state, rollback, token))
             return
         if status:
-            hint = ("Check power and the active connection." if current.independent_unlock
-                    else "Check power, choose Security → Unlock and retry.")
+            hint = "Check power and the active connection."
             raise ValueError(("Rollback refused. " if rollback else "Firmware not confirmed. ") + hint)
         if rollback:
             self.disable("Rollback requested. Reconnect after the keyboard restarts to verify the firmware.")
             return
         confirmed = self.read_state()
-        if (not confirmed.trial_controls or confirmed.state not in
+        if (confirmed.state not in
                 (State.READY, State.NO_PEER, State.NO_POWER, State.SMALL_MTU, State.NO_SERVICE)):
             raise ValueError("Could not verify confirmation. Refresh before restarting.")
         self.confirmed_version = self.version
         self.status.setText(f"Firmware {self.version} confirmed. You can now restart the keyboard.")
 
-    def ask(self, state, *, auto_restart=False, temporary_unlock=False, grant=b""):
+    def ask(self, state, *, auto_restart=False, grant=b""):
         device = self.device
         self.last_prompt = (state.state, state.window)
         dialog = self.dialog = DecisionDialog(self.panel, decision_content(state, self.version, auto_restart))
@@ -1154,16 +971,13 @@ class FirmwareUpgrade(MiniMiPanel):
             self.dialog = None
             if device is not self.device or not self.valid():
                 return
-            rollback = result == ROLLBACK and state.state == State.TESTING and state.trial_rollback
-            replace = result == REPLACE and state.state == State.RECEIVED and state.can_replace
+            rollback = result == ROLLBACK and state.state == State.TESTING
+            replace = result == REPLACE and state.state == State.RECEIVED
             discard = result == DISCARD and state.state == State.RECEIVED
             if result != QDialog.Accepted and not (rollback or replace or discard):
                 if grant:
                     self.cancel_auth(grant)
-                if temporary_unlock:
-                    self.lock_device(device)
-                else:
-                    self.refresh()
+                self.refresh()
                 return
             self.busy = True
             try:
@@ -1173,7 +987,7 @@ class FirmwareUpgrade(MiniMiPanel):
                         or (current.state != State.TESTING and not current.unlocked)):
                     raise ValueError("Update conditions changed. Refresh and try again.")
                 if current.state == State.READY or replace:
-                    self.open_upload(current, temporary_unlock, grant)
+                    self.open_upload(current, grant)
                 elif discard:
                     self.discard_upload(current)
                 elif current.state == State.RECEIVED:
@@ -1186,8 +1000,6 @@ class FirmwareUpgrade(MiniMiPanel):
             except (OSError, RuntimeError, ValueError) as error:
                 if grant and device is self.device:
                     self.cancel_auth(grant)
-                if temporary_unlock and self.can_relock(self.displayed, state.config):
-                    self.lock_device(device, refresh=False)
                 self.disable(error)
             finally:
                 self.busy = False
@@ -1200,66 +1012,24 @@ class FirmwareUpgrade(MiniMiPanel):
                 return
         dialog.present()
 
-    def perform(self, usb, reboot=False):
+    def perform(self, usb):
         if self.busy or self.dialog or not self.valid():
             return
         self.busy = True
-        device = self.device
-        keyboard = device.keyboard
-        temporary_unlock = False
+        device, displayed = self.device, self.displayed
         try:
-            displayed = self.displayed
             before = self.read_state()
-            if (before.layout == State.UF2) != reboot or not (self.usb if usb else self.ble).isEnabled():
+            # A delayed click must never restart a different session or confirm a trial.
+            if (device is not self.device or not self.same_step(displayed, before)
+                    or not (self.usb if usb else self.ble).isEnabled()):
                 return
-            if before.trial_controls:
-                # A delayed click on Upload must never turn into a restart or confirmation.
-                if not self.same_step(displayed, before) or device is not self.device:
-                    return
-                if before.state in (State.RECEIVED, State.TESTING):
-                    self.ask(before)
-                    return
-            if before.independent_unlock:
-                if before.state == State.READY:
-                    self.authorize_dfu(before, self.start_authorized)
-                elif WEB and before.state == State.RECEIVING and before.unlocked:
-                    vialglue.dfu_upload(before.window.hex(), self.version, usb)
-                return
-            if device is not self.device or not Unlocker.unlock(keyboard):
-                return
-            temporary_unlock = before.trial_controls and before.state == State.READY and not before.unlocked
-            # The modal unlock dialog processes device-change and routing events.
-            if device is not self.device or keyboard.get_unlock_status() != 1:
-                raise ValueError("Keyboard changed or locked. Refresh and try again.")
-            state = self.read_state()
-            temporary_unlock = temporary_unlock and self.can_relock(state, before.config)
-            if state.ble_power_ready is False:
-                # Keep the failed check and the one-shot ADC refresh visible.
-                return
-            if (not state.unlocked or not self.same_step(before, state)
-                    or not (state.usb if usb else state.ble)):
-                raise ValueError("Upgrade conditions changed. Refresh and try again.")
-            if reboot:
-                self.timer.stop()
-                self.disable("Reboot requested. Copy the matching .uf2 file to the USB drive when it appears.")
-                if WEB:
-                    device.dev.end_session_on_close = True
-                try:
-                    keyboard.reset()
-                except RuntimeError:
-                    # USB can disappear before the bootloader command is acknowledged.
-                    device.dev.close()
-            elif state.state == State.READY:
-                if state.trial_controls:
-                    self.ask(state, temporary_unlock=temporary_unlock)
-                    temporary_unlock = False  # The authorization dialog owns the unlock now.
-                else:
-                    self.read_state("PrepareDFU")
-            elif WEB:
-                vialglue.dfu_upload(state.window.hex(), self.version, usb)
+            if before.state in (State.RECEIVED, State.TESTING):
+                self.ask(before)
+            elif before.state == State.READY:
+                self.authorize_dfu(before, lambda state, token: self.ask(state, grant=token))
+            elif WEB and before.state == State.RECEIVING and before.unlocked:
+                self.show_uploader(before)
         except (OSError, RuntimeError, ValueError) as error:
             self.disable(error)
         finally:
             self.busy = False
-            if temporary_unlock:
-                self.lock_device(device)

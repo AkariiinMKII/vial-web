@@ -6,7 +6,7 @@ const id = "1011121314151617";
 const controller = new AbortController();
 const file = data => new Blob([data]);
 
-async function decisions(firmware) {
+async function decisions(firmware, target) {
     const vm = require("node:vm");
     const fields = new Map(), outcomes = [];
     let focused;
@@ -68,12 +68,10 @@ async function decisions(firmware) {
         prompt({stage, seconds: stage === "unlock" ? 0 : 5});
         const bar = field("progress");
         const help = field("#hold_help");
-        assert(!field(".unlock-keys").hidden && field(".keys").hidden);
         const instructions = "Press and hold both blue keys beside the space bar.";
         assert.equal(help.textContent, instructions);
         assert.equal(bar.max, max);
         assert.equal(bar.value, 0);
-        assert(field("time").hidden && !field("time").textContent);
         const cue = field("#unlock_action");
         assert(!cue.hidden && cue.textContent === "Press");
         assert(unlockProgress(max, 1));
@@ -113,10 +111,6 @@ async function decisions(firmware) {
         delete context.requestAnimationFrame;
         delete context.cancelAnimationFrame;
     }
-    // A separate modifier prompt still needs its actual key names.
-    prompt({stage: "confirm", left: "Left-Shift", right: "Right-Shift"});
-    assert(field(".unlock-keys").hidden && !field(".keys").hidden);
-    assert.deepEqual(keys.slice(0, 2).map(key => key.textContent), ["Left-Shift", "Right-Shift"]);
     prompt({stage: "idle"});
     const show = (step, rollback = true, seconds = step === 1 ? 0 : 10, canReplace = step === 3) => {
         decision({step, rollback, canReplace, token: step, seconds, action: step === 3 ? "Restart" : "Keep firmware",
@@ -300,7 +294,7 @@ async function decisions(firmware) {
             reply[7] = 0;
             return reply;
         };
-        client.show(id, "0.0.0+0", usb, send, () => {});
+        client.show(id, "0.0.0+0", usb, send, () => {}, target);
         dialog.open = true;
         const input = field("input");
         input.files = [new File([firmware], "update.signed.bin")];
@@ -353,7 +347,8 @@ async function decisions(firmware) {
 
 async function test() {
     const firmware = process.argv[2] && fs.readFileSync(process.argv[2]);
-    await decisions(firmware);
+    const target = process.argv[3] || firmware?.subarray(512, 528).toString("hex");
+    await decisions(firmware, target);
     const store = new Map();
     global.sessionStorage = {
         setItem: (key, val) => store.set(key, val),
@@ -384,7 +379,7 @@ async function test() {
     assert.equal(saved.id, "1-1-1-1-1-1-1-1");
     assert.equal(client.takeRestart(), null);
     class Device extends EventTarget {
-        schema = 5;
+        schema = 8;
         async sendReport(_, report) {
             assert.equal(report[5], 7);
             report.set([0, this.schema, 2, 0, 0, 5], 7);
@@ -393,11 +388,8 @@ async function test() {
         }
     }
     assert(await client.matchesTrial(new Device(), saved.id));
-    assert(await client.matchesTrial(Object.assign(new Device(), {schema: 4}), saved.id));
-    assert(await client.matchesTrial(Object.assign(new Device(), {schema: 6}), saved.id));
-    assert(await client.matchesTrial(Object.assign(new Device(), {schema: 7}), saved.id));
-    assert(await client.matchesTrial(Object.assign(new Device(), {schema: 8}), saved.id));
-    assert(!await client.matchesTrial(Object.assign(new Device(), {schema: 9}), saved.id));
+    for (const schema of [2, 3, 4, 5, 6, 7, 9])
+        assert(!await client.matchesTrial(Object.assign(new Device(), {schema}), saved.id));
     assert(!await client.matchesTrial(new Device(), "wrong"));
     client.clearTrialReceipt();
     assert.deepEqual(request(12, 1), zero);
@@ -419,7 +411,9 @@ async function test() {
     assert.equal(client.checkVersion(header, "1.0.513+99"), "1.0.513+16777217");
 
     if (firmware) {
-        assert.deepEqual(await client.readImage(file(bytes)), bytes);
+        assert.deepEqual(await client.readImage(file(bytes), target), bytes);
+        await assert.rejects(client.readImage(file(bytes), "aa".repeat(16)), /different bootloader/);
+        await assert.rejects(client.readImage(file(bytes)), /Missing keyboard update target/);
         const corrupt = bytes.slice();
         corrupt[515] ^= 1;
         await assert.rejects(client.readImage(file(corrupt)), /digest mismatch/);
@@ -476,7 +470,7 @@ async function test() {
     offset = count = 0;
     let used = 0, reports = 0, pending = false, busy = true;
     const usb = async data => {
-        assert.deepEqual([...data.subarray(0, 8)], [8, 0, 77, 80, 7, 10, reports++ % 256, 255]);
+        assert.deepEqual([...data.subarray(0, 8)], [8, 0, 77, 77, 1, 10, reports++ % 256, 255]);
         assert.equal(Buffer.from(data.subarray(8, 16)).toString("hex"), id);
         const answer = data.slice();
         answer[7] = 0;

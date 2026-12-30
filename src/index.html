@@ -248,7 +248,6 @@ body {
 }
 #unlock_action { margin-top: auto; text-align: center; }
 #dfu_hold progress { margin-top: 0; }
-#dfu_hold time.urgent { color: #ff977c; }
 #ble_dfu time {
     flex: 1;
     align-self: center;
@@ -259,14 +258,6 @@ body {
 }
 .dfu-dialog time:empty { display: none; }
 .dfu-dialog progress { width: 100%; }
-#dfu_hold .keys:not([hidden]) {
-    display: flex;
-    align-items: center;
-    justify-content: center;
-    gap: .5em;
-    font-size: clamp(.9rem, 4vw, 1.125rem);
-    margin: 6px 0;
-}
 #dfu_hold kbd {
     text-align: center;
     background: #50565d;
@@ -426,16 +417,14 @@ body {
 
 <dialog class="dfu-dialog" id="dfu_hold" aria-labelledby="hold_title" aria-describedby="hold_help">
     <h3 id="hold_title"></h3>
-    <div class="unlock-keys" role="img" aria-label="The two highlighted keys flank the spacebar." hidden>
+    <div class="unlock-keys" role="img" aria-label="The two highlighted keys flank the spacebar.">
         <kbd></kbd><kbd class="spacebar"></kbd><kbd></kbd>
     </div>
-    <div class="keys" hidden><kbd></kbd> + <kbd></kbd> → <kbd>D</kbd></div>
     <p id="hold_help"></p>
-    <time></time>
     <small></small>
-    <div id="unlock_action" role="status" hidden></div>
+    <div id="unlock_action" role="status"></div>
     <progress max="50" value="0" aria-label="Unlock progress"></progress>
-    <div class="dfu-actions"><button>Hide</button></div>
+    <div class="dfu-actions"><button>Close</button></div>
 </dialog>
 <dialog class="dfu-dialog" id="dfu_decision" aria-labelledby="decision_title">
     <header class="dfu-header">
@@ -542,14 +531,14 @@ body {
     function isFirmwareReport(data) {
         // The MiniMi++ protocol echoes the version, opcode and sequence.
         return data.length === 32 && data[0] === 8 && data[1] === 0 &&
-            data[2] === 77 && data[3] === 80 && [7, 8, 9, 11, 12, 14, 15, 16].includes(data[5]);
+            data[2] === 77 && data[3] === 77 && data[4] === 1 && [7, 8, 9, 11, 12, 14, 15, 16].includes(data[5]);
     }
 
     function acceptHidReport(view) {
         if (!useStandardDevice) return true;
         const report = new Uint8Array(view.buffer, view.byteOffset, view.byteLength);
         if (report.length === 32 && report[0] === 8 && report[1] === 0 && report[2] === 77 &&
-            report[3] === 80 && report[4] === 7 && (report[5] === 10 || report[5] === 13)) {
+            report[3] === 77 && report[4] === 1 && (report[5] === 10 || report[5] === 13)) {
             if (dfuTransfer?.opcode === report[5] && dfuTransfer.sequence === report[6] && report[7] !== 255)
                 dfuTransfer.finish(report.slice());
             return false;
@@ -654,7 +643,7 @@ body {
             const data = new Uint8Array(e.data.data);
             pendingFirmwareRequest = useStandardDevice && isFirmwareReport(data) ? data.slice(0, 7) : null;
             // Sparse BLE polls can span a peripheral latency interval.
-            if (pendingFirmwareRequest && data[4] === 7 && data[7] === 255 &&
+            if (pendingFirmwareRequest && data[7] === 255 &&
                 [11, 12, 14].includes(data[5])) MiniMiDfu.attachTrialReceipt(data);
             const timeout = !pendingFirmwareRequest ? 500 :
                 data[5] === 7 ? MiniMiDfu.responseTimeout(1500) : 1500;
@@ -691,7 +680,7 @@ body {
                 });
             });
         } else if (e.data.cmd == "dfu_upload") {
-            const {windowId, version, usb} = e.data;
+            const {windowId, version, usb, target} = e.data;
             const device = g_device;
             if (!device || !/^[0-9a-f]{16}$/.test(windowId)) return;
             MiniMiDfu.show(windowId, version, usb, dfuHidReport, event => {
@@ -699,7 +688,7 @@ body {
                 PThread.runningWorkers[0].postMessage({
                     cmd: "py", payload: `webmain.window.minimi_upgrade.upload_event("${windowId}", "${event}")`
                 });
-            });
+            }, target);
         } else if (e.data.cmd == "unlock_start") {
             var u8 = new Uint8Array(e.data.data);
             var blob = new Blob([u8], {'type': 'image/png'});

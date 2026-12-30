@@ -24,7 +24,7 @@ const MiniMiDfu = (() => {
 
     // Check the signed package structure and payload digest. MCUboot verifies
     // the actual signing key and signature before running a trial.
-    async function readImage(file) {
+    async function readImage(file, target) {
         const invalid = "Choose a signed MCUboot .bin file for this keyboard.";
         requireValid(file && file.size > 516 && file.size <= MAX_SIZE, invalid);
         const bytes = new Uint8Array(await file.arrayBuffer());
@@ -47,6 +47,15 @@ const MiniMiDfu = (() => {
             && fields.get(0x22)?.length > 0, invalid);
         const hash = new Uint8Array(await crypto.subtle.digest("SHA-256", bytes.subarray(0, end)));
         requireValid(hash.every((v, i) => fields.get(0x10)[i] === v), "Image digest mismatch.");
+        // A matching loader fingerprint catches wrong-board files before slot erase.
+        // MCUboot still verifies the signature independently on the keyboard.
+        requireValid(/^[0-9a-f]{32}$/.test(target) && !/^0+$/.test(target), "Missing keyboard update target.");
+        const prefix = Uint8Array.from(target.match(/../g), pair => parseInt(pair, 16));
+        const body = bytes.subarray(512, end);
+        let offset = body.indexOf(prefix[0]);
+        while (offset >= 0 && !prefix.every((byte, i) => body[offset + i] === byte))
+            offset = body.indexOf(prefix[0], offset + 1);
+        requireValid(offset >= 0, "This firmware targets a different bootloader. Choose a matching image.");
         return bytes;
     }
 
@@ -146,14 +155,14 @@ const MiniMiDfu = (() => {
     async function beginUpload(send, windowId) {
         const request = new Uint8Array(32);
         const id = windowId.match(/../g).map(pair => parseInt(pair, 16));
-        request.set([8, 0, 77, 80, 7, 13, hidSequence++, 255, ...id]);
+        request.set([8, 0, 77, 77, 1, 13, hidSequence++, 255, ...id]);
         const reply = await send(request);
         requireValid(reply.length === 32 && reply[7] === 0 &&
             request.subarray(0, 7).every((b, i) => reply[i] === b),
             "Upload authorization expired. Check the keyboard and start again.");
     }
 
-    // MP 10 transports the same SMP packet through the existing 32-byte Vial HID endpoint.
+    // MM 10 transports the same SMP packet through the existing 32-byte Vial HID endpoint.
     async function uploadUsb(send, windowId, bytes, progress, signal) {
         requireValid(/^[0-9a-f]{16}$/.test(windowId), "Invalid USB upload window.");
         const id = Uint8Array.from(windowId.match(/../g), pair => parseInt(pair, 16));
@@ -161,7 +170,7 @@ const MiniMiDfu = (() => {
         async function report(offset, fragment) {
             signal.throwIfAborted();
             const data = new Uint8Array(32);
-            data.set([8, 0, 77, 80, 7, 10, hidSequence++, 255, ...id, offset]);
+            data.set([8, 0, 77, 77, 1, 10, hidSequence++, 255, ...id, offset]);
             if (fragment) data.set(fragment, 17);
             const reply = await send(data);
             requireValid(reply.length === 32 && data.subarray(0, 7).every((b, i) => reply[i] === b),
@@ -284,7 +293,7 @@ const MiniMiDfu = (() => {
     function matchesTrial(device, expected) {
         return new Promise(resolve => {
             const report = new Uint8Array(32);
-            report.set([8, 0, 77, 80, 7, 7, 0, 255]);
+            report.set([8, 0, 77, 77, 1, 7, 0, 255]);
             const finish = ok => {
                 clearTimeout(timer);
                 device.removeEventListener("inputreport", received);
@@ -294,7 +303,7 @@ const MiniMiDfu = (() => {
                 if (data.byteLength !== 32) return;
                 const bytes = new Uint8Array(data.buffer, data.byteOffset, data.byteLength);
                 if (!report.subarray(0, 7).every((v, i) => bytes[i] === v)) return;
-                finish(bytes[7] === 0 && [4, 5, 6, 7, 8].includes(bytes[8]) && bytes[9] === 2 &&
+                finish(bytes[7] === 0 && bytes[8] === 8 && bytes[9] === 2 &&
                        bytes[12] === 5 && bytes.slice(24).join("-") === expected);
             }
             const timer = setTimeout(() => finish(false), 1500);
@@ -305,16 +314,13 @@ const MiniMiDfu = (() => {
 
     const titles = {
         unlock: "Unlock the keyboard",
-        dfu_unlock: "Authorize this firmware update",
-        arm: "Open the upload window",
-        trial: "Start the trial firmware",
-        confirm: "Keep the trial firmware"
+        dfu_unlock: "Authorize this firmware update"
     };
     let phase = "idle";
     let transferring = false;
     let clock;
     let deadline;
-    const uploadPhase = () => ["upload", "upload_step", "upload_select"].includes(phase);
+    const uploadPhase = () => phase === "upload_select";
 
     let currentDecision;
     function closeDecision(token) {
@@ -501,7 +507,7 @@ const MiniMiDfu = (() => {
         row.lastElementChild.textContent = detail;
     }
 
-    function prompt({stage, seconds, left, right}) {
+    function prompt({stage, seconds}) {
         const hold = document.getElementById("dfu_hold");
         const upload = document.getElementById("ble_dfu");
         const changed = phase !== stage || releaseTimer !== undefined;
@@ -527,13 +533,10 @@ const MiniMiDfu = (() => {
             }
             return;
         }
-        const time = (uploading ? upload : hold).querySelector("time");
-        const timed = uploading || stage === "arm" || stage === "trial";
-        if (timed) {
-            // Interpolate the keyboard's deadline between status reports. This
-            // is the action window, never an estimate of key-down progress.
+        if (uploading) {
+            const time = upload.querySelector("time");
             deadline = performance.now() + seconds * 1000;
-            if (stage === "upload_select" && (transferring || !seconds)) {
+            if (transferring || !seconds) {
                 time.textContent = "";
                 return;
             }
@@ -541,61 +544,33 @@ const MiniMiDfu = (() => {
                 const left = Math.max(0, Math.ceil((deadline - performance.now()) / 1000));
                 if (!left) clearInterval(clock);
                 const remaining = Math.floor(left / 60) + ":" + String(left % 60).padStart(2, "0");
-                if (uploading) {
-                    const hint = stage === "upload_select" ? " left to choose file and upload" : " left in upload window";
-                    time.textContent = left ? remaining + hint : "";
-                } else {
-                    time.textContent = remaining;
-                    time.classList.toggle("urgent", left <= 10);
-                }
+                time.textContent = left ? remaining + " left to choose file and upload" : "";
             };
             clock = setInterval(tick, 250);
             tick();
-        } else {
-            time.textContent = "";
-            time.classList.remove("urgent");
+            return;
         }
-        if (!changed || uploading) return;
-        if (stage === "trial" && upload.open) upload.close();
-        const unlock = stage === "unlock" || stage === "dfu_unlock";
-        hold.querySelector(".unlock-keys").hidden = !unlock;
-        hold.querySelector(".keys").hidden = unlock;
+        if (!changed || !Object.hasOwn(titles, stage)) return;
         hold.querySelector("h3").textContent = titles[stage];
-        hold.querySelector("time").hidden = unlock;
-        hold.querySelector("#unlock_action").hidden = !unlock;
-        if (!unlock) {
-            const keys = hold.querySelectorAll(".keys kbd");
-            keys[0].textContent = left;
-            keys[1].textContent = right;
-            hold.querySelector("#hold_help").innerHTML =
-                "Hold both modifiers, then press D.<br><strong>Hold all three for 5 seconds, then release.</strong>";
-        }
-        hold.querySelector("progress").hidden = !unlock;
         hold.querySelector("small").textContent = stage === "dfu_unlock"
             ? "This authorizes only this update. Vial security settings stay unchanged."
-            : unlock
-            ? "Unlock only on a trusted computer. Use Security → Lock when finished."
-            : stage === "confirm" ? "Hiding these instructions does not confirm the update. Restarting before confirmation requests a rollback."
-            : "Time left to complete the hold and release the keys.";
-        const hide = hold.querySelector("button");
-        hide.disabled = false;
-        hide.textContent = unlock ? "Close" : stage === "confirm" ? "Hide instructions" : "Hide";
-        hide.onclick = () => {
-            if (!unlock) return hold.close();
-            hide.disabled = true;
-            hide.textContent = "Cancelling…";
+            : "Unlock only on a trusted computer. Use Security → Lock when finished.";
+        const close = hold.querySelector("button");
+        close.disabled = false;
+        close.textContent = "Close";
+        close.onclick = () => {
+            close.disabled = true;
+            close.textContent = "Cancelling…";
             _vialglue_cancel_unlock();
         };
-        hold.oncancel = event => { if (unlock) event.preventDefault(); };
-        if (unlock) {
-            const bar = hold.querySelector("progress");
-            bar.max = stage === "dfu_unlock" ? seconds * 1000 : 50;
-            unlockProgress(bar.max);
-        }
+        hold.oncancel = event => event.preventDefault();
+        const bar = hold.querySelector("progress");
+        bar.max = stage === "dfu_unlock" ? seconds * 1000 : 50;
+        unlockProgress(bar.max);
         hold.showModal();
     }
 
-    function show(windowId, installed, usb, send, notify) {
+    function show(windowId, installed, usb, send, notify, target) {
         requireValid(/^[0-9a-f]{16}$/.test(windowId), "Invalid upload window.");
         const dialog = document.getElementById("ble_dfu");
         if (dialog.open) return;
@@ -611,7 +586,6 @@ const MiniMiDfu = (() => {
         const checklist = dialog.querySelector(".upload-checklist");
         const [slot, firmware, restart] = checklist.children;
         checklist.hidden = true;
-        restart.hidden = phase === "upload";
         for (const selector of [".discard", ".replace"]) {
             const button = dialog.querySelector(selector);
             button.hidden = true;
@@ -621,7 +595,6 @@ const MiniMiDfu = (() => {
         const showSelection = (version = "pending") => showVersions(dialog, installed, version);
         showSelection();
         const progress = dialog.querySelector("progress");
-        dialog.querySelector(".dfu-steps").hidden = phase === "upload";
         setStep(dialog, 2, "Upload firmware");
         progress.max = 1;
         progress.ariaLabel = "Firmware upload progress";
@@ -680,7 +653,7 @@ const MiniMiDfu = (() => {
             showFileName(selected.name);
             setUploadStatus(status, "Checking firmware image…");
             try {
-                const bytes = await readImage(selected);
+                const bytes = await readImage(selected, target);
                 if (!dialog.open || file.disabled || file.files[0] !== selected) return;
                 selectedVersion = checkVersion(bytes, installed, showSelection);
                 image = bytes;
@@ -706,11 +679,8 @@ const MiniMiDfu = (() => {
                 notify("started");
             }
             transferring = true;
-            const separateDeadlines = phase === "upload_select";
-            if (separateDeadlines) {
-                clearInterval(clock);
-                dialog.querySelector("time").textContent = "";
-            }
+            clearInterval(clock);
+            dialog.querySelector("time").textContent = "";
             let stage = "picker", uploadedPercent;
             file.disabled = start.disabled = true;
             setUploadStatus(status, usb ? "Starting USB upload…" : "Waiting for Bluetooth selection…");
@@ -734,7 +704,7 @@ const MiniMiDfu = (() => {
                     uploadedPercent = percent;
                     setUploadStep(firmware, percent === 100 ? "ready" : "active", percent + "%");
                 };
-                const started = separateDeadlines ? beginUpload(send, windowId) : Promise.resolve();
+                const started = beginUpload(send, windowId);
                 if (usb) {
                     await started;
                     controller.signal.throwIfAborted();
@@ -756,9 +726,8 @@ const MiniMiDfu = (() => {
                     setUploadStatus(status, "Checking the BLE update service and upload window…");
                     await upload(server, windowId, image, update, controller.signal, beginTransfer);
                 }
-                setUploadStatus(status, phase === "upload" ? "Follow the instructions in Firmware Upgrade."
-                    : "Waiting for the keyboard to confirm receipt…");
-                if (phase !== "upload" && !controller.signal.aborted) {
+                setUploadStatus(status, "Waiting for the keyboard to confirm receipt…");
+                if (!controller.signal.aborted) {
                     try {
                         sessionStorage.setItem(versionsKey, JSON.stringify({windowId, installed, selected: selectedVersion}));
                     } catch { /* A missing display label must not interrupt DFU. */ }

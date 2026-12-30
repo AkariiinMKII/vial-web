@@ -162,7 +162,7 @@ class MiniMi(MiniMiPanel):
             grid.addWidget(interval, row, 2)
             return enabled, interval
 
-        # MP v7 stores seconds through 120 and reserves codes 121–123 for longer delays.
+        # MM v1 stores seconds through 120 and reserves codes 121–123 for longer delays.
         self.idle_enabled, self.idle_interval = timer(0, "idle mode", [
             (3, "3 s"), (5, "5 s"), (10, "10 s"), (15, "15 s"), (30, "30 s"),
             (60, "1 min"), (120, "2 min"), (121, "3 min"), (122, "5 min"), (123, "10 min")])

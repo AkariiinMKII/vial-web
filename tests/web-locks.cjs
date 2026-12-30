@@ -53,7 +53,7 @@ async function test() {
     // A late firmware poll must not finish the retry or a different request.
     const report = (op, seq, status = 0) => {
         const bytes = new Uint8Array(32);
-        bytes.set([8, 0, 77, 80, 7, op, seq, status]);
+        bytes.set([8, 0, 77, 77, 1, op, seq, status]);
         return new DataView(bytes.buffer);
     };
     let wait;
