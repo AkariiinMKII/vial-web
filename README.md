@@ -1,14 +1,20 @@
 # vial-web
 
-## MiniMi++
+## AkaTech Suit
 
-This fork integrates the MiniMi++ Mod Combos, Custom and Firmware Upgrade tabs and lighting controls into Vial Web.
-The editors require matching USB or Bluetooth VID, PID and Vial UID. Use a WebHID browser
-and [firmware with AKT v1](https://github.com/AkariiinMKII/zmk-minimi_pp).
+A keyboard can enable the AKT v1 editors without registering a VID, PID or Vial UID.
+Its live Vial identity and embedded layout must agree on the available features.
+A sideloaded definition cannot grant access. Devices without this extension use standard Vial.
+Firmware Upgrade additionally checks the target loader and active route. MCUboot verifies
+the signature on the device. Use separate signing keys for different hardware profiles.
+
 AKT stays at v1 throughout prerelease development. Update the client,
 firmware and test fixtures together using a single report format.
 
-Custom contains Lock indicators, Layer indicators, Connectivity, Power and Experimental.
+Each AKT v1 device reports a little-endian 32-bit capability mask in GetKeyboardId bytes 20–23.
+Vial hides unsupported tabs, sections and actions. Experimental appears for OS detection,
+independent Vial connections or both. The status preview and manual Swap button require
+OS detection. Keymap swap indicators use the separate Swap capability.
 Each Reset restores only its section in the form. Preview or save to apply.
 Power controls idle mode and deep sleep independently.
 By default, Vial follows the typing output. Enable Independent Vial connection
@@ -17,6 +23,14 @@ under Experimental to keep configuring over the current link while typing elsewh
 The desktop launcher and WebAssembly build share the editor and pinned Vial GUI
 revision in [tools/vial](tools/vial/README.md). The web build patches its staged
 Python files only. The desktop launcher uses a separate local checkout.
+
+## Security → Unlock
+
+Vial Web shows the two keys beside Space on MiniMi++ and S46R with the default
+unlock chord. For other AKT layouts and custom chords, it highlights the actual
+unlock keys on Vial’s keyboard diagram. Both views support the AKT hold progress,
+release cue and cancellation. Desktop Vial uses the keyboard diagram throughout.
+Keyboards without verified AKT capabilities use Vial’s native unlock dialog and protocol.
 
 ## Firmware Upgrade (experimental)
 
