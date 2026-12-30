@@ -46,7 +46,8 @@ keyboard in the Web Bluetooth picker. Keep the tab open during the update.
    MCUboot verifies the signature before the trial. Vial tries to reconnect.
 4. **Confirm** — Test the keyboard and click **Keep firmware** to keep the update.
    After 10 seconds the prompt closes and the trial continues. Use **Continue DFU**
-   to reopen it. Restarting before confirmation restores the previous version.
+   to reopen it. A restart before confirmation restores the previous version.
+   This includes waking from deep sleep on battery power.
 
 Run `node tests/ble-dfu.cjs [signed-image.bin]` with Node 22 or later to simulate
 a transfer. With the patched desktop Python tree on `PYTHONPATH`, run

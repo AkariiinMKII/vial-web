@@ -439,6 +439,9 @@ assert not kb.trials and kb.state == State.RECEIVED
 kb.state = State.TESTING
 page.refresh()
 check_step(page.dialog, 4)
+assert "deep sleep" in page.ble_info.text()
+assert "deep sleep" in firmware.decision_content(page.displayed, page.version, False)["rollbackNote"]
+assert "deep sleep" in firmware.REASONS[State.TRIAL_NO_POWER]
 page.dialog.reject()
 assert kb.state == State.TESTING
 page.deactivate()

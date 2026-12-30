@@ -27,11 +27,13 @@ DFU_STAGES = {
     State.TESTING: "Trial firmware running",
     State.TRIAL_NO_POWER: "Trial awaiting power",
 }
+TRIAL_REVERT = ("Before confirmation, a restart or waking from deep sleep on battery "
+                "restores the previous firmware.")
 REASONS = {
     State.BUSY: "Another operation is in progress. Wait for it to finish.",
     State.NO_POWER: "Battery low or unavailable. Charge to at least 50% or connect power, then click Refresh.",
     State.TRIAL_NO_POWER: "Trial pending. Charge to at least 50% or connect power, then refresh to confirm. "
-                          "Restarting before confirmation requests a rollback.",
+                          + TRIAL_REVERT,
     State.SMALL_MTU: "Reconnect or try another host. BLE DFU requires an ATT MTU of at least 165 bytes.",
     State.NO_SERVICE: "The BLE update service did not start. Check the installed firmware before retrying.",
     State.NO_PEER: "Reconnect to a paired Bluetooth host with encryption enabled.",
@@ -130,7 +132,7 @@ def decision_content(state, version, auto_restart):
     else:
         description = "Test typing and connectivity before keeping this version."
         detail = "You can come back here and confirm the update anytime before the next restart."
-        rollback_note = "Rollback restarts the keyboard and restores the previous firmware."
+        rollback_note = "Rollback restarts the keyboard. " + TRIAL_REVERT
     return dict(step=step, title=title, action=action, description=description, detail=detail,
                 rollbackNote=rollback_note, version=version, windowId=state.window.hex(), rollback=step == 4,
                 canReplace=step == 3 and state.unlocked,
@@ -410,8 +412,7 @@ def signed_guidance(state, transport):
     if state.typing != state.config:
         return "Select the same channel for typing and Vial. Independent routing can stay enabled."
     if state.state == State.TESTING:
-        return ("Choose Continue DFU to confirm the update anytime before the next restart. "
-                "Restarting without confirmation restores the previous firmware.")
+        return "Choose Continue DFU to confirm the update. " + TRIAL_REVERT
     usb = state.config == 0
     if usb and state.state in (State.NO_POWER, State.TRIAL_NO_POWER):
         return "Check the USB data cable and click Refresh."
