@@ -7,7 +7,7 @@ from editor.rgb_configurator import RGBConfigurator
 from protocol.constants import CMD_VIA_LIGHTING_SAVE
 from editor.minimi_combos import ModCombos
 from editor.minimi_custom import MiniMi
-from editor.minimi_protocol import is_minimi
+from editor.minimi_protocol import RGB, supports_akt
 
 __all__ = ["MiniMi", "ModCombos", "MiniMiLighting", "add_akatech_about"]
 
@@ -41,8 +41,13 @@ def add_akatech_about(window):
 class MiniMiLighting(RGBConfigurator):
     """Keep the standard Lighting tab in sync with hardware RGB keys."""
 
+    def valid(self):
+        if supports_akt(self.device) and not supports_akt(self.device, RGB):
+            return False
+        return super().valid()
+
     def activate(self):
-        if not is_minimi(self.device):
+        if not supports_akt(self.device, RGB):
             return super().activate()
         try:
             self.update_from_keyboard()
@@ -50,7 +55,7 @@ class MiniMiLighting(RGBConfigurator):
             QMessageBox.warning(None, "Lighting", "Unable to read lighting. Check the connection.")
 
     def on_save(self):
-        if not is_minimi(self.device):
+        if not supports_akt(self.device, RGB):
             return super().on_save()
         kb = self.device.keyboard
         # An untouched report during Vial unlock must not count as a flash acknowledgement.

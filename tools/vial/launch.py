@@ -1,4 +1,4 @@
-"""Launch the pinned Vial GUI checkout with the MiniMi++ editor on macOS."""
+"""Launch the pinned Vial GUI checkout with the AKT v1 editors on macOS."""
 import json
 import os
 from pathlib import Path

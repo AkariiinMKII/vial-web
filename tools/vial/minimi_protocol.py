@@ -1,25 +1,35 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
 import re
 import struct
+from typing import NamedTuple
 
-MINIMI_VID = 0xA1CA
-MINIMI_PID = 0x323E
-MINIMI_VIAL_UID = 0x4AAC8091BFB987CF
-# Physical keys flanking Space. The two prompts grant separate permissions.
-UNLOCK_POSITIONS = ((3, 3), (3, 6))
+# GetKeyboardId bytes 20..23, little endian. A tab is present when it has content.
+SWAP, COMBOS, RGB, BATTERY = 1, 2, 4, 8
+LOCK_INDICATORS, LAYER_INDICATORS = 1 << 8, 1 << 9
+CONNECTIVITY, POWER = 1 << 10, 1 << 11
+USB_INDICATOR, BLE_INDICATOR = 1 << 12, 1 << 13
+OUTPUT_INDICATORS = USB_INDICATOR | BLE_INDICATOR
+OS_DETECTION, CHANNEL_SEPARATION = 1 << 16, 1 << 17
+USB_DFU, BLE_DFU = 1 << 24, 1 << 25
+TRIAL_MANAGEMENT = 1 << 26
+UPLOADS = USB_DFU | BLE_DFU
+DFU = UPLOADS | TRIAL_MANAGEMENT
+CUSTOM = LOCK_INDICATORS | LAYER_INDICATORS | CONNECTIVITY | POWER | OS_DETECTION | CHANNEL_SEPARATION
+KNOWN_CAPABILITIES = CUSTOM | OUTPUT_INDICATORS | SWAP | COMBOS | RGB | BATTERY | DFU
+LAYER3_COLOR = 8  # Offset in the AKT options, shared with the output indicator flag.
+LAYER3_OUTPUT = 0x80
 TIMEOUT_DISABLED = 0x80
 AKT_HEADER = b"\x08AKT\x01"
 OPTIONS = slice(8, 25)
 HOST = slice(25, 28)
 REVISION = slice(28, 32)
 COMBO_DISABLED = 0x80  # High bit of each trigger byte, independent of its position.
-COMBO_DEFAULTS = bytes((25, 36, 30, 5, 19, 4, 8, 3, 3, 5, 5))
-COMBO_FIELDS = slice(8, 8 + len(COMBO_DEFAULTS))
+COMBO_FIELDS = slice(8, 19)
 
 # AKT option offsets owned by each section. Together they cover the complete form.
 SECTION_FIELDS = {
     "Lock indicators": (0, 1, 2, 3, 4, 5, 9, 10, 11),
-    "Layer indicators": (6, 7, 8),
+    "Layer indicators": (6, 7, LAYER3_COLOR),
     "Connectivity": (),
     "Power": (14, 16),
     "Experimental": (12, 13),
@@ -30,6 +40,34 @@ SECTION_FIELDS = {
 CONNECTION_FLAGS = 15
 AUTO_USB = 1
 INDEPENDENT_VIAL = 2
+
+
+def custom_mask(flags):
+    """Only fields exposed by this device can be edited, including shared bytes."""
+    mask = bytearray(OPTIONS.stop - OPTIONS.start)
+    for bit, section in ((LOCK_INDICATORS, "Lock indicators"), (LAYER_INDICATORS, "Layer indicators"),
+                         (POWER, "Power")):
+        if flags & bit:
+            for index in SECTION_FIELDS[section]:
+                mask[index] = 0xff
+    if not flags & OUTPUT_INDICATORS:
+        mask[LAYER3_COLOR] &= ~LAYER3_OUTPUT
+    if not flags & LAYER_INDICATORS:
+        mask[10] = 0  # Retaining lock colors on layers requires both groups.
+    if flags & OS_DETECTION:
+        mask[12] = 0xff if flags & SWAP else 0
+        mask[13] = 0xff if flags & LOCK_INDICATORS else 0
+    if flags & CONNECTIVITY:
+        mask[CONNECTION_FLAGS] |= AUTO_USB
+    if flags & CHANNEL_SEPARATION:
+        mask[CONNECTION_FLAGS] |= INDEPENDENT_VIAL
+    return bytes(mask)
+
+
+def merge_options(base, values, mask):
+    if len(base) != len(values) or len(values) != len(mask):
+        raise ValueError("Unexpected AKT settings size.")
+    return bytes((old & ~bits) | (new & bits) for old, new, bits in zip(base, values, mask))
 
 
 # One bit per physical HID usage pair, in the firmware's report order.
@@ -81,19 +119,83 @@ def reset_section(draft, defaults, section):
     return bytes(result)
 
 
-def is_minimi_candidate(desc):
-    """Enumeration can only narrow down candidates before Vial opens the device."""
-    return (isinstance(desc, dict) and desc.get("vendor_id") == MINIMI_VID
-            and desc.get("product_id") == MINIMI_PID)
+class AktProfile(NamedTuple):
+    uid: int
+    model: str
+    manufacturer: str
+    unlock: tuple
+    flags: int
+    keys: tuple
+    modifiers: tuple
+    triggers: tuple
+    defaults: bytes
 
 
-def matches_minimi(desc, uid):
-    return is_minimi_candidate(desc) and uid == MINIMI_VIAL_UID
+def akt_capabilities(report):
+    # Only inspect a real Vial GetKeyboardId response. The base fields are unchanged.
+    if len(report) != 32 or not any(report[4:12]) or report[16:20] != AKT_HEADER[1:]:
+        return 0
+    flags = struct.unpack_from("<I", report, 20)[0]
+    if flags & ~KNOWN_CAPABILITIES:
+        return 0
+    if flags & BLE_DFU and not flags & BATTERY:
+        return 0
+    if flags & OUTPUT_INDICATORS and not flags & LAYER_INDICATORS:
+        return 0
+    if flags & (LOCK_INDICATORS | LAYER_INDICATORS) and not flags & RGB:
+        return 0
+    return flags
 
 
-def is_minimi(device):
+def parse_profile(report, definition):
+    flags = akt_capabilities(report)
+    info = definition.get("akatech")
+    model = definition.get("name")
+    if (not flags or not isinstance(info, dict) or info.get("protocol") != "AKT"
+            or info.get("version") != 1 or type(info.get("capabilities")) is not int
+            or info["capabilities"] != flags
+            or not isinstance(model, str) or not re.fullmatch(r"[^<>\x00-\x1f]{1,64}", model)
+            or bool(flags & RGB) != (definition.get("lighting") == "qmk_rgblight")):
+        return None
+    unlock = info.get("unlock")
+    manufacturer = info.get("manufacturer", "")
+    if (not isinstance(manufacturer, str) or not re.fullmatch(r"[^<>\x00-\x1f]{0,64}", manufacturer)
+            or not isinstance(unlock, list) or len(unlock) != 2 or unlock[0] == unlock[1]
+            or not all(isinstance(pair, list) and len(pair) == 2 and
+                       all(type(i) is int and 0 <= i < 255 for i in pair) for pair in unlock)):
+        return None
+    keys, mods, triggers, defaults = (), (), (), b""
+    if flags & COMBOS:
+        names, positions = info.get("keys"), info.get("modifiers")
+        values, reserved = info.get("defaults"), info.get("reserved")
+        if (not isinstance(names, list) or not 1 <= len(names) <= 64
+                or not all(isinstance(k, str) and 1 <= len(k) <= 32 for k in names)
+                or not isinstance(positions, list) or not 2 <= len(positions) <= len(names)
+                or not isinstance(values, list) or len(values) != 11
+                or not all(type(v) is int for v in positions + values + [reserved])
+                or not all(0 <= v < len(names) for v in positions + [reserved])
+                or len(set(positions)) != len(positions) or reserved in positions):
+            return None
+        keys, mods = tuple(names), tuple(positions)
+        triggers = tuple(i for i in range(len(keys)) if i not in mods and i != reserved)
+        if (len(set(values[:7])) != 7 or not set(values[:2]) <= set(mods)
+                or not set(values[2:7]) <= set(triggers)
+                or not all(1 <= seconds <= 5 for seconds in values[7:])):
+            return None
+        if not flags & BATTERY:
+            values = values.copy()
+            values[2] |= COMBO_DISABLED
+        defaults = bytes(values)
+    return AktProfile(int.from_bytes(report[4:12], "little"), model, manufacturer,
+                      tuple(map(tuple, unlock)), flags, keys, mods, triggers, defaults)
+
+
+def supports_akt(device, feature=KNOWN_CAPABILITIES):
+    """Match a verified device advertising any bit in the requested mask."""
     keyboard = getattr(device, "keyboard", None)
-    return matches_minimi(getattr(device, "desc", None), getattr(keyboard, "keyboard_id", None))
+    profile = getattr(keyboard, "akt_profile", None)
+    return (isinstance(profile, AktProfile) and not getattr(keyboard, "sideload", False)
+            and profile.uid == getattr(keyboard, "keyboard_id", None) and bool(profile.flags & feature))
 
 
 OPCODE = {"Read": 0, "Status": 0, "Defaults": 1, "Preview": 2, "Save": 3,
@@ -119,7 +221,7 @@ def valid_unlock_progress(left, maximum, phase):
 
 
 def valid_unlock_poll(data):
-    """MiniMi++ reports tenths remaining and the physical hold phase in bytes 2 and 3."""
+    """AKT reports tenths remaining and the physical hold phase in bytes 2 and 3."""
     if len(data) != 32:
         return False
     unlocked, pending, left, phase = data[:4]
@@ -201,6 +303,10 @@ class FirmwareStatus:
         if (max(self.typing, self.config) > 3 or self.state > self.TRIAL_NO_POWER or authorized > 1
                 or not re.fullmatch(r"[0-9A-Za-z.+-]*", self.loader)):
             raise ValueError("Invalid firmware status.")
+
+    @property
+    def trial(self):
+        return self.state in (self.TESTING, self.TRIAL_NO_POWER)
 
     @property
     def bootloader(self):

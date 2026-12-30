@@ -390,13 +390,22 @@ async function test() {
     assert.deepEqual(request(12, 1, grant), grant);
     assert.deepEqual(request(14, 1, grant), grant);
     assert.equal(client.takeRestart(), null);
-    client.rememberRestart();
+    client.rememberRestart({vendorId: 0xa1ca, productId: 0xa546});
     const saved = client.takeRestart();
+    assert.equal(saved.productId, 0xa546);
     assert.equal(saved.id, "1-1-1-1-1-1-1-1");
     assert.equal(client.takeRestart(), null);
     class Device extends EventTarget {
         state = 4;
         async sendReport(_, report) {
+            if (report[0] === 0xfe) {
+                const id = new Uint8Array(32);
+                id[4] = 1;
+                id.set([65, 75, 84, 1], 16);
+                new DataView(id.buffer).setUint32(20, this.flags ?? (1 << 26), true);
+                this.dispatchEvent(Object.assign(new Event("inputreport"), {data: new DataView(id.buffer)}));
+                return;
+            }
             assert.deepEqual([...report.subarray(0, 8)], [0x08, 0x41, 0x4b, 0x54, 1, 7, 0, 255]);
             report.set([0, 0, 0, this.state], 7);
             report.fill(1, 24);
@@ -404,6 +413,12 @@ async function test() {
         }
     }
     assert(await client.matchesTrial(new Device(), saved.id));
+    assert(!await client.matchesTrial(Object.assign(new Device(), {flags: 8}), saved.id));
+    assert(!await client.matchesTrial(Object.assign(new Device(), {flags: 1 << 25}), saved.id));
+    assert(await client.matchesTrial(Object.assign(new Device(), {flags: (1 << 26) | (1 << 25) | 8}), saved.id));
+    assert(await client.matchesTrial(Object.assign(new Device(), {state: 11}), saved.id));
+    assert(!await client.matchesTrial(Object.assign(new Device(), {flags: 1 << 24}), saved.id));
+    assert(!await client.matchesTrial(Object.assign(new Device(), {flags: (1 << 26) | (1 << 25)}), saved.id));
     for (const state of [1, 2, 3, 5]) // Only a running trial can complete reconnection.
         assert(!await client.matchesTrial(Object.assign(new Device(), {state}), saved.id));
     assert(!await client.matchesTrial(new Device(), "wrong"));

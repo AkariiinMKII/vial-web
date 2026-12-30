@@ -8,7 +8,7 @@ from PyQt5.QtWidgets import QHBoxLayout, QLabel, QToolButton, QWidget
 from editor.keymap_editor import KeymapEditor
 from editor.minimi_protocol import (
     ALT_GUI_LEFT, ALT_GUI_RIGHT, CTRL_GUI_LEFT, CTRL_GUI_RIGHT,
-    CTRL_CAPS, GRAVE_ESC, BACKSLASH_BACKSPACE, is_minimi, swap_usages,
+    CTRL_CAPS, GRAVE_ESC, BACKSLASH_BACKSPACE, SWAP, supports_akt, swap_usages,
 )
 from keycodes.keycodes import Keycode
 from util import KeycodeDisplay
@@ -134,22 +134,22 @@ class MiniMiKeymap(KeymapEditor):
         decode_binding.cache_clear()
         self.mapping = {}
         self.status = None
-        self.indicator.setVisible(is_minimi(device))
+        self.indicator.setVisible(supports_akt(device, SWAP))
         if self.device is not device and self.custom.keymap_view is self.indicator:
             self.custom.set_keymap_view(None)
         super().rebuild(device)
         self.show_mapping(None, 0)
 
     def activate(self):
-        if is_minimi(self.device):
+        if supports_akt(self.device, SWAP):
             self.custom.set_keymap_view(self.indicator)
 
     def deactivate(self):
-        if is_minimi(self.device):
+        if supports_akt(self.device, SWAP):
             self.custom.set_keymap_view(None)
 
     def show_mapping(self, applied, pending):
-        if not is_minimi(self.device) or self.status == (applied, pending):
+        if not supports_akt(self.device, SWAP) or self.status == (applied, pending):
             return
         previous = self.status[0] if self.status else None
         self.status = applied, pending
@@ -170,7 +170,7 @@ class MiniMiKeymap(KeymapEditor):
 
     def refresh_layer_display(self):
         super().refresh_layer_display()
-        if is_minimi(self.device):
+        if supports_akt(self.device, SWAP):
             self.refresh_outputs()
 
     def preview_code(self, key, code):

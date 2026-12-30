@@ -5,24 +5,36 @@ from PyQt5.QtCore import QPoint, QPointF, Qt
 from PyQt5.QtGui import QWheelEvent
 from PyQt5.QtWidgets import QApplication, QWidget
 from editor.minimi_custom import MiniMi
-from editor.minimi_protocol import HOST, MINIMI_VIAL_UID, OPTIONS, REVISION
+from akt_fixture import PROFILE, UID
+from editor.minimi_protocol import (
+    HOST, OPTIONS, REVISION, CHANNEL_SEPARATION, OS_DETECTION, LAYER_INDICATORS,
+    LOCK_INDICATORS, RGB, USB_INDICATOR, BLE_INDICATOR, OUTPUT_INDICATORS,
+)
 
 
 class Keyboard:
-    keyboard_id = MINIMI_VIAL_UID
+    keyboard_id = UID
+    akt_profile = PROFILE
     dev = None
     reads = 0
     masks = (0, 0)
     offline = False
+    defaults = bytes((2, 1, 5, 0, 1, 5, 9, 9, 13, 15, 0, 0, 1, 1, 15, 3, 30))
+    saved = values = defaults
 
     def usb_send(self, dev, request):
-        assert request[5] == 0
+        action = request[5]
+        assert action in (0, 1, 2, 3)
         self.reads += 1
         if self.offline:
             raise OSError()
         reply = bytearray(32)
         reply[:7] = request[:7]
-        reply[OPTIONS] = bytes((2, 1, 5, 0, 1, 5, 9, 9, 13, 15, 0, 0, 1, 1, 15, 3, 30))
+        if action in (2, 3):
+            self.values = bytes(request[OPTIONS])
+            if action == 3:
+                self.saved = self.values
+        reply[OPTIONS] = self.defaults if action == 1 else self.values
         # Configure over USB while typing on CH2.
         applied, target = self.masks
         reply[HOST] = bytes((applied, target, 0x2e))
@@ -97,4 +109,76 @@ keyboard.keyboard_id = 42
 page.rebuild(SimpleNamespace(desc={"vendor_id": 0xA1CA, "product_id": 0x323E}, keyboard=keyboard))
 page.poll_host()
 assert keyboard.reads == 10 and not page.host_timer.isActive()
+# Reconnect without OS detection. Separation can still be edited independently.
+keyboard.offline = False
+keyboard.keyboard_id = UID
+device = SimpleNamespace(desc={}, keyboard=keyboard)
+for separation in (True, False, True):
+    flags = PROFILE.flags & ~OS_DETECTION
+    if not separation:
+        flags &= ~CHANNEL_SEPARATION
+    keyboard.akt_profile = PROFILE._replace(flags=flags)
+    page.rebuild(device)
+    app.processEvents()
+    bar.setValue(bar.maximum())
+    reads = keyboard.reads
+    assert page.experimental_section.isVisible() == separation
+    assert page.independent_vial.isVisible() == separation
+    assert page.connection_note.isVisible() == separation
+    assert not page.status_panel.isVisible() and not page.toggle_swap.isVisible()
+    assert not page.toggle_swap.isEnabled() and not page.host_timer.isActive()
+    page.watch_host()
+    page.exchange("Toggle")
+    assert keyboard.reads == reads
+    assert not page.auto_swap.isChecked() and not page.hide_locks_on_apple.isChecked()
+    assert page.encode()[12:14] == bytes((1, 1))
+    page.auto_switch_to_usb.toggle()
+    assert page.encode()[15] == 2
+    page.independent_vial.toggle()
+    assert page.encode()[15] == (0 if separation else 2)
+keyboard.akt_profile = PROFILE
+page.rebuild(device)
+app.processEvents()
+assert page.status_panel.isVisible() and page.toggle_swap.isVisible()
 print("Custom status, bounded reads, draft, visibility, disconnect and other keyboards PASS")
+
+# The output override belongs to Layer indicators, independent of lock visibility and host detection.
+channel = page.layer3_output
+picker = page.layer_colors[2]
+assert channel.isVisible() and not channel.isChecked() and picker.isEnabled()
+picker.setCurrentIndex(picker.findData(7))
+page.hold_locks_on_layer.setChecked(True)
+channel.click()
+assert page.encode()[8] == 0x87 and not picker.isEnabled() and picker.currentData() == 7
+assert page.layer_colors[0].isEnabled() and page.layer_colors[1].isEnabled()
+assert page.hold_locks_on_layer.isChecked()
+page.buttons["Preview"].click()
+assert keyboard.values[8] == 0x87 and keyboard.saved[8] == 13
+page.buttons["Read"].click()
+assert channel.isChecked() and not picker.isEnabled() and picker.currentData() == 7
+page.buttons["Save"].click()
+assert keyboard.saved[8] == 0x87
+page.reset_buttons["Lock indicators"].click()
+assert channel.isChecked() and not page.hold_locks_on_layer.isChecked()
+page.hold_locks_on_layer.setChecked(True)
+page.reset_buttons["Layer indicators"].click()
+assert not channel.isChecked() and picker.isEnabled() and picker.currentData() == 13
+assert page.hold_locks_on_layer.isChecked() and keyboard.saved[8] == 0x87
+page.buttons["Read"].click()
+channel.click()
+assert picker.isEnabled() and page.encode()[8] == 7
+keyboard.akt_profile = PROFILE._replace(flags=PROFILE.flags & ~(LAYER_INDICATORS | LOCK_INDICATORS | RGB | OUTPUT_INDICATORS))
+page.rebuild(device)
+assert not channel.isVisible() and page.encode()[8] == 0x87
+keyboard.akt_profile = PROFILE._replace(flags=PROFILE.flags & ~(OS_DETECTION | LOCK_INDICATORS))
+page.rebuild(device)
+assert channel.isVisible() and channel.isChecked() and not picker.isEnabled()
+for feature, label in ((USB_INDICATOR, "USB"), (BLE_INDICATOR, "Bluetooth"), (0, "")):
+    keyboard.akt_profile = PROFILE._replace(flags=(PROFILE.flags & ~OUTPUT_INDICATORS) | feature)
+    page.rebuild(device)
+    assert channel.isVisible() == bool(feature) and label in channel.text()
+    assert picker.isEnabled() and picker.currentData() == 7
+    assert channel.isChecked() == bool(feature)
+    picker.setCurrentIndex(picker.findData(9))
+    assert page.encode()[8] == 0x89  # Preserve hidden bit even when editing the fallback color.
+print("Layer 3 output, single or missing groups, preview, read, save, preserved color and resets PASS")

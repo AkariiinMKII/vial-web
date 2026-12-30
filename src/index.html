@@ -798,7 +798,7 @@ body {
         }
     }
 
-    async function reconnectTrial({id, started}) {
+    async function reconnectTrial({id, started, vendorId, productId}) {
         const message = document.getElementById("connection_error");
         document.getElementById("startup").className = "reconnecting";
         message.hidden = false;
@@ -810,7 +810,7 @@ body {
                     : "Waiting for the connection. " + Math.ceil((MiniMiDfu.reconnectMs - elapsed) / 1000) + " s left…";
                 if (elapsed >= 3000) {
                     const devices = (await navigator.hid.getDevices()).filter(device =>
-                        device.vendorId === 0xA1CA && device.productId === 0x323E &&
+                        device.vendorId === vendorId && device.productId === productId &&
                         device.collections.some(c => c.usagePage === 0xFF60 && c.usage === 0x61));
                     if (devices.length > 1 || Date.now() - started >= MiniMiDfu.reconnectMs) break;
                     if (devices.length === 1) return connect({device: devices[0], trialId: id});
@@ -832,13 +832,13 @@ body {
             if (devices.length !== 1) return connectionError("");
             const device = devices[0];
             btn.value = "Connecting to the device...";
-            const candidate = device.vendorId === 0xA1CA && device.productId === 0x323E;
-            if (candidate && navigator.locks) {
+            const reservation = "vial:akt:" + device.vendorId + ":" + device.productId;
+            if (navigator.locks) {
                 // Reserve before opening HID so a second tab cannot interrupt an unlock.
-                // A different Vial UID releases the reservation without closing the device.
+                // A standard Vial ID response releases the reservation without closing the device.
                 let session;
-                await navigator.locks.request("vial:minimi-pp", {ifAvailable: true}, lock => {
-                    if (!lock) return connectionError("MiniMi++ is already connected in another tab.");
+                await navigator.locks.request(reservation, {ifAvailable: true}, lock => {
+                    if (!lock) return connectionError("This keyboard is already connected in another tab.");
                     let releaseProbe;
                     const unrelated = new Promise(resolve => { releaseProbe = resolve; });
                     session = runSession(device, true, releaseProbe, reconnect?.trialId);
@@ -846,7 +846,7 @@ body {
                 });
                 await session;
             } else {
-                await runSession(device, candidate, null, reconnect?.trialId);
+                await runSession(device, true, null, reconnect?.trialId);
             }
         } catch (error) {
             console.warn("WebHID connection failed", error);
@@ -879,7 +879,7 @@ body {
                 ? pendingFirmwareRequest[5] : null;
             if ([12, 14, 15].includes(acknowledged)) MiniMiDfu.clearTrialReceipt();
             if (acknowledged === 11) {
-                MiniMiDfu.rememberRestart();
+                MiniMiDfu.rememberRestart(device);
                 restarting = true;
                 // Some platforms re-enumerate without a WebHID disconnect event.
                 restartTimeout = setTimeout(() => finishSession?.(true), 3000);

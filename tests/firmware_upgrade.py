@@ -9,7 +9,8 @@ from editor import minimi_firmware as firmware
 from main_window import MainWindow
 from vial_device import VialKeyboard
 from themes import palettes
-from editor.minimi_protocol import MINIMI_VIAL_UID, FirmwareStatus as State
+from akt_fixture import PROFILE, UID, definition, identity, parse_profile
+from editor.minimi_protocol import FirmwareStatus as State, USB_DFU, BLE_DFU, BATTERY, TRIAL_MANAGEMENT
 
 app = QApplication([])
 host = QWidget()
@@ -30,7 +31,8 @@ def check_step(dialog, step):
 
 
 class Keyboard:
-    keyboard_id = MINIMI_VIAL_UID
+    keyboard_id = UID
+    akt_profile = PROFILE
     dev = None
     typing, config, state = 0, 0, State.READY
     prepares = version_reads = trials = 0
@@ -88,6 +90,39 @@ assert [field.text() for field in page.details] == ["MiniMi++", "MCUboot 2.0.0-r
 assert page.target == bytes(range(16)).hex()
 page.refresh()
 assert keyboard.version_reads == 1 and not keyboard.prepares
+
+# A keyboard without USB DFU should not advertise the corresponding menu command.
+action = Mock()
+menu = SimpleNamespace(minimi=SimpleNamespace(device=device), keyboard_reset_act=action)
+keyboard.akt_profile = PROFILE._replace(flags=BATTERY | BLE_DFU)
+MainWindow.update_bootloader_action(menu, "BLE")
+action.setVisible.assert_called_with(False)
+keyboard.akt_profile = None
+MainWindow.update_bootloader_action(menu, "")
+action.setVisible.assert_called_with(True)
+action.setEnabled.assert_called_with(True)
+
+# A USB-only DFU build keeps Vial on BLE but never offers a Bluetooth upload.
+flags = USB_DFU | BATTERY
+keyboard.akt_profile = parse_profile(identity(flags=flags), definition(flags=flags))
+page.rebuild(device)
+page.refresh()
+assert page.usb.isEnabled() and page.ble.parentWidget().isHidden()
+assert page.checks[2].isHidden() and page.checks[3].isHidden()
+assert page.detail_labels[3].text() == "Connection" and page.details[4].isHidden()
+keyboard.typing = keyboard.config = 1
+keyboard.state = State.UNAVAILABLE
+page.refresh()
+assert not page.ble.isEnabled() and not page.usb.isEnabled()
+assert page.checks[-1].passed is False
+keyboard.typing = 0
+page.refresh()
+assert not page.checks[2].isHidden() and page.checks[2].passed is False
+keyboard.akt_profile = PROFILE
+keyboard.typing = keyboard.config = 0
+keyboard.state = State.READY
+page.rebuild(device)
+page.refresh()
 
 # Read back the device after a Security menu operation, including cancellation.
 window = SimpleNamespace(autorefresh=SimpleNamespace(current_device=device), minimi_upgrade=page)
@@ -266,6 +301,8 @@ class DfuKeyboard(Keyboard):
     remaining = 0
 
     def usb_send(self, dev, request, retries=1):
+        if request[0] == 0xfe:
+            return super().usb_send(dev, request, retries)
         assert request[:5] == b"\x08AKT\x01"
         op, data = request[5], request[8:]
         reply = bytearray(32)
@@ -313,7 +350,8 @@ class DfuKeyboard(Keyboard):
             if not self.receipt:
                 assert self.grant and data[8:] == self.token
             self.grant = False
-            self.state = State.READY if op == 12 else State.BUSY
+            enabled = self.akt_profile.flags & (BLE_DFU if self.config else USB_DFU)
+            self.state = (State.READY if enabled else State.UNAVAILABLE) if op == 12 else State.BUSY
             return reply
         else:
             assert op in (7, 9)
@@ -411,6 +449,39 @@ with patch.object(firmware, "WEB", True), patch.object(firmware, "vialglue", cre
             page.finish_decision(page.dialog.token, 1)
             assert kb.trials == 1 and kb.state == State.BUSY
             page.deactivate()
+
+# A trial can disable its original upload channel, or both. Vial lock stays independent.
+for flags, channel in ((TRIAL_MANAGEMENT, 0), (TRIAL_MANAGEMENT, 1),
+                       (TRIAL_MANAGEMENT | USB_DFU, 1), (TRIAL_MANAGEMENT | BATTERY | BLE_DFU, 0)):
+    kb = device.keyboard = DfuKeyboard()
+    kb.config = kb.typing = channel
+    kb.akt_profile = PROFILE._replace(flags=flags)
+    kb.state = State.UNAVAILABLE
+    page.rebuild(device)
+    assert page.valid() == (flags != TRIAL_MANAGEMENT)
+    assert page.lock_device(device)
+    kb.state, kb.receipt = State.TRIAL_NO_POWER, True
+    page.rebuild(device)
+    assert page.valid()
+    page.read_state()
+    assert not page.ble.isEnabled() and not page.usb.isEnabled()
+    if channel:
+        assert "USB power" in page.ble_info.text() and not page.checks[3].passed
+    kb.state = State.TESTING
+    page.rebuild(device)
+    state = page.read_state()
+    assert page.ble.isEnabled() == bool(channel) and page.usb.isEnabled() != bool(channel)
+    assert (page.usb if channel else page.ble).parentWidget().isHidden()
+    page.finish_trial(state, False)
+    assert kb.state == State.UNAVAILABLE and "confirmed" in page.status.text()
+    assert not kb.prepares and not page.ble.isEnabled() and not page.usb.isEnabled()
+    page.rebuild(device)
+    assert page.valid() == (flags != TRIAL_MANAGEMENT)
+    kb.state = State.TESTING
+    page.rebuild(device)
+    page.finish_trial(page.read_state(), True)
+    assert kb.state == State.BUSY and not kb.prepares
+    page.deactivate()
 
 # Native dialogs still enforce the exact statement and cancel the countdown.
 kb = device.keyboard = DfuKeyboard()

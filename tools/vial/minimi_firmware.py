@@ -12,7 +12,9 @@ from PyQt5.QtWidgets import (
 )
 from editor.minimi_panel import MiniMiPanel, note
 from editor.minimi_protocol import (
-    firmware_identity, UNLOCK_BLOCKED, FirmwareStatus as State,
+    BATTERY, BLE_DFU, CHANNEL_SEPARATION, DFU, TRIAL_MANAGEMENT, UPLOADS, USB_DFU,
+    supports_akt, firmware_identity,
+    UNLOCK_BLOCKED, FirmwareStatus as State,
     UnsupportedFirmware, lock_and_verify, valid_unlock_progress,
 )
 
@@ -380,7 +382,7 @@ def transport_check(state, browser_supported):
     """Report only what is known about the selected Vial transport."""
     if not state:
         return None, "Refresh to check the USB or Bluetooth connection."
-    if state.state in (State.TESTING, State.TRIAL_NO_POWER):
+    if state.trial:
         return None, "The transfer is complete. Trial confirmation requires no further upload."
 
     usb = state.config == 0
@@ -559,6 +561,13 @@ class ChecklistTip(QLabel):
 
 
 class FirmwareUpgrade(MiniMiPanel):
+    capability = DFU
+    trial_only = False
+
+    def valid(self):
+        return (supports_akt(self.device, UPLOADS) or
+                (self.trial_only and supports_akt(self.device, TRIAL_MANAGEMENT)))
+
     def __init__(self):
         super().__init__()
         self.busy = False
@@ -579,9 +588,10 @@ class FirmwareUpgrade(MiniMiPanel):
         grid = QGridLayout(device)
         grid.setHorizontalSpacing(16)
         grid.setColumnStretch(1, 1)
-        self.details = []
+        self.details, self.detail_labels = [], []
         for row, title in enumerate(("Model", "Bootloader", "Firmware", "Typing", "Vial")):
-            grid.addWidget(QLabel(title), row, 0)
+            self.detail_labels.append(QLabel(title))
+            grid.addWidget(self.detail_labels[-1], row, 0)
             value = note("")
             grid.addWidget(value, row, 1)
             self.details.append(value)
@@ -652,6 +662,15 @@ class FirmwareUpgrade(MiniMiPanel):
 
     def rebuild(self, device):
         super().rebuild(device)
+        # A new image can remove both upload transports. Probe only such images
+        # on connect so a pending trial is still accessible without a receipt.
+        self.trial_only = supports_akt(device, TRIAL_MANAGEMENT) and not supports_akt(device, UPLOADS)
+        if self.trial_only:
+            try:
+                self.trial_only = State(self.query("Firmware")).trial
+            except (OSError, RuntimeError, ValueError):
+                pass  # Keep Refresh available after a transient read failure.
+        self.check_tip.hide()
         self.completed_window = None
         if self.dialog:
             dialog, self.dialog = self.dialog, None
@@ -679,7 +698,7 @@ class FirmwareUpgrade(MiniMiPanel):
         if not WEB:
             return
         stage = "idle"
-        if state and state.typing == state.config:
+        if state and state.typing == state.config and self.supports_channel(state.config):
             stage = {State.RECEIVING: "upload_select", State.RECEIVED: "uploaded"}.get(state.state, "idle")
         if stage != "idle" or self.prompt_stage != "idle":
             vialglue.dfu_prompt(stage, 0 if stage == "idle" else state.seconds)
@@ -700,17 +719,30 @@ class FirmwareUpgrade(MiniMiPanel):
         self.ble_info.clear()
         self.status.setText(str(message))
 
+    def supports_channel(self, channel, state=None):
+        if state and state.trial:
+            return bool(channel) == bool(state.config) and supports_akt(self.device, TRIAL_MANAGEMENT)
+        return supports_akt(self.device, BLE_DFU if channel else USB_DFU)
+
     def show_device(self, state, transport, *, unsupported=False):
         supported = self.valid()
-        values = ("MiniMi++" if supported else "—", state.bootloader if state else "—",
+        values = (self.device.keyboard.akt_profile.model if supported else "—", state.bootloader if state else "—",
                   self.version or "—", CHANNELS[state.typing] if state else "—",
                   CHANNELS[state.config] if state else "—")
         for field, value in zip(self.details, values):
             field.setText(value)
 
-        testing = state is not None and state.state in (State.TESTING, State.TRIAL_NO_POWER)
-        connection = "USB or Bluetooth"
-        if state:
+        testing = state is not None and state.trial
+        usb, ble = self.supports_channel(0, state), self.supports_channel(1, state)
+        self.usb.parentWidget().setVisible(usb)
+        self.ble.parentWidget().setVisible(ble)
+        # Always expose a real mismatch, even on a device that normally follows typing.
+        separate = supports_akt(self.device, CHANNEL_SEPARATION) or bool(state and state.typing != state.config)
+        self.detail_labels[3].setText("Typing" if separate else "Connection")
+        self.detail_labels[4].setVisible(separate)
+        self.details[4].setVisible(separate)
+        connection = "USB or Bluetooth" if usb and ble else "USB" if usb else "Bluetooth"
+        if state and self.supports_channel(state.config, state):
             connection = "Bluetooth" if state.config else "USB"
         self.connection_hint.setText(
             f"Keep the {connection} connection to this computer active for the entire update.")
@@ -722,19 +754,23 @@ class FirmwareUpgrade(MiniMiPanel):
             hint = "Start DFU and follow the authorization prompt."
         self.security_hint.setText(hint)
         power_ok = state and (state.config == 0 or state.ble_power_ready)
-        power_tip = "BLE DFU requires at least 50% battery or external power."
+        external_only = testing and not supports_akt(self.device, BATTERY)
+        power_tip = ("Connect USB power to finish the trial." if external_only else
+                     "BLE DFU requires at least 50% battery or external power.")
         checks = (
             ("Supported device", supported, ""),
             ("Supported firmware protocol", True if state else (False if unsupported else None), ""),
             ("Typing and Vial channels match", state and state.typing == state.config,
              "Connect Vial to the same USB or Bluetooth channel used for typing."),
-            ("Enough battery level", power_ok, power_tip),
+            ("External power connected" if external_only else "Enough battery level", power_ok, power_tip),
             ("Trial confirmation", None, hint) if testing else ("DFU authorized", state and state.unlocked, hint),
             ("DFU transport ready", *transport),
         )
-        for field, icon, (label, passed, tip) in zip(self.checks, self.check_info, checks):
+        visible = (True, True, separate, ble, True, True)
+        for field, icon, show, (label, passed, tip) in zip(self.checks, self.check_info, visible, checks):
+            field.setVisible(show)
             field.set_result(label, passed)
-            icon.setVisible(bool(tip))
+            icon.setVisible(show and bool(tip))
             icon.setAccessibleName(f"About {label}")
             icon.setToolTip(tip)
 
@@ -756,20 +792,25 @@ class FirmwareUpgrade(MiniMiPanel):
             raise UnsupportedFirmware("The keyboard did not report an update target.")
         self.status.setText("Uploading firmware" if state.transferring else DFU_STAGES.get(state.state, ""))
         browser_supported = not WEB or self.device.desc.get("web_bluetooth", False)
-        self.usb.setEnabled(state.usb and WEB)
+        self.usb.setEnabled(self.supports_channel(0, state) and state.usb and (WEB or state.trial))
         final_step = state.state in (State.RECEIVED, State.TESTING)
-        self.ble.setEnabled(state.ble and (final_step or (browser_supported and (WEB or state.state == State.READY))))
+        self.ble.setEnabled(self.supports_channel(1, state) and state.ble and
+                            (final_step or (browser_supported and (WEB or state.state == State.READY))))
         label = "Waiting for power…" if state.state == State.TRIAL_NO_POWER else None
         if state.state in (State.RECEIVING, State.RECEIVED, State.TESTING):
             label = "Uploading…" if state.transferring else "Continue DFU…"
         transport = transport_check(state, browser_supported)
         guidance = signed_guidance(state, transport)
+        if state.state == State.TRIAL_NO_POWER and not supports_akt(self.device, BATTERY):
+            guidance = "Connect USB power and refresh to finish the trial."
         self.ble.setText(label if state.config and label else "Start BLE DFU")
         self.usb.setText(label if not state.config and label else "Start USB DFU")
         usb = guidance if not state.config else "Switch both typing and Vial to USB to upload a signed image."
         if not state.config:
             guidance = "Switch both typing and Vial to the same paired Bluetooth channel."
         self.usb_info.setText(usb)
+        if not self.supports_channel(state.config, state):
+            transport = False, usb if state.config else guidance
         self.ble_info.setText(guidance)
         if self.confirmed_version == self.version and state.state not in DFU_STAGES:
             self.status.setText(f"Firmware {self.version} confirmed. You can now restart the keyboard.")
@@ -778,7 +819,8 @@ class FirmwareUpgrade(MiniMiPanel):
         self.displayed = state
         # Standby reads count as BLE activity. Poll only during a live update.
         # An idle keyboard may need one extra read after it schedules an ADC sample.
-        retry = state.ble_power_ready is False and not self.power_retry
+        retry = (self.supports_channel(1, state) and supports_akt(self.device, BATTERY)
+                 and state.ble_power_ready is False and not self.power_retry)
         self.power_retry = retry
         if retry or state.state in (State.RECEIVING, State.RECEIVED, State.TESTING):
             if not self.timer.isActive():
@@ -792,7 +834,9 @@ class FirmwareUpgrade(MiniMiPanel):
             self.refresh()
 
     def lock_device(self, device):
-        if device is not self.device or not self.valid():
+        # A cancelled Vial challenge also needs a verified lock on AKT keyboards
+        # that do not offer firmware upgrades.
+        if device is not self.device or not supports_akt(device):
             return False
         keyboard = device.keyboard
         try:
@@ -954,8 +998,10 @@ class FirmwareUpgrade(MiniMiPanel):
             self.disable("Rollback requested. Reconnect after the keyboard restarts to verify the firmware.")
             return
         confirmed = self.read_state()
-        if (confirmed.state not in
-                (State.READY, State.NO_PEER, State.NO_POWER, State.SMALL_MTU, State.NO_SERVICE)):
+        # A confirmed image with uploads disabled has no ready upload transport.
+        disabled = confirmed.state == State.UNAVAILABLE and not self.supports_channel(confirmed.config)
+        if not disabled and confirmed.state not in (
+                State.READY, State.NO_PEER, State.NO_POWER, State.SMALL_MTU, State.NO_SERVICE):
             raise ValueError("Could not verify confirmation. Refresh before restarting.")
         self.confirmed_version = self.version
         self.status.setText(f"Firmware {self.version} confirmed. You can now restart the keyboard.")
@@ -1021,7 +1067,7 @@ class FirmwareUpgrade(MiniMiPanel):
         dialog.present()
 
     def perform(self, usb):
-        if self.busy or self.dialog or not self.valid():
+        if self.busy or self.dialog or not self.supports_channel(0 if usb else 1, self.displayed):
             return
         self.busy = True
         device, displayed = self.device, self.displayed

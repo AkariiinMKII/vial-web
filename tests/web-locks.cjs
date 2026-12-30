@@ -164,7 +164,7 @@ async function test() {
     assert.equal(held.size, 0);
     assert.equal(failed.get("startup_btn").disabled, false);
 
-    // The initial VID/PID reservation must not outlive a nonmatching UID.
+    // The initial VID/PID reservation must not outlive a standard Vial reply.
     const sharedIds = tab(), verified = tab();
     const ordinary = sharedIds.connect();
     await tick();
@@ -183,13 +183,13 @@ async function test() {
     assert.equal(held.size, 0);
 
     // Reconnect only a single, already granted Vial collection after a trial.
-    const resumed = tab();
+    const resumed = tab(0xa546);
     resumed.Date = Date;
     resumed.device.collections = [{usagePage: 0xff60, usage: 0x61}];
     resumed.navigator.hid.requestDevice = () => { throw Error("must not request access"); };
     resumed.navigator.hid.getDevices = async () => [resumed.device];
     resumed.MiniMiDfu.matchesTrial = async (d, id) => d === resumed.device && id === "trial";
-    const resume = id => resumed.reconnectTrial({id, started: Date.now() - 4000});
+    const resume = id => resumed.reconnectTrial({id, vendorId: resumed.device.vendorId, productId: resumed.device.productId, started: Date.now() - 4000});
     await resume("wrong");
     assert.equal(resumed.device.opened, false);
     assert.match(resumed.get("connection_error").textContent, /verify/);
@@ -213,7 +213,7 @@ async function test() {
         late.Date.now = () => late.MiniMiDfu.reconnectMs;
         return [late.device];
     };
-    await late.reconnectTrial({id: "trial", started: 0});
+    await late.reconnectTrial({id: "trial", vendorId: 0xa1ca, productId: 0x323e, started: 0});
     assert.equal(late.device.opens, 0);
     assert.equal(late.get("startup").className, "");
     assert.equal(late.get("startup_btn").value, "Start Vial");
@@ -223,7 +223,7 @@ async function test() {
     missing.Date = {now: () => elapsed};
     missing.setTimeout = (fn, ms) => { elapsed += ms; fn(); };
     missing.navigator.hid.getDevices = async () => { attempts++; return []; };
-    await missing.reconnectTrial({id: "trial", started: 0});
+    await missing.reconnectTrial({id: "trial", vendorId: 0xa1ca, productId: 0x323e, started: 0});
     assert.equal(elapsed, 60000);
     assert.equal(attempts, 57);
     assert.equal(missing.get("startup_btn").value, "Start Vial");

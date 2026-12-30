@@ -7,7 +7,8 @@ from PyQt5.QtWidgets import QApplication, QWidget
 from editor.layout_editor import LayoutEditor
 from editor.minimi_custom import MiniMi
 from editor.minimi_keymap import MiniMiKeymap, decode_binding, output_label
-from editor.minimi_protocol import MINIMI_VIAL_UID, ALT_GUI, decode_mapping, swap_usages
+from akt_fixture import PROFILE, UID
+from editor.minimi_protocol import ALT_GUI, POWER, SWAP, decode_mapping, swap_usages
 from keycodes.keycodes import KEYCODES_MODIFIERS, Keycode, recreate_keyboard_keycodes
 from kle_serial import Key
 from tabbed_keycodes import TabbedKeycodes
@@ -29,7 +30,7 @@ for i in range(len(codes)):
 
 device = VialKeyboard({"vendor_id": 0xa1ca, "product_id": 0x323e})
 keyboard = device.keyboard = SimpleNamespace(
-    keyboard_id=MINIMI_VIAL_UID, keys=keys, encoders=[], layers=4, macro_count=0,
+    keyboard_id=UID, akt_profile=PROFILE, keys=keys, encoders=[], layers=4, macro_count=0,
     tap_dance_count=0, custom_keycodes=None, midi=None, supported_features=[],
     vial_protocol=6, set_layout_options=lambda opts: None,
     layout={(layer, 0, i): code if layer == 0 else "KC_A"
@@ -87,6 +88,8 @@ editor = MiniMiKeymap(LayoutEditor())
 editor.bind_status(custom)
 TabbedKeycodes.set_tray(editor.tabbed_keycodes)
 window.setLayout(editor)
+with patch.object(custom, "exchange"):
+    custom.rebuild(device)
 editor.rebuild(device)
 window.show()
 app.processEvents()
@@ -199,12 +202,26 @@ for pin in range(5):
             data = bytes((9, 6, (pin << 5) | (host << 2) | channel))
             assert decode_mapping(data) == (channel, host, pin, 9, 15)
 
-device.desc["product_id"] = 0xFFFF
+# Keymap indicators follow SWAP even if there is no Custom preview or OS detection.
+keyboard.akt_profile = PROFILE._replace(flags=SWAP)
+with patch.object(custom, "exchange") as read:
+    custom.rebuild(device)
+    read.assert_called_once_with("Status")
+editor.rebuild(device)
+show(3)
+assert editor.indicator.isVisible() and editor.mapping and not custom.valid()
+assert custom.status_panel.isHidden() and not custom.toggle_swap.isEnabled()
+keyboard.akt_profile = PROFILE._replace(flags=POWER)
+editor.rebuild(device)
+assert not editor.indicator.isVisible() and not editor.mapping
+assert not any(getattr(key, "output_label", None) for key in editor.container.widgets)
+
+keyboard.akt_profile = None
 editor.rebuild(device)
 assert decode_binding.cache_info().currsize == 0
 assert not editor.indicator.isVisible()
 assert not any(hasattr(key, "output_label") for key in editor.container.widgets)
-device.desc["product_id"] = 0x323E
+keyboard.akt_profile = PROFILE
 keyboard.keyboard_id = 1
 editor.rebuild(device)
 assert not editor.indicator.isVisible()

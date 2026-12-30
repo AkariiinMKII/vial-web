@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
-// MiniMi++ only. USB HID and Web Bluetooth carry the same SMP upload.
+// AKT v1. USB HID and Web Bluetooth carry the same SMP upload.
 const MiniMiDfu = (() => {
+    const TRIAL_MANAGEMENT = 1 << 26, BLE_DFU = 1 << 25, BATTERY = 1 << 3;
     const SERVICE = "8d53dc1d-1db7-4cd3-868b-8a527460aa84";
     const SMP = "da2e7828-fbce-4e01-ae9e-261174997c48";
     const WINDOW = "64ea228d-44e9-403e-a4c1-971075141c3e";
@@ -15,7 +16,7 @@ const MiniMiDfu = (() => {
     }
     const text = new TextEncoder();
     const AKT_HEADER = [0x08, ...text.encode("AKT"), 1];
-    const DFU_TESTING = 4;
+    const DFU_TESTING = 4, DFU_TRIAL_NO_POWER = 11;
 
     function isAktReport(data) {
         return data.length === 32 && AKT_HEADER.every((value, index) => data[index] === value);
@@ -277,11 +278,11 @@ const MiniMiDfu = (() => {
 
     // Only an acknowledged trial request may arm one automatic reconnect.
     const restartKey = "minimi.dfu.restart";
-    function rememberRestart() {
+    function rememberRestart({vendorId, productId}) {
         try {
             const receipt = JSON.parse(sessionStorage.getItem(receiptKey));
             if (!receipt?.id) return;
-            sessionStorage.setItem(restartKey, JSON.stringify({id: receipt.id, started: Date.now()}));
+            sessionStorage.setItem(restartKey, JSON.stringify({id: receipt.id, vendorId, productId, started: Date.now()}));
         } catch { /* Reconnect manually if storage is unavailable. */ }
     }
 
@@ -290,7 +291,8 @@ const MiniMiDfu = (() => {
             const saved = JSON.parse(sessionStorage.getItem(restartKey));
             sessionStorage.removeItem(restartKey);
             const age = Date.now() - saved?.started;
-            if (typeof saved?.id === "string" && saved.id && age >= 0 && age < reconnectMs) return saved;
+            if (typeof saved?.id === "string" && saved.id && age >= 0 && age < reconnectMs &&
+                    Number.isInteger(saved.vendorId) && Number.isInteger(saved.productId)) return saved;
         } catch { /* Ignore stale or unreadable state. */ }
         return null;
     }
@@ -300,7 +302,9 @@ const MiniMiDfu = (() => {
     function matchesTrial(device, expected) {
         return new Promise(resolve => {
             const report = new Uint8Array(32);
-            report.set([...AKT_HEADER, 7, 0, 255]);
+            // Verify the Vial extension before issuing any AKT command on a new link.
+            let identifying = true;
+            report.set([0xfe, 0]);
             const finish = ok => {
                 clearTimeout(timer);
                 device.removeEventListener("inputreport", received);
@@ -309,8 +313,19 @@ const MiniMiDfu = (() => {
             function received({data}) {
                 if (data.byteLength !== 32) return;
                 const bytes = new Uint8Array(data.buffer, data.byteOffset, data.byteLength);
+                if (identifying) {
+                    const flags = data.getUint32(20, true);
+                    if (!AKT_HEADER.slice(1).every((v, i) => bytes[16 + i] === v) ||
+                        !(flags & TRIAL_MANAGEMENT) || ((flags & BLE_DFU) && !(flags & BATTERY)) ||
+                        !bytes.subarray(4, 12).some(Boolean)) return finish(false);
+                    identifying = false;
+                    report.set([...AKT_HEADER, 7, 0, 255]);
+                    device.sendReport(0, report).catch(() => finish(false));
+                    return;
+                }
                 if (!report.subarray(0, 7).every((v, i) => bytes[i] === v)) return;
-                finish(bytes[7] === 0 && bytes[10] === DFU_TESTING && bytes.slice(24).join("-") === expected);
+                const trial = bytes[10] === DFU_TESTING || bytes[10] === DFU_TRIAL_NO_POWER;
+                finish(bytes[7] === 0 && trial && bytes.slice(24).join("-") === expected);
             }
             const timer = setTimeout(() => finish(false), 1500);
             device.addEventListener("inputreport", received);
@@ -728,8 +743,8 @@ const MiniMiDfu = (() => {
                     // requestDevice needs a direct user gesture on the browser main thread.
                     const [device] = await Promise.all([navigator.bluetooth.requestDevice({
                         // A paired HID entry alone may have no usable GATT connection.
-                        // Only list MiniMi++ devices advertising the SMP service.
-                        filters: [{namePrefix: "MiniMi++", services: [SERVICE]}]
+                        // Check the HID window ID over GATT before writing the first chunk.
+                        filters: [{services: [SERVICE]}]
                     }), started]);
                     controller.signal.throwIfAborted();
                     stage = "connect";

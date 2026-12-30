@@ -5,7 +5,7 @@ from PyQt5.QtWidgets import (
     QSlider, QWidget,
 )
 from editor.basic_editor import BasicEditor
-from editor.minimi_protocol import MiniMiProtocol, is_minimi
+from editor.minimi_protocol import CUSTOM, MiniMiProtocol, supports_akt
 
 PANEL_WIDTH = 740
 
@@ -82,10 +82,12 @@ class MiniMiPanel(BasicEditor):
         self.addWidget(footer)
         return actions
 
+    capability = CUSTOM
+
     def valid(self):
-        return is_minimi(self.device)
+        return supports_akt(self.device, self.capability)
 
     def request(self, action, payload=b""):
         if not self.valid():
-            raise ValueError("Select a verified MiniMi++ keyboard.")
+            raise ValueError("This keyboard does not support the requested AKT feature.")
         return self.protocol.request(self.device.keyboard, action, payload)
