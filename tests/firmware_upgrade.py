@@ -85,7 +85,7 @@ def marks():
     return "".join(firmware.CHECK_MARKS[field.passed] for field in page.checks if not field.isHidden())
 
 
-assert marks() == "✓✓✓✓×✓"
+assert marks() == "✓✓✓✓✓"
 assert [field.text() for field in page.details] == ["MiniMi++", "MCUboot 2.0.0-rc1", "0.1.0+42", "USB", "USB"]
 assert page.target == bytes(range(16)).hex()
 page.refresh()
@@ -127,18 +127,18 @@ page.refresh()
 # Read back the device after a Security menu operation, including cancellation.
 window = SimpleNamespace(autorefresh=SimpleNamespace(current_device=device), minimi_upgrade=page)
 assert page.ble.parentWidget().title() == "BLE DFU"
-assert page.checks[-2].text().endswith("DFU authorized")
+assert page.checks[-2].isHidden() and page.check_info[-2].isHidden()
 assert page.checks[-1].text().endswith("DFU transport ready")
 with patch.object(keyboard, "usb_send", wraps=keyboard.usb_send) as send:
     with patch.object(Unlocker, "unlock", return_value=False):
         MainWindow.unlock_keyboard(window)
-    assert marks()[-2:] == "×✓" and send.call_count == 1
+    assert not page.displayed.unlocked and marks() == "✓✓✓✓✓" and send.call_count == 1
     with patch.object(Unlocker, "unlock", side_effect=lambda kb: setattr(kb, "unlocked", True) or True):
         MainWindow.unlock_keyboard(window)
-    assert marks()[-2:] == "×✓" and send.call_count == 2
+    assert not page.displayed.unlocked and marks() == "✓✓✓✓✓" and send.call_count == 2
     assert keyboard.unlocked and not page.displayed.unlocked
     MainWindow.lock_keyboard(window)
-    assert marks()[-2:] == "×✓" and send.call_count == 5
+    assert not page.displayed.unlocked and marks() == "✓✓✓✓✓" and send.call_count == 5
     assert [c.args[1] for c in send.call_args_list[2:4]] == [b"\xfe\x08", b"\xfe\x05"]
     assert send.call_args_list[-1].args[1][5] == 7
     page.refresh_security(VialKeyboard(device.desc))
@@ -153,14 +153,14 @@ with patch.object(firmware, "QMessageBox") as warning, patch.object(keyboard, "l
     keyboard.unlocked = True
     MainWindow.lock_keyboard(window)
     warning.return_value.show.assert_called_once()
-    assert keyboard.unlocked and marks()[-2:] == "×✓"
+    assert keyboard.unlocked and not page.displayed.unlocked and marks() == "✓✓✓✓✓"
 MainWindow.lock_keyboard(window)
 
 # Delayed BLE notifications must not cause another write or authorize stale state.
 with patch.object(keyboard, "usb_send", side_effect=[RuntimeError("timeout"),
                   keyboard.usb_send(None, b"\x08AKT\x01\x07" + bytes([(page.protocol.sequence + 2) % 256]))]) as send:
     page.refresh()
-    assert send.call_count == 2 and marks() == "✓✓✓✓×✓"
+    assert send.call_count == 2 and marks() == "✓✓✓✓✓"
     assert send.call_args_list[0].args[1][6] != send.call_args_list[1].args[1][6]
 with patch.object(keyboard, "usb_send", side_effect=RuntimeError("timeout")) as send:
     try:
@@ -172,11 +172,11 @@ with patch.object(keyboard, "usb_send", side_effect=RuntimeError("timeout")) as 
     assert send.call_count == 3 and not page.timer.isActive()
     assert not page.ble.isEnabled() and not page.usb.isEnabled()
 page.refresh()
-assert marks() == "✓✓✓✓×✓"
+assert marks() == "✓✓✓✓✓"
 keyboard.bad_version = True
 page.rebuild(device)  # Reconnecting clears the cached image identity.
 page.refresh()
-assert marks() == "✓×————" and not page.usb.isEnabled() and not page.ble.isEnabled()
+assert marks() == "✓×———" and not page.usb.isEnabled() and not page.ble.isEnabled()
 # Each entire checklist label follows the theme without another device read.
 original_palette = app.palette()
 for palette in palettes.values():
@@ -197,7 +197,7 @@ app.processEvents()
 assert page.details[2].text() == "—" and not page.timer.isActive()
 keyboard.bad_version = False
 page.refresh()
-assert marks() == "✓✓✓✓×✓"
+assert marks() == "✓✓✓✓✓"
 
 
 info = page.details[0].parentWidget()
@@ -231,6 +231,9 @@ for width in (1280, 440, 360, 780):
     assert all(check.parentWidget() is checklist for check in page.checks)
     assert all(icon.isHidden() and not icon.toolTip() for icon in page.check_info[:2])
     for label, icon in zip(page.checks[2:], page.check_info[2:]):
+        if label.isHidden():
+            assert icon.isHidden()
+            continue
         assert icon.isVisible() and icon.toolTip()
         assert label.geometry().right() < icon.geometry().left()
         assert icon.geometry().right() < checklist.width()
@@ -251,7 +254,7 @@ for width in (1280, 440, 360, 780):
         app.sendEvent(icon, QEvent(QEvent.Leave))
         assert not page.check_tip.isVisible()
     assert page.check_info[3].toolTip() == "BLE DFU requires at least 50% battery or external power."
-    assert "Start DFU" in page.check_info[-2].toolTip()
+    assert "Start DFU" in page.security_hint.text()
 
 # A malformed state cannot enable either update path.
 for invalid in (State.TRIAL_NO_POWER + 1, 255):
@@ -472,6 +475,7 @@ for flags, channel in ((TRIAL_MANAGEMENT, 0), (TRIAL_MANAGEMENT, 1),
     state = page.read_state()
     assert page.ble.isEnabled() == bool(channel) and page.usb.isEnabled() != bool(channel)
     assert (page.usb if channel else page.ble).parentWidget().isHidden()
+    assert not page.checks[-2].isHidden() and page.checks[-2].text() == "Trial confirmation"
     page.finish_trial(state, False)
     assert kb.state == State.UNAVAILABLE and "confirmed" in page.status.text()
     assert not kb.prepares and not page.ble.isEnabled() and not page.usb.isEnabled()

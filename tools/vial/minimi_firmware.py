@@ -763,10 +763,10 @@ class FirmwareUpgrade(MiniMiPanel):
             ("Typing and Vial channels match", state and state.typing == state.config,
              "Connect Vial to the same USB or Bluetooth channel used for typing."),
             ("External power connected" if external_only else "Enough battery level", power_ok, power_tip),
-            ("Trial confirmation", None, hint) if testing else ("DFU authorized", state and state.unlocked, hint),
+            ("Trial confirmation", None, hint),
             ("DFU transport ready", *transport),
         )
-        visible = (True, True, separate, ble, True, True)
+        visible = (True, True, separate, ble, testing, True)
         for field, icon, show, (label, passed, tip) in zip(self.checks, self.check_info, visible, checks):
             field.setVisible(show)
             field.set_result(label, passed)
@@ -1060,7 +1060,7 @@ class FirmwareUpgrade(MiniMiPanel):
 
         dialog.finished.connect(finished)
         if WEB:
-            # Paint the updated checklist after unlock before the browser covers Qt.
+            # Paint the updated status before the browser covers Qt.
             self.paint_status()
             if self.dialog is not dialog:
                 return
