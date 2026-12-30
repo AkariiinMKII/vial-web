@@ -68,3 +68,7 @@ case "$1" in
         ;;
 esac
 LINUX
+
+if [[ ${1:-check} == build && ${GITHUB_ACTIONS:-} != true ]]; then
+    python3 tools/preview.py --archive-only
+fi

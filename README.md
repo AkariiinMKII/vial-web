@@ -59,12 +59,19 @@ a transfer. With the patched desktop Python tree on `PYTHONPATH`, run
 
 ## Docker development environment
 
-Run the commands from the Vial Web root. For local testing use
-`python3 tools/preview.py` after building. It serves a fresh verified copy of
-`src/build` on http://127.0.0.1:8000/ with caching disabled. Stop any old
-server first. Rebuild and restart the preview after changing the sources.
-The HTML records the source fingerprint and the asset names include a digest
-of the compiled resources. Packaging rejects stale or modified output.
+Run the commands from the Vial Web root. Local Docker builds save verified
+test packages in `build-test/web/<commit>-<content>/`. The two identifiers
+are the first 12 characters of the Git revision and the compiled asset digest.
+Different builds of the same commit can coexist. An identical build reuses
+its package after verification. Git ignores these archives.
+
+After building, run `python3 tools/preview.py` to serve the current package
+at http://127.0.0.1:8000/ with caching disabled. Stop the previous server
+first. Rebuild and restart after changing the sources. The preview checks
+`src/build` against the current sources and refuses modified packages.
+Use `python3 tools/preview.py --archive-only` to archive a native build
+without serving it. Run `shasum -a 256 -c SHA256SUMS` inside a package to
+verify its files. GitHub Actions packages `src/build` directly into `release/`.
 
 Use Docker Desktop with Linux containers. The pinned Emscripten 3.1.10 image
 is AMD64 only. The helper explicitly uses `linux/amd64` even on Apple Silicon.

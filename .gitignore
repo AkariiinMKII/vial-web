@@ -8,5 +8,8 @@ via-keymap-precompiled
 __pycache__/
 
 .DS_Store
+
+# Local test archives and deployment output
+/build-test/
 /release/
 /.vercel/

@@ -47,3 +47,48 @@ with TemporaryDirectory() as temp:
         (root / f"main-{updated}.wasm").write_bytes(b"other")
         rejected(root)
 print("Web source, compiled resources and stale-site checks PASS")
+
+
+def check_archive(root):
+    import preview
+
+    def publish(script):
+        with TemporaryDirectory(dir=root) as temp:
+            site = Path(temp) / "site"
+            (site / "static").mkdir(parents=True)
+            (site / "config.json").write_text("{}")
+            generate(site / "static", "fixed", script)
+            return preview.publish(site, root, "abcdef0123456789")
+
+    def reject_changes():
+        try:
+            publish("first")
+        except SystemExit as error:
+            assert "Test package has changed" in str(error)
+        else:
+            raise AssertionError("modified archive accepted")
+
+    original = publish("first")
+    assert original.name.startswith("abcdef012345-")
+    manifest = original / "SHA256SUMS"
+    assert len(manifest.read_text().splitlines()) == 8
+    (original / "static/.DS_Store").touch()
+    assert publish("first") == original
+    assert publish("second") != original
+    extra = original / "static/unexpected.txt"
+    extra.touch()
+    reject_changes()
+    extra.unlink()
+    icon = original / "static/icon.png"
+    icon.write_bytes(b"changed")
+    reject_changes()
+    assert icon.read_bytes() == b"changed"
+    icon.unlink()
+    icon.symlink_to(original / "config.json")
+    reject_changes()
+    assert len(list(root.iterdir())) == 2
+
+
+with TemporaryDirectory() as temp, patch.object(web, "inputs", return_value="fixed"):
+    check_archive(Path(temp))
+print("Versioned preview packages, reuse and tamper checks PASS")
