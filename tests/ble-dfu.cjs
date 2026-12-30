@@ -12,6 +12,7 @@ async function decisions(firmware, target) {
     let focused;
     const field = name => {
         if (!fields.has(name)) fields.set(name, {
+            removeAttribute(attribute) { delete this[attribute]; },
             focus() { focused = name; },
             append(space, counter) { this.counter = counter; }
         });
@@ -106,6 +107,20 @@ async function decisions(firmware, target) {
         unlockProgress(1, 1);
         unlockProgress(null);
         assert(!hold.open && !finish && !frame);
+        const image = field(".unlock-layout"), keys = field(".unlock-keys");
+        assert(!keys.hidden && image.hidden && !image.src);
+        prompt({stage: "unlock", seconds: 0, reference: "aW1hZ2U="});
+        assert(keys.hidden && !image.hidden && image.src === "data:image/png;base64,aW1hZ2U=");
+        assert.equal(help.textContent, "Press and hold the highlighted keys.");
+        unlockProgress(50, 2);
+        assert.match(help.textContent, /Release all keys/);
+        unlockProgress(50);
+        assert.equal(help.textContent, "Press and hold the highlighted keys.");
+        unlockProgress(null);
+        prompt({stage, seconds: stage === "unlock" ? 0 : 5});
+        assert(!keys.hidden && image.hidden && !image.src);
+        assert.equal(help.textContent, instructions);
+        unlockProgress(null);
         delete context.setTimeout;
         delete context.clearTimeout;
         delete context.requestAnimationFrame;

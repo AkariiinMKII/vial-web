@@ -480,7 +480,9 @@ const MiniMiDfu = (() => {
         const help = dialog.querySelector("#hold_help");
         const instructions = releaseRequired
             ? "Release all keys before trying again."
-            : "Press and hold both blue keys beside the space bar.";
+            : dialog.querySelector(".unlock-keys").hidden
+                ? "Press and hold the highlighted keys."
+                : "Press and hold both blue keys beside the space bar.";
         if (help.textContent !== instructions) help.textContent = instructions;
         const target = releaseRequired ? 0 : progress.max - remaining;
         const from = progress.value;
@@ -513,7 +515,7 @@ const MiniMiDfu = (() => {
         row.lastElementChild.textContent = detail;
     }
 
-    function prompt({stage, seconds}) {
+    function prompt({stage, seconds, reference}) {
         const hold = document.getElementById("dfu_hold");
         const upload = document.getElementById("ble_dfu");
         const changed = phase !== stage || releaseTimer !== undefined;
@@ -557,6 +559,12 @@ const MiniMiDfu = (() => {
             return;
         }
         if (!changed || !Object.hasOwn(titles, stage)) return;
+        const layout = hold.querySelector(".unlock-layout");
+        const fullLayout = stage === "unlock" && !!reference;
+        hold.querySelector(".unlock-keys").hidden = fullLayout;
+        layout.hidden = !fullLayout;
+        if (fullLayout) layout.src = "data:image/png;base64," + reference;
+        else layout.removeAttribute("src");
         hold.querySelector("h3").textContent = titles[stage];
         hold.querySelector("small").textContent = stage === "dfu_unlock"
             ? "This authorizes only this update. Vial security settings stay unchanged."

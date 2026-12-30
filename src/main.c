@@ -125,12 +125,14 @@ static PyObject * vialglue_unlock_cancelled(PyObject *self, PyObject *args) {
 static PyObject * vialglue_dfu_prompt(PyObject *self, PyObject *args) {
     const char *stage;
     int seconds;
-    if (!PyArg_ParseTuple(args, "si", &stage, &seconds))
+    const char *reference = NULL;
+    if (!PyArg_ParseTuple(args, "si|z", &stage, &seconds, &reference))
         return NULL;
     if (!strcmp(stage, "unlock") || !strcmp(stage, "dfu_unlock")) atomic_store(&cancel_unlock, 0);
     EM_ASM({
-        postMessage({cmd: "dfu_prompt", stage: UTF8ToString($0), seconds: $1});
-    }, stage, seconds);
+        postMessage({cmd: "dfu_prompt", stage: UTF8ToString($0), seconds: $1,
+                     reference: $2 ? UTF8ToString($2) : null});
+    }, stage, seconds, reference);
     Py_RETURN_NONE;
 }
 

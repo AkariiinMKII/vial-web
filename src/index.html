@@ -258,6 +258,13 @@ body {
 }
 .dfu-dialog time:empty { display: none; }
 .dfu-dialog progress { width: 100%; }
+#dfu_hold:has(.unlock-layout:not([hidden])) { width: min(760px, calc(100vw - 32px)); }
+#dfu_hold .unlock-layout {
+    align-self: center;
+    max-width: 100%;
+    max-height: 45dvh;
+    object-fit: contain;
+}
 #dfu_hold kbd {
     text-align: center;
     background: #50565d;
@@ -420,6 +427,7 @@ body {
     <div class="unlock-keys" role="img" aria-label="The two highlighted keys flank the spacebar.">
         <kbd></kbd><kbd class="spacebar"></kbd><kbd></kbd>
     </div>
+    <img class="unlock-layout" alt="Keyboard layout with the unlock keys highlighted" hidden>
     <p id="hold_help"></p>
     <small></small>
     <div id="unlock_action" role="status"></div>
