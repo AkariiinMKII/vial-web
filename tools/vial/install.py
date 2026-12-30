@@ -30,9 +30,6 @@ if "add_akatech_about(self)" not in text:
     text = text.replace(anchor, anchor + """
         from editor.minimi import add_akatech_about
         add_akatech_about(self)""")
-# The desktop launcher reuses its patched checkout on every start.
-text = text.replace('(self.minimi, "Custom"), (self.mod_combos, "Mod Combos"),',
-                    '(self.mod_combos, "Mod Combos"), (self.minimi, "Custom"),')
 # HIDAPI can still list the inactive USB interface and paired Bluetooth profiles.
 if not args.web and "MiniMi++ connection unavailable" not in text:
     anchor = "        except ProtocolError:"
@@ -111,7 +108,6 @@ if "self.minimi_upgrade.lock_device(" not in text:
             Unlocker.unlock(self.autorefresh.current_device.keyboard)"""
     if text.count(handler) != 1 or text.count(unlock) != 1:
         raise SystemExit("Unsupported Vial security handlers")
-    text = text.replace(handler + refresh, handler)
     text = text.replace(handler, """    def lock_keyboard(self):
         device = self.autorefresh.current_device
         if isinstance(device, VialKeyboard):
@@ -119,8 +115,7 @@ if "self.minimi_upgrade.lock_device(" not in text:
                 self.minimi_upgrade.lock_device(device)
             else:
                 device.keyboard.lock()""")
-    if unlock + refresh not in text:
-        text = text.replace(unlock, unlock + refresh)
+    text = text.replace(unlock, unlock + refresh)
 if "from editor.minimi_keymap import MiniMiKeymap" not in text:
     for before, after in [
         ("from editor.keymap_editor import KeymapEditor", "from editor.minimi_keymap import MiniMiKeymap as KeymapEditor"),
@@ -208,16 +203,10 @@ if args.web:
 # Restrict fallback discovery to the MiniMi++ vendor collection.
 util = root / "util.py"
 source = util.read_text()
-# Refresh the generated discovery hook on repeated desktop installs.
 marker = "def find_vial_devices("
 loop = "    for dev in hid.enumerate():"
 if source.count(marker) != 1 or source.count(loop) != 1:
     raise SystemExit("Unsupported Vial device discovery revision")
-if "def minimi_transport(" in source:
-    source = source[:source.index("def minimi_transport(")] + source[source.index(marker):]
-    start = source.index(loop) + len(loop)
-    end = source.index('        if dev["vendor_id"] == sideload_vid', start)
-    source = source[:start] + "\n" + source[end:]
 helper = """def minimi_transport(dev):
     from editor.minimi_protocol import is_minimi_candidate
     if not is_minimi_candidate(dev) or (dev.get("usage_page"), dev.get("usage")) != (0xFF60, 0x61):
@@ -226,8 +215,9 @@ helper = """def minimi_transport(dev):
 
 
 """
-source = source.replace(marker, helper + marker)
-source = source.replace(loop, loop + """
+if helper not in source:
+    source = source.replace(marker, helper + marker)
+    source = source.replace(loop, loop + """
         transport = minimi_transport(dev)
         if transport:
             dev = dict(dev, minimi_transport=transport)
