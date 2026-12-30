@@ -14,6 +14,13 @@ const MiniMiDfu = (() => {
         return preparingSlot ? 30000 : normalMs;
     }
     const text = new TextEncoder();
+    const AKT_HEADER = [0x08, ...text.encode("AKT"), 1];
+    const DFU_TESTING = 4;
+
+    function isAktReport(data) {
+        return data.length === 32 && AKT_HEADER.every((value, index) => data[index] === value);
+    }
+
     const OFF = text.encode("off");
     const LEN = text.encode("len");
     const DATA = text.encode("data");
@@ -155,14 +162,14 @@ const MiniMiDfu = (() => {
     async function beginUpload(send, windowId) {
         const request = new Uint8Array(32);
         const id = windowId.match(/../g).map(pair => parseInt(pair, 16));
-        request.set([8, 0, 77, 77, 1, 13, hidSequence++, 255, ...id]);
+        request.set([...AKT_HEADER, 13, hidSequence++, 255, ...id]);
         const reply = await send(request);
         requireValid(reply.length === 32 && reply[7] === 0 &&
             request.subarray(0, 7).every((b, i) => reply[i] === b),
             "Upload authorization expired. Check the keyboard and start again.");
     }
 
-    // MM 10 transports the same SMP packet through the existing 32-byte Vial HID endpoint.
+    // AKT 10 transports the same SMP packet through the existing 32-byte Vial HID endpoint.
     async function uploadUsb(send, windowId, bytes, progress, signal) {
         requireValid(/^[0-9a-f]{16}$/.test(windowId), "Invalid USB upload window.");
         const id = Uint8Array.from(windowId.match(/../g), pair => parseInt(pair, 16));
@@ -170,7 +177,7 @@ const MiniMiDfu = (() => {
         async function report(offset, fragment) {
             signal.throwIfAborted();
             const data = new Uint8Array(32);
-            data.set([8, 0, 77, 77, 1, 10, hidSequence++, 255, ...id, offset]);
+            data.set([...AKT_HEADER, 10, hidSequence++, 255, ...id, offset]);
             if (fragment) data.set(fragment, 17);
             const reply = await send(data);
             requireValid(reply.length === 32 && data.subarray(0, 7).every((b, i) => reply[i] === b),
@@ -293,7 +300,7 @@ const MiniMiDfu = (() => {
     function matchesTrial(device, expected) {
         return new Promise(resolve => {
             const report = new Uint8Array(32);
-            report.set([8, 0, 77, 77, 1, 7, 0, 255]);
+            report.set([...AKT_HEADER, 7, 0, 255]);
             const finish = ok => {
                 clearTimeout(timer);
                 device.removeEventListener("inputreport", received);
@@ -303,8 +310,7 @@ const MiniMiDfu = (() => {
                 if (data.byteLength !== 32) return;
                 const bytes = new Uint8Array(data.buffer, data.byteOffset, data.byteLength);
                 if (!report.subarray(0, 7).every((v, i) => bytes[i] === v)) return;
-                finish(bytes[7] === 0 && bytes[8] === 8 && bytes[9] === 2 &&
-                       bytes[12] === 5 && bytes.slice(24).join("-") === expected);
+                finish(bytes[7] === 0 && bytes[10] === DFU_TESTING && bytes.slice(24).join("-") === expected);
             }
             const timer = setTimeout(() => finish(false), 1500);
             device.addEventListener("inputreport", received);
@@ -760,7 +766,7 @@ const MiniMiDfu = (() => {
         dialog.showModal();
     }
 
-    return {prompt, unlockProgress, decision, closeDecision, show, upload, uploadUsb, readImage, checkVersion, checkReply, responseTimeout, reconnectMs,
+    return {isAktReport, prompt, unlockProgress, decision, closeDecision, show, upload, uploadUsb, readImage, checkVersion, checkReply, responseTimeout, reconnectMs,
             attachTrialReceipt, clearTrialReceipt, rememberRestart, takeRestart, matchesTrial};
 })();
 

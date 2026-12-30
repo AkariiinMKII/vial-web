@@ -529,16 +529,13 @@ body {
     }
 
     function isFirmwareReport(data) {
-        // The MiniMi++ protocol echoes the version, opcode and sequence.
-        return data.length === 32 && data[0] === 8 && data[1] === 0 &&
-            data[2] === 77 && data[3] === 77 && data[4] === 1 && [7, 8, 9, 11, 12, 14, 15, 16].includes(data[5]);
+        return MiniMiDfu.isAktReport(data) && [7, 8, 9, 11, 12, 14, 15, 16].includes(data[5]);
     }
 
     function acceptHidReport(view) {
         if (!useStandardDevice) return true;
         const report = new Uint8Array(view.buffer, view.byteOffset, view.byteLength);
-        if (report.length === 32 && report[0] === 8 && report[1] === 0 && report[2] === 77 &&
-            report[3] === 77 && report[4] === 1 && (report[5] === 10 || report[5] === 13)) {
+        if (MiniMiDfu.isAktReport(report) && (report[5] === 10 || report[5] === 13)) {
             if (dfuTransfer?.opcode === report[5] && dfuTransfer.sequence === report[6] && report[7] !== 255)
                 dfuTransfer.finish(report.slice());
             return false;

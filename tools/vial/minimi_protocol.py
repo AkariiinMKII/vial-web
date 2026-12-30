@@ -8,7 +8,7 @@ MINIMI_VIAL_UID = 0x4AAC8091BFB987CF
 # Physical keys flanking Space. The two prompts grant separate permissions.
 UNLOCK_POSITIONS = ((3, 3), (3, 6))
 TIMEOUT_DISABLED = 0x80
-PROTOCOL_HEADER = b"\x08\x00MM\x01"
+AKT_HEADER = b"\x08AKT\x01"
 OPTIONS = slice(8, 25)
 HOST = slice(25, 28)
 REVISION = slice(28, 32)
@@ -16,7 +16,7 @@ COMBO_DISABLED = 0x80  # High bit of each trigger byte, independent of its posit
 COMBO_DEFAULTS = bytes((25, 36, 30, 5, 19, 4, 8, 3, 3, 5, 5))
 COMBO_FIELDS = slice(8, 8 + len(COMBO_DEFAULTS))
 
-# MM option offsets owned by each section. Together they cover the complete form.
+# AKT option offsets owned by each section. Together they cover the complete form.
 SECTION_FIELDS = {
     "Lock indicators": (0, 1, 2, 3, 4, 5, 9, 10, 11),
     "Layer indicators": (6, 7, 8),
@@ -65,9 +65,8 @@ def host_label(channel, host):
 def decode_mapping(data):
     """Decode the three-byte typing status without an additional HID request."""
     applied, target, route = data
-    if not applied & 0x80 or target & 0x80 or route >> 5 > 4:
+    if (applied | target) & 0x80 or route >> 5 > 4:
         raise ValueError("Unexpected keyboard mapping format")
-    applied &= 0x7f
     for mask in (applied, target):
         swap_usages(mask)  # Reject conflicting mappings before displaying either state.
     return route & 3, (route >> 2) & 7, route >> 5, applied, applied ^ target
@@ -164,7 +163,7 @@ class MiniMiProtocol:
     def request(self, kb, action, payload=b""):
         opcode = OPCODE[action]
         self.sequence = (self.sequence + 1) % 256
-        prefix = PROTOCOL_HEADER + bytes([opcode, self.sequence])
+        prefix = AKT_HEADER + bytes([opcode, self.sequence])
         # Do not replay a toggle or Apply after a timeout.
         reply = bytes(kb.usb_send(kb.dev, prefix + bytes([255]) + payload))
         if len(reply) != 32 or reply[:7] != prefix or reply[7] == 255:
@@ -188,21 +187,18 @@ def firmware_identity(reply):
 
 
 class FirmwareStatus:
-    SCHEMA, MCUBOOT = 8, 2
-    UNAVAILABLE, READY = 0, 1
-    (RECEIVING, RECEIVED, TESTING, BUSY, NO_POWER, NO_PEER, UNKNOWN_LOADER,
-     SMALL_MTU, NO_SERVICE, TRIAL_NO_POWER) = range(3, 13)
+    (UNAVAILABLE, READY, RECEIVING, RECEIVED, TESTING, BUSY, NO_POWER, NO_PEER,
+     UNKNOWN_LOADER, SMALL_MTU, NO_SERVICE, TRIAL_NO_POWER) = range(12)
 
     def __init__(self, reply):
-        if len(reply) != 32 or reply[7] or tuple(reply[8:10]) != (self.SCHEMA, self.MCUBOOT):
-            raise UnsupportedFirmware("Unsupported DFU protocol. Install compatible firmware for this keyboard.")
-        self.typing, self.config, self.state, self.seconds = reply[10:14]
-        self.unlocked = reply[14] == 1
+        if len(reply) != 32 or reply[7]:
+            raise ValueError("Invalid firmware status.")
+        self.typing, self.config, self.state, self.seconds, authorized = reply[8:13]
+        self.unlocked = bool(authorized)
         self.transferring = self.state == self.RECEIVING and not self.seconds
-        self.loader = reply[15:24].rstrip(b"\0").decode("ascii")
+        self.loader = reply[13:24].rstrip(b"\0").decode("ascii")
         self.window = reply[24:32]
-        if (self.state == 2
-                or max(self.typing, self.config) > 3 or self.state > self.TRIAL_NO_POWER or reply[14] > 1
+        if (max(self.typing, self.config) > 3 or self.state > self.TRIAL_NO_POWER or authorized > 1
                 or not re.fullmatch(r"[0-9A-Za-z.+-]*", self.loader)):
             raise ValueError("Invalid firmware status.")
 

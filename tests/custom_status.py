@@ -25,7 +25,7 @@ class Keyboard:
         reply[OPTIONS] = bytes((2, 1, 5, 0, 1, 5, 9, 9, 13, 15, 0, 0, 1, 1, 15, 3, 30))
         # Configure over USB while typing on CH2.
         applied, target = self.masks
-        reply[HOST] = bytes((0x80 | applied, target, 0x2e))
+        reply[HOST] = bytes((applied, target, 0x2e))
         reply[REVISION] = self.reads.to_bytes(4, "little")
         return reply
 
@@ -82,7 +82,7 @@ for channel in range(4):
     for pin in range(5):
         for code, usb, ble in ((4, "Windows (USB)", "Android (AIS)"),
                                (5, "Linux-like (USB)", "Linux-like (BlueZ)")):
-            page.show_host(bytes((0x80, 0, (pin << 5) | (code << 2) | channel)))
+            page.show_host(bytes((0, 0, (pin << 5) | (code << 2) | channel)))
             assert page.host.text() == (ble if channel else usb)
             assert page.swap_channel == channel and page.mapping.text() == "Unswapped"
             assert page.separate_channels == bool(pin and pin - 1 != channel)

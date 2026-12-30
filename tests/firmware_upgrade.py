@@ -32,9 +32,9 @@ def check_step(dialog, step):
 class Keyboard:
     keyboard_id = MINIMI_VIAL_UID
     dev = None
-    layout, typing, config, state = State.MCUBOOT, 0, 0, State.READY
+    typing, config, state = 0, 0, State.READY
     prepares = version_reads = trials = 0
-    schema, seconds = 8, 30
+    seconds = 30
     window = b"12345678"
     bad_version = unlocked = False
     loader = b"2.0.0-rc1"
@@ -49,7 +49,7 @@ class Keyboard:
             return request.ljust(32, b"\0")
         if request == b"\xfe\x05":
             return bytes((self.unlocked, 0, 3, 3, 3, 6)) + b"\xff" * 26
-        assert request[:5] == b"\x08\x00MM\x01" and request[5] in (7, 9)
+        assert request[:5] == b"\x08AKT\x01" and request[5] in (7, 9)
         reply = bytearray(32)
         reply[:7] = request[:7]
         if request[5] == 9:
@@ -58,10 +58,10 @@ class Keyboard:
                 reply[8:16] = bytes((0, 1, 0, 0, 42, 0, 0, 0))
                 reply[16:] = bytes(range(16))
             return reply
-        reply[8:15] = bytes((self.schema, self.layout, self.typing, self.config, self.state, self.seconds, 0))
-        reply[15:24] = self.loader.ljust(9, b"\0")
+        reply[8:13] = bytes((self.typing, self.config, self.state, self.seconds, 0))
+        reply[13:24] = self.loader.ljust(11, b"\0")
         if self.state in (State.RECEIVING, State.RECEIVED, State.TESTING):
-            reply[14] = self.state != State.TESTING
+            reply[12] = self.state != State.TESTING
             reply[24:] = self.window
         return reply
 
@@ -123,7 +123,7 @@ MainWindow.lock_keyboard(window)
 
 # Delayed BLE notifications must not cause another write or authorize stale state.
 with patch.object(keyboard, "usb_send", side_effect=[RuntimeError("timeout"),
-                  keyboard.usb_send(None, bytes((8, 0, 77, 77, 1, 7, (page.protocol.sequence + 2) % 256)))]) as send:
+                  keyboard.usb_send(None, b"\x08AKT\x01\x07" + bytes([(page.protocol.sequence + 2) % 256]))]) as send:
     page.refresh()
     assert send.call_count == 2 and marks() == "✓✓✓✓×✓"
     assert send.call_args_list[0].args[1][6] != send.call_args_list[1].args[1][6]
@@ -138,7 +138,8 @@ with patch.object(keyboard, "usb_send", side_effect=RuntimeError("timeout")) as 
     assert not page.ble.isEnabled() and not page.usb.isEnabled()
 page.refresh()
 assert marks() == "✓✓✓✓×✓"
-keyboard.schema = 1
+keyboard.bad_version = True
+page.rebuild(device)  # Reconnecting clears the cached image identity.
 page.refresh()
 assert marks() == "✓×————" and not page.usb.isEnabled() and not page.ble.isEnabled()
 # Each entire checklist label follows the theme without another device read.
@@ -159,10 +160,6 @@ for palette in palettes.values():
 app.setPalette(original_palette)
 app.processEvents()
 assert page.details[2].text() == "—" and not page.timer.isActive()
-keyboard.schema = 8
-keyboard.bad_version = True
-page.refresh()
-assert marks() == "✓×————" and not page.usb.isEnabled()
 keyboard.bad_version = False
 page.refresh()
 assert marks() == "✓✓✓✓×✓"
@@ -221,15 +218,8 @@ for width in (1280, 440, 360, 780):
     assert page.check_info[3].toolTip() == "BLE DFU requires at least 50% battery or external power."
     assert "Start DFU" in page.check_info[-2].toolTip()
 
-# Reject every obsolete schema/layout pair, including single-slot schema 8.
-for schema in range(1, 10):
-    for layout in (1, 2):
-        keyboard.schema, keyboard.layout = schema, layout
-        page.refresh()
-        valid = (schema, layout) == (8, 2)
-        assert bool(page.displayed) == valid and page.usb.isEnabled() == valid
-keyboard.schema, keyboard.layout = 8, 2
-for invalid in (2, 13, 255):
+# A malformed state cannot enable either update path.
+for invalid in (State.TRIAL_NO_POWER + 1, 255):
     keyboard.state = invalid
     page.refresh()
     assert not page.displayed and not page.usb.isEnabled()
@@ -266,19 +256,17 @@ assert not page.dialog and not keyboard.prepares
 page.deactivate()
 firmware.WEB = desktop
 del firmware.vialglue
-print("Firmware Upgrade UI, 80 routes, unsupported formats, link gates and ordinary Vial lock PASS")
+print("Firmware Upgrade UI, 80 routes, invalid states, link gates and ordinary Vial lock PASS")
 
 
 class DfuKeyboard(Keyboard):
-    """Schema 8 keeps the ordinary Vial lock separate from one DFU operation."""
-    schema = 8
-    layout = State.MCUBOOT
+    """Model independent Vial and DFU authorization."""
     token = bytes(range(1, 17))
     grant = pending = receipt = blocked = False
     remaining = 0
 
     def usb_send(self, dev, request, retries=1):
-        assert request[:5] == b"\x08\x00MM\x01"
+        assert request[:5] == b"\x08AKT\x01"
         op, data = request[5], request[8:]
         reply = bytearray(32)
         reply[:7] = request[:7]
@@ -332,7 +320,7 @@ class DfuKeyboard(Keyboard):
         reply = super().usb_send(dev, request[:5] + b"\x07" + request[6:]) if op == 8 else super().usb_send(dev, request)
         if op != 9:
             reply[:7] = request[:7]
-            reply[14] = self.grant or self.state in (State.RECEIVING, State.RECEIVED)
+            reply[12] = self.grant or self.state in (State.RECEIVING, State.RECEIVED)
         return reply
 
 

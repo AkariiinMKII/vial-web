@@ -2,6 +2,7 @@
 const assert = require("node:assert/strict");
 const fs = require("node:fs");
 const vm = require("node:vm");
+const {isAktReport} = require("../src/ble-dfu.js");
 const html = fs.readFileSync(require.resolve("../src/index.html"), "utf8");
 assert(!html.split('id="startup_inner"')[1].split('id="startup_btn"')[0].includes("dfu-versions"));
 const script = new vm.Script(html.match(/<script>([\s\S]*?)<\/script>/)[1]);
@@ -27,7 +28,7 @@ function tab(productId = 0x323e, {runWorker = false} = {}) {
     hid.requestDevice = async () => [device];
     const elements = {};
     const page = vm.createContext({
-        MiniMiDfu: {prompt() {}, closeDecision() {}, reconnectMs: 60000, responseTimeout: ms => ms},
+        MiniMiDfu: {isAktReport, prompt() {}, closeDecision() {}, reconnectMs: 60000, responseTimeout: ms => ms},
         navigator: {hid, locks}, window: {}, HTMLCanvasElement: class {},
         document: {getElementById: id => elements[id] ??= Object.assign(new EventTarget(), {style: {}})},
         location: {reload() { page.reloaded = true; }},
@@ -53,7 +54,7 @@ async function test() {
     // A late firmware poll must not finish the retry or a different request.
     const report = (op, seq, status = 0) => {
         const bytes = new Uint8Array(32);
-        bytes.set([8, 0, 77, 77, 1, op, seq, status]);
+        bytes.set([0x08, 0x41, 0x4b, 0x54, 1, op, seq, status]);
         return new DataView(bytes.buffer);
     };
     let wait;
@@ -95,6 +96,12 @@ async function test() {
     assert(first.acceptHidReport(report(4, 1)));
     first.read_timeout();
     assert(other.acceptHidReport(report(7, 0)));
+    // A VIA lighting response must reach the editor even with a DFU-like byte at offset 5.
+    const brightness = new DataView(new ArrayBuffer(32));
+    brightness.setUint8(0, 8);
+    brightness.setUint8(1, 0x80);
+    brightness.setUint8(5, 10);
+    assert(first.acceptHidReport(brightness));
 
     first.MiniMiDfu.responseTimeout = ms => ms;
     // WebHID must not let the uploader and Qt poll overwrite each other.

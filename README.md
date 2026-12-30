@@ -4,7 +4,10 @@
 
 This fork integrates the MiniMi++ Mod Combos, Custom and Firmware Upgrade tabs and lighting controls into Vial Web.
 The editors require matching USB or Bluetooth VID, PID and Vial UID. Use a WebHID browser
-and [firmware with MM v1](https://github.com/AkariiinMKII/zmk-minimi_pp).
+and [firmware with AKT v1](https://github.com/AkariiinMKII/zmk-minimi_pp).
+AKT stays at v1 throughout prerelease development. Update the client,
+firmware and test fixtures together using a single report format.
+
 Custom contains Lock indicators, Layer indicators, Connectivity, Power and Experimental.
 Each Reset restores only its section in the form. Preview or save to apply.
 Power controls idle mode and deep sleep independently.
@@ -24,7 +27,7 @@ uses the same 5-second hold in its own prompt. Release all keys when prompted.
 A full bar means success. An empty bar with **Release** means you need to try again. After
 3 seconds without a valid unlock poll, start a new unlock request.
 Each prompt authorizes only its own operation. DFU preserves the current Vial lock state.
-Use MM v1 with the matching dual-slot MCUboot loader. Never copy a standard UF2
+Use AKT v1 with the matching dual-slot MCUboot loader. Never copy a standard UF2
 onto a dual-slot board. The file picker checks the application against the
 keyboard's loader fingerprint. MCUboot verifies the signature before trial boot.
 

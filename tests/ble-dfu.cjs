@@ -285,6 +285,7 @@ async function decisions(firmware, target) {
         }};
         let authorize = false, preparing;
         const send = async request => {
+            assert.deepEqual([...request.subarray(0, 5)], [0x08, 0x41, 0x4b, 0x54, 1]);
             if (usb && !authorize) throw new Error("USB unavailable");
             if (request[5] === 10) {
                 preparing = [slot.className, upload.className];
@@ -379,17 +380,17 @@ async function test() {
     assert.equal(saved.id, "1-1-1-1-1-1-1-1");
     assert.equal(client.takeRestart(), null);
     class Device extends EventTarget {
-        schema = 8;
+        state = 4;
         async sendReport(_, report) {
-            assert.equal(report[5], 7);
-            report.set([0, this.schema, 2, 0, 0, 5], 7);
+            assert.deepEqual([...report.subarray(0, 8)], [0x08, 0x41, 0x4b, 0x54, 1, 7, 0, 255]);
+            report.set([0, 0, 0, this.state], 7);
             report.fill(1, 24);
             this.dispatchEvent(Object.assign(new Event("inputreport"), {data: new DataView(report.buffer)}));
         }
     }
     assert(await client.matchesTrial(new Device(), saved.id));
-    for (const schema of [2, 3, 4, 5, 6, 7, 9])
-        assert(!await client.matchesTrial(Object.assign(new Device(), {schema}), saved.id));
+    for (const state of [1, 2, 3, 5]) // Only a running trial can complete reconnection.
+        assert(!await client.matchesTrial(Object.assign(new Device(), {state}), saved.id));
     assert(!await client.matchesTrial(new Device(), "wrong"));
     client.clearTrialReceipt();
     assert.deepEqual(request(12, 1), zero);
@@ -470,7 +471,7 @@ async function test() {
     offset = count = 0;
     let used = 0, reports = 0, pending = false, busy = true;
     const usb = async data => {
-        assert.deepEqual([...data.subarray(0, 8)], [8, 0, 77, 77, 1, 10, reports++ % 256, 255]);
+        assert.deepEqual([...data.subarray(0, 8)], [0x08, 0x41, 0x4b, 0x54, 1, 10, reports++ % 256, 255]);
         assert.equal(Buffer.from(data.subarray(8, 16)).toString("hex"), id);
         const answer = data.slice();
         answer[7] = 0;

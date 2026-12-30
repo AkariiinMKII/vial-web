@@ -108,7 +108,7 @@ def lamp_colors(button):
 
 
 def show(applied, target=None):
-    custom.show_host(bytes((0x80 | applied, applied if target is None else target, 0x2e)))
+    custom.show_host(bytes((applied, applied if target is None else target, 0x2e)))
 
 
 # Configured on USB, typing on CH2. Pending swaps keep the applied labels.
@@ -187,8 +187,8 @@ editor.switch_layer(3)
 assert editor.container.widgets[0].output_label == "Esc"
 assert keyboard.layout[3, 0, 0] == "KC_TRNS"
 
-# Reject conflicting masks, a bad pin, and an unmarked response.
-for data in ((0x85, 0, 0), (0x80, 10, 0), (0x80, 20, 0), (0x80, 0, 160), (2, 3, 4)):
+# Reject conflicting or unknown swap bits and invalid configuration pins.
+for data in ((5, 0, 0), (0, 10, 0), (0, 20, 0), (0, 0, 160), (0xff, 0, 0), (0, 0xff, 0)):
     show(1)
     custom.show_host(bytes(data))
     assert not editor.mapping and not custom.toggle_swap.isEnabled()
@@ -196,7 +196,7 @@ for data in ((0x85, 0, 0), (0x80, 10, 0), (0x80, 20, 0), (0x80, 0, 160), (2, 3, 
 for pin in range(5):
     for channel in range(4):
         for host in range(8):
-            data = bytes((0x89, 6, (pin << 5) | (host << 2) | channel))
+            data = bytes((9, 6, (pin << 5) | (host << 2) | channel))
             assert decode_mapping(data) == (channel, host, pin, 9, 15)
 
 device.desc["product_id"] = 0xFFFF
