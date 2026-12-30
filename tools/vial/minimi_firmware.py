@@ -122,7 +122,7 @@ def decision_content(state, version, auto_restart):
     if step == 1:
         description = ("This is an experimental feature. "
                        "Be aware of the risk and input the statement below to continue.")
-        detail = ""
+        detail = "Open the upload window within 120 seconds of authorization."
     elif step == 3:
         description = "MCUboot will verify the signature before trial boot."
         detail = "Cancel stops the countdown. " if auto_restart else ""
@@ -984,9 +984,16 @@ class FirmwareUpgrade(MiniMiPanel):
             try:
                 current = self.read_state()
                 if (device is not self.device or not self.same_step(state, current)
-                        or not (self.ble if current.config else self.usb).isEnabled()
-                        or (current.state != State.TESTING and not current.unlocked)):
+                        or not (self.ble if current.config else self.usb).isEnabled()):
                     raise ValueError("Update conditions changed. Refresh and try again.")
+                if current.state != State.TESTING and not current.unlocked:
+                    if current.state == State.READY and grant:
+                        # Use the keyboard's decision. Do not replay a grant or lock Vial.
+                        method = "BLE" if current.config else "USB"
+                        self.status.setText(f"DFU authorization expired or was cancelled. "
+                                            f"Click Start {method} DFU to authorize again.")
+                        return
+                    raise ValueError("Update window closed. Refresh and try again.")
                 if current.state == State.READY or replace:
                     self.open_upload(current, grant)
                 elif discard:

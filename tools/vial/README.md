@@ -70,7 +70,7 @@ DFU checklist 分别显示升级条件。最后一项 DFU transport ready 只反
 
 使用签名双槽固件。请勿向双槽设备复制普通 UF2。需要恢复时请使用与设备匹配的整合救援包。
 
-1. **Authorize**　点击 **Start USB DFU** 或 **Start BLE DFU**。先松开所有键，再同时按住空格两侧的物理层键 5 秒。按提示完整输入风险确认句。此授权独立于 Security → Unlock。
+1. **Authorize**　点击 **Start USB DFU** 或 **Start BLE DFU**。先松开所有键，再同时按住空格两侧的物理层键 5 秒。在授权后 120 秒内完整输入风险确认句并开启上传窗口。超时可重新点击 Start DFU。此授权独立于 Security → Unlock。
 2. **Upload**　180 秒内选择较新的签名文件并点击 **Upload**。连接时限 60 秒，传输连续 45 秒无进度时终止。保持页面打开，蓝牙升级需要至少 50% 电量或外部供电。
 3. **Restart**　收齐镜像后 10 秒自动重启。**Cancel** 暂停自动重启，可在收齐后的 120 秒内点 **Continue DFU**。**Discard** 放弃本次更新，**Replace** 重开选包窗口，两者均保留普通 Vial 锁定状态。
 4. **Confirm**　验证输入和连接后点击 **Keep firmware**。10 秒倒计时结束只会关闭弹窗，重启前仍可重新进入确认。**Rollback** 会重启并恢复原版。未确认时，电池供电下进入深睡后再唤醒也会恢复原版。无法验证原标签页回执时需要重新授权。

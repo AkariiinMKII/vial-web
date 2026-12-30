@@ -32,7 +32,8 @@ On dual-slot keyboards, Vial Web accepts a newer signed `.bin` over USB HID or
 Bluetooth. BLE requires at least 50% battery or external power. Choose the same
 keyboard in the Web Bluetooth picker. Keep the tab open during the update.
 
-1. **Authorize** — Enter the warning exactly as shown and open the upload window.
+1. **Authorize** — Enter the warning exactly as shown and open the upload window
+   within 120 seconds of authorization. If it expires, start DFU again.
 2. **Upload** — Choose or drop the signed file and start the upload within
    180 seconds. The connection has 60 seconds to start and the transfer
    expires after 45 seconds without progress.

@@ -377,6 +377,15 @@ with patch.object(firmware, "WEB", True), patch.object(firmware, "vialglue", cre
             assert not kb.grant and not page.dialog and kb.prepares == 0
             click()
             page.dialog.poll()
+            assert "120 seconds" in page.dialog.content["detail"]
+            kb.grant = False  # Expires while the warning is being entered.
+            page.finish_decision(page.dialog.token, 1)
+            assert not page.dialog and not kb.prepares and kb.unlocked == manual
+            assert "authorization expired" in page.status.text()
+            button = page.ble if channel else page.usb
+            assert button.isEnabled() and button.text() in page.status.text()
+            click()
+            page.dialog.poll()
             page.finish_decision(page.dialog.token, 1)
             assert kb.prepares == 1 and kb.state == State.RECEIVING
             old = kb.window
