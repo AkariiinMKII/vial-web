@@ -17,6 +17,10 @@ custom, combos, upgrade = MiniMi(), ModCombos(), FirmwareUpgrade()
 assert PROFILE and not supports_akt(None)
 for malformed in (identity(0), bytes(32), identity()[:-1], identity().replace(b"AKT\x01", b"AKT\x02")):
     assert not parse_profile(malformed, definition())
+for seconds in (0, 1, 6, 10, 11):
+    candidate = definition()
+    candidate["akatech"]["defaults"][7:] = [seconds] * 4
+    assert bool(parse_profile(identity(), candidate)) == (1 <= seconds <= 10)
 full = akt.KNOWN_CAPABILITIES
 assert identity()[20:24] == bytes((15, 63, 3, 7))
 for flags in (akt.BLE_DFU, akt.LOCK_INDICATORS, akt.LAYER_INDICATORS, akt.USB_INDICATOR,
@@ -112,6 +116,15 @@ for index, flags in enumerate(cases):
     if combos.valid():
         assert combos.battery_section.isHidden() == (not flags & akt.BATTERY)
         assert combos.enable_checkboxes[0].isChecked() == bool(flags & akt.BATTERY)
+        assert len(combos.hold_time_sliders) == 4
+        for slider in combos.hold_time_sliders:
+            assert (slider.minimum(), slider.maximum(), slider.singleStep()) == (1, 10, 1)
+        for seconds in range(1, 11):
+            values = profile.defaults[:7] + bytes([seconds] * 4)
+            combos.display(values)
+            assert combos.encode() == values
+        for section in range(2, 6):
+            combos.reset_section(section)
         combos.reset_section(0)
         combos.reset_section(1)
         assert combos.encode() == profile.defaults

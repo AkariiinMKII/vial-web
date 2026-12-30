@@ -2,7 +2,10 @@
 from PyQt5.QtCore import Qt
 from PyQt5.QtWidgets import QCheckBox, QHBoxLayout, QLabel, QPushButton
 from editor.minimi_panel import MiniMiPanel, PanelComboBox, PanelSlider, indicator_grid, note
-from editor.minimi_protocol import BATTERY, COMBOS, RGB, supports_akt, COMBO_DISABLED, COMBO_FIELDS, REVISION, write_payload
+from editor.minimi_protocol import (
+    BATTERY, COMBOS, RGB, COMBO_DISABLED, COMBO_FIELDS, COMBO_MAX_SECONDS,
+    REVISION, supports_akt, write_payload,
+)
 
 COMBO_LABELS = (
     ("Battery level", "Shows the charge immediately. Hold to keep it visible."),
@@ -10,7 +13,7 @@ COMBO_LABELS = (
                     "Release all keys when the LEDs breathe green."),
     ("Deep sleep", "Sleeps on battery power. Release all keys when the LEDs breathe green."),
     ("Bootloader", "Enters UF2 mode for a firmware update. Keeps your settings."),
-    ("Factory reset", "Resets settings and restarts. Keeps Bluetooth pairings."),
+    ("Factory reset", "Restores defaults, clears all Bluetooth pairings and restarts on CH1."),
 )
 
 
@@ -81,12 +84,14 @@ class ModCombos(MiniMiPanel):
                 self.battery_section = grid.parentWidget()
                 continue
             slider = PanelSlider(Qt.Horizontal)
-            slider.setRange(1, 5)
+            slider.setRange(1, COMBO_MAX_SECONDS)
             slider.setPageStep(1)
             slider.setSingleStep(1)
             slider.setAccessibleName(f"{title} timeout")
             self.hold_time_sliders.append(slider)
-            label = QLabel()
+            label = QLabel(f"Timeout   {COMBO_MAX_SECONDS} s")
+            label.setMinimumWidth(label.sizeHint().width())
+            label.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
             slider.valueChanged.connect(lambda seconds, field=label: field.setText(f"Timeout   {seconds} s"))
             slider.valueChanged.connect(self.changed)
             label.setText("Timeout   1 s")
@@ -164,7 +169,7 @@ class ModCombos(MiniMiPanel):
         positions = values[:2] + bytes(v & ~COMBO_DISABLED for v in values[2:7])
         indices = [p.findData(v) for p, v in zip(self.key_pickers, positions)]
         if (len(values) != len(self.defaults) or -1 in indices or not self.unique_keys(values)
-                or any(not 1 <= seconds <= 5 for seconds in values[7:])):
+                or any(not 1 <= seconds <= COMBO_MAX_SECONDS for seconds in values[7:])):
             raise ValueError("Invalid combo settings. Check the keyboard firmware.")
         self.loading = True
         try:

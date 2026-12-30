@@ -25,6 +25,7 @@ HOST = slice(25, 28)
 REVISION = slice(28, 32)
 COMBO_DISABLED = 0x80  # High bit of each trigger byte, independent of its position.
 COMBO_FIELDS = slice(8, 19)
+COMBO_MAX_SECONDS = 10
 
 # AKT option offsets owned by each section. Together they cover the complete form.
 SECTION_FIELDS = {
@@ -180,7 +181,7 @@ def parse_profile(report, definition):
         triggers = tuple(i for i in range(len(keys)) if i not in mods and i != reserved)
         if (len(set(values[:7])) != 7 or not set(values[:2]) <= set(mods)
                 or not set(values[2:7]) <= set(triggers)
-                or not all(1 <= seconds <= 5 for seconds in values[7:])):
+                or not all(1 <= seconds <= COMBO_MAX_SECONDS for seconds in values[7:])):
             return None
         if not flags & BATTERY:
             values = values.copy()
