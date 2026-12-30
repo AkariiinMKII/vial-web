@@ -55,9 +55,12 @@ a transfer. With the patched desktop Python tree on `PYTHONPATH`, run
 
 ## Docker development environment
 
-Run the commands from the Vial Web root, either in a standalone checkout or
-inside a Git submodule. The Docker helper passes the checked-out Vial Web commit
-to the container so the asset version does not depend on the parent repository.
+Run the commands from the Vial Web root. For local testing use
+`python3 tools/preview.py` after building. It serves a fresh verified copy of
+`src/build` on http://127.0.0.1:8000/ with caching disabled. Stop any old
+server first. Rebuild and restart the preview after changing the sources.
+The HTML records the source fingerprint and the asset names include a digest
+of the compiled resources. Packaging rejects stale or modified output.
 
 Use Docker Desktop with Linux containers. The pinned Emscripten 3.1.10 image
 is AMD64 only. The helper explicitly uses `linux/amd64` even on Apple Silicon.

@@ -10,7 +10,7 @@ case "${1:-check}" in
   check|deps|build) ;;
   *) echo "Usage: $0 [image|check|deps|build]" >&2; exit 2 ;;
 esac
-# A submodule's Git directory lives outside the Docker bind mount.
+# The read-only bind mount does not need its own Git worktree.
 revision=$(git rev-parse --verify HEAD)
 mounts=()
 if [[ ${1:-check} == build ]]; then
@@ -24,10 +24,6 @@ docker run -i --rm --platform "$platform" \
     -v vial-web-emsdk-3110:/emsdk/upstream/emscripten/cache \
     "${mounts[@]}" "$image" bash -e -s -- "${1:-check}" <<'LINUX'
 test "$(dpkg --print-architecture)" = amd64
-# Older build volumes linked Git metadata that can point outside /project.
-if [[ $(readlink /work/.git) == /project/.git ]]; then
-    unlink /work/.git
-fi
 for name in tools patches vial-gui via-keymap-precompiled version.sh sources; do
     ln -sfn "/project/$name" "/work/$name"
 done
@@ -65,6 +61,9 @@ case "$1" in
         cp /project/src/*.* src/
         cd src
         bash build.sh
+        # Only replace generated resources. Leave unrelated local files alone.
+        find /output -regextype posix-extended -maxdepth 1 -type f \
+            -regex '/output/(main|ble-dfu)-[a-f0-9]{64}\.(js|worker\.js|data|wasm)' -delete
         cp -R build/. /output/
         ;;
 esac

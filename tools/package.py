@@ -5,7 +5,10 @@ import shutil
 import sys
 from pathlib import Path
 
+from web_build import assets, verify
+
 source, output = map(Path, sys.argv[1:])
+version = verify(source)
 html = (source / "index.html").read_text()
 match = re.search(r'<script src="(main-[a-f0-9]{64})\.js"', html)
 if not match or re.search(r"@[A-Z_]+@", html):
@@ -14,8 +17,7 @@ base = match.group(1)
 dfu = base.replace("main-", "ble-dfu-") + ".js"
 if f'<script src="{dfu}"' not in html:
     raise SystemExit("Missing BLE upload client")
-files = ["index.html", "icon.png", dfu] + [base + suffix for suffix in
-                                    (".js", ".worker.js", ".data", ".wasm")]
+files = assets(version)
 for name in files:
     if not (source / name).stat().st_size:
         raise SystemExit(f"Empty build output: {name}")

@@ -13,7 +13,8 @@ pushd build
 VIAL_VER=$(cd ../../vial-gui/ && git rev-parse HEAD)
 WEB_VER=${VIAL_WEB_REVISION:-$(git -C ../.. rev-parse HEAD)}
 VIA_STACK_VER=$(cd ../../via-keymap-precompiled/ && git rev-parse HEAD)
-UNIQVER=$(echo ${VIAL_VER} ${WEB_VER} ${VIA_STACK_VER} | sha256sum | awk '{print $1}')
+SOURCE_ID=$(python3 ../../tools/web_build.py)
+UNIQVER=$(python3 ../../tools/web_build.py --placeholder)
 
 cp ../icon.png .
 cp -r ../../deps/cpython/builddir/emscripten-browser/usr .
@@ -99,4 +100,5 @@ sed -i "s/@WEB_VER@/${WEB_VER}/g" index.html
 sed -i "s/@VIA_STACK_VER@/${VIA_STACK_VER}/g" index.html
 sed -i "s/@UNIQVER@/${UNIQVER}/g" index.html
 
+python3 ../../tools/web_build.py "$SOURCE_ID"
 popd
