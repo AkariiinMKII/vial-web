@@ -248,7 +248,8 @@ body {
 }
 #unlock_action { margin-top: auto; text-align: center; }
 #dfu_hold progress { margin-top: 0; }
-#dfu_hold time.urgent { color: #ff977c; }
+#dfu_hold[data-authorized] #unlock_action { color: #74df9f; }
+#dfu_hold[data-authorized] progress { accent-color: #74df9f; }
 #ble_dfu time {
     flex: 1;
     align-self: center;
@@ -259,13 +260,12 @@ body {
 }
 .dfu-dialog time:empty { display: none; }
 .dfu-dialog progress { width: 100%; }
-#dfu_hold .keys:not([hidden]) {
-    display: flex;
-    align-items: center;
-    justify-content: center;
-    gap: .5em;
-    font-size: clamp(.9rem, 4vw, 1.125rem);
-    margin: 6px 0;
+#dfu_hold:has(.unlock-layout:not([hidden])) { width: min(760px, calc(100vw - 32px)); }
+#dfu_hold .unlock-layout {
+    align-self: center;
+    max-width: 100%;
+    max-height: 45dvh;
+    object-fit: contain;
 }
 #dfu_hold kbd {
     text-align: center;
@@ -426,16 +426,18 @@ body {
 
 <dialog class="dfu-dialog" id="dfu_hold" aria-labelledby="hold_title" aria-describedby="hold_help">
     <h3 id="hold_title"></h3>
-    <div class="unlock-keys" role="img" aria-label="The two highlighted keys flank the spacebar." hidden>
+    <div class="unlock-keys" role="img" aria-label="The two highlighted keys flank the spacebar.">
         <kbd></kbd><kbd class="spacebar"></kbd><kbd></kbd>
     </div>
-    <div class="keys" hidden><kbd></kbd> + <kbd></kbd> → <kbd>D</kbd></div>
+    <img class="unlock-layout" alt="Keyboard layout with the unlock keys highlighted" hidden>
     <p id="hold_help"></p>
-    <time></time>
     <small></small>
-    <div id="unlock_action" role="status" hidden></div>
+    <div id="unlock_action" role="status"></div>
     <progress max="50" value="0" aria-label="Unlock progress"></progress>
-    <div class="dfu-actions"><button>Hide</button></div>
+    <div class="dfu-actions">
+        <button class="primary" hidden>Restart into UF2</button>
+        <button class="close" autofocus>Close</button>
+    </div>
 </dialog>
 <dialog class="dfu-dialog" id="dfu_decision" aria-labelledby="decision_title">
     <header class="dfu-header">
@@ -540,16 +542,13 @@ body {
     }
 
     function isFirmwareReport(data) {
-        // The MiniMi++ protocol echoes the version, opcode and sequence.
-        return data.length === 32 && data[0] === 8 && data[1] === 0 &&
-            data[2] === 77 && data[3] === 80 && [7, 8, 9, 11, 12, 14, 15, 16].includes(data[5]);
+        return MiniMiDfu.isAktReport(data) && [7, 8, 9, 11, 12, 14, 15, 16, 17, 18].includes(data[5]);
     }
 
     function acceptHidReport(view) {
         if (!useStandardDevice) return true;
         const report = new Uint8Array(view.buffer, view.byteOffset, view.byteLength);
-        if (report.length === 32 && report[0] === 8 && report[1] === 0 && report[2] === 77 &&
-            report[3] === 80 && report[4] === 7 && (report[5] === 10 || report[5] === 13)) {
+        if (MiniMiDfu.isAktReport(report) && (report[5] === 10 || report[5] === 13)) {
             if (dfuTransfer?.opcode === report[5] && dfuTransfer.sequence === report[6] && report[7] !== 255)
                 dfuTransfer.finish(report.slice());
             return false;
@@ -560,6 +559,18 @@ body {
     }
 
     let hostPoll;
+    let exitRelease = null;
+
+    // A page in the back/forward cache may resume. Switching tabs or losing
+    // focus never ends a session. During teardown there is no time for a retry.
+    window.addEventListener("pagehide", event => {
+        if (event.persisted || !exitRelease || !g_device?.opened || !useStandardDevice ||
+            restarting || dfuTransfer || queuedWrite || g_read_timeout !== null ||
+            document.querySelector("dialog[open]")) return;
+        const report = exitRelease;
+        exitRelease = null;
+        g_device.sendReport(0, report).catch(() => {});
+    });
 
     let finishSession, useStandardDevice;
     let restarting = false, resumeTrial = false;
@@ -614,6 +625,7 @@ body {
             useStandardDevice = null;
             if (candidate) navigator.hid.removeEventListener("disconnect", disconnected);
             finishSession = null;
+            exitRelease = null;
             g_device = null;
             clearTimeout(hostPoll);
             device.oninputreport = null;
@@ -654,7 +666,7 @@ body {
             const data = new Uint8Array(e.data.data);
             pendingFirmwareRequest = useStandardDevice && isFirmwareReport(data) ? data.slice(0, 7) : null;
             // Sparse BLE polls can span a peripheral latency interval.
-            if (pendingFirmwareRequest && data[4] === 7 && data[7] === 255 &&
+            if (pendingFirmwareRequest && data[7] === 255 &&
                 [11, 12, 14].includes(data[5])) MiniMiDfu.attachTrialReceipt(data);
             const timeout = !pendingFirmwareRequest ? 500 :
                 data[5] === 7 ? MiniMiDfu.responseTimeout(1500) : 1500;
@@ -668,6 +680,8 @@ body {
             useStandardDevice?.();
         } else if (e.data.cmd == "close_device") {
             finishSession?.(true);
+        } else if (e.data.cmd == "exit_release") {
+            exitRelease = useStandardDevice ? e.data.data : null;
         } else if (e.data.cmd == "host_poll") {
             clearTimeout(hostPoll);
             if (e.data.delay) hostPoll = setTimeout(() => {
@@ -691,7 +705,7 @@ body {
                 });
             });
         } else if (e.data.cmd == "dfu_upload") {
-            const {windowId, version, usb} = e.data;
+            const {windowId, version, usb, target} = e.data;
             const device = g_device;
             if (!device || !/^[0-9a-f]{16}$/.test(windowId)) return;
             MiniMiDfu.show(windowId, version, usb, dfuHidReport, event => {
@@ -699,7 +713,7 @@ body {
                 PThread.runningWorkers[0].postMessage({
                     cmd: "py", payload: `webmain.window.minimi_upgrade.upload_event("${windowId}", "${event}")`
                 });
-            });
+            }, target);
         } else if (e.data.cmd == "unlock_start") {
             var u8 = new Uint8Array(e.data.data);
             var blob = new Blob([u8], {'type': 'image/png'});
@@ -804,7 +818,7 @@ body {
         }
     }
 
-    async function reconnectTrial({id, started}) {
+    async function reconnectTrial({id, started, vendorId, productId}) {
         const message = document.getElementById("connection_error");
         document.getElementById("startup").className = "reconnecting";
         message.hidden = false;
@@ -816,7 +830,7 @@ body {
                     : "Waiting for the connection. " + Math.ceil((MiniMiDfu.reconnectMs - elapsed) / 1000) + " s left…";
                 if (elapsed >= 3000) {
                     const devices = (await navigator.hid.getDevices()).filter(device =>
-                        device.vendorId === 0xA1CA && device.productId === 0x323E &&
+                        device.vendorId === vendorId && device.productId === productId &&
                         device.collections.some(c => c.usagePage === 0xFF60 && c.usage === 0x61));
                     if (devices.length > 1 || Date.now() - started >= MiniMiDfu.reconnectMs) break;
                     if (devices.length === 1) return connect({device: devices[0], trialId: id});
@@ -838,13 +852,13 @@ body {
             if (devices.length !== 1) return connectionError("");
             const device = devices[0];
             btn.value = "Connecting to the device...";
-            const candidate = device.vendorId === 0xA1CA && device.productId === 0x323E;
-            if (candidate && navigator.locks) {
+            const reservation = "vial:akt:" + device.vendorId + ":" + device.productId;
+            if (navigator.locks) {
                 // Reserve before opening HID so a second tab cannot interrupt an unlock.
-                // A different Vial UID releases the reservation without closing the device.
+                // A standard Vial ID response releases the reservation without closing the device.
                 let session;
-                await navigator.locks.request("vial:minimi-pp", {ifAvailable: true}, lock => {
-                    if (!lock) return connectionError("MiniMi++ is already connected in another tab.");
+                await navigator.locks.request(reservation, {ifAvailable: true}, lock => {
+                    if (!lock) return connectionError("This keyboard is already connected in another tab.");
                     let releaseProbe;
                     const unrelated = new Promise(resolve => { releaseProbe = resolve; });
                     session = runSession(device, true, releaseProbe, reconnect?.trialId);
@@ -852,7 +866,7 @@ body {
                 });
                 await session;
             } else {
-                await runSession(device, candidate, null, reconnect?.trialId);
+                await runSession(device, true, null, reconnect?.trialId);
             }
         } catch (error) {
             console.warn("WebHID connection failed", error);
@@ -885,7 +899,7 @@ body {
                 ? pendingFirmwareRequest[5] : null;
             if ([12, 14, 15].includes(acknowledged)) MiniMiDfu.clearTrialReceipt();
             if (acknowledged === 11) {
-                MiniMiDfu.rememberRestart();
+                MiniMiDfu.rememberRestart(device);
                 restarting = true;
                 // Some platforms re-enumerate without a WebHID disconnect event.
                 restartTimeout = setTimeout(() => finishSession?.(true), 3000);

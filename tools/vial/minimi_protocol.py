@@ -1,40 +1,90 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
 import re
+import struct
+from typing import NamedTuple
 
-MINIMI_VID = 0xA1CA
-MINIMI_PID = 0x323E
-MINIMI_VIAL_UID = 0x4AAC8091BFB987CF
-# Physical keys flanking Space. The two prompts grant separate permissions.
-UNLOCK_POSITIONS = ((3, 3), (3, 6))
+# GetKeyboardId bytes 20..23, little endian. A tab is present when it has content.
+SWAP, COMBOS, RGB, BATTERY = 1, 2, 4, 8
+LOCK_INDICATORS, LAYER_INDICATORS = 1 << 8, 1 << 9
+CONNECTIVITY, POWER = 1 << 10, 1 << 11
+USB_INDICATOR, BLE_INDICATOR = 1 << 12, 1 << 13
+OUTPUT_INDICATORS = USB_INDICATOR | BLE_INDICATOR
+OS_DETECTION, CHANNEL_SEPARATION, DISCONNECT_INACTIVE = 1 << 16, 1 << 17, 1 << 18
+USB_DFU, BLE_DFU = 1 << 24, 1 << 25
+TRIAL_MANAGEMENT = 1 << 26
+USB_UF2 = 1 << 27
+UPLOADS = USB_DFU | BLE_DFU
+DFU = UPLOADS | TRIAL_MANAGEMENT
+CUSTOM = (LOCK_INDICATORS | LAYER_INDICATORS | CONNECTIVITY | POWER |
+          OS_DETECTION | CHANNEL_SEPARATION | DISCONNECT_INACTIVE)
+KNOWN_CAPABILITIES = CUSTOM | OUTPUT_INDICATORS | SWAP | COMBOS | RGB | BATTERY | DFU | USB_UF2
+LAYER3_COLOR = 8  # Offset in the AKT options, shared with the output indicator flag.
+LAYER3_OUTPUT = 0x80
 TIMEOUT_DISABLED = 0x80
-MP_VERSION = 7
+AKT_HEADER = b"\x08AKT\x01"
 OPTIONS = slice(8, 25)
 HOST = slice(25, 28)
 REVISION = slice(28, 32)
 COMBO_DISABLED = 0x80  # High bit of each trigger byte, independent of its position.
-COMBO_DEFAULTS = bytes((25, 36, 30, 5, 19, 4, 8, 3, 3, 5, 5))
-COMBO_FIELDS = slice(8, 8 + len(COMBO_DEFAULTS))
+COMBO_FIELDS = slice(8, 19)
+COMBO_MAX_SECONDS = 10
 
-# MP option offsets owned by each section. Together they cover the complete form.
+# AKT option offsets owned by each section. Together they cover the complete form.
 SECTION_FIELDS = {
     "Lock indicators": (0, 1, 2, 3, 4, 5, 9, 10, 11),
-    "Layer indicators": (6, 7, 8),
+    "Layer indicators": (6, 7, LAYER3_COLOR),
     "Connectivity": (),
     "Power": (14, 16),
     "Experimental": (12, 13),
 }
 
 
-# Connectivity and Experimental each own one bit in the connection byte.
+# Connectivity and Experimental share the connection byte.
 CONNECTION_FLAGS = 15
 AUTO_USB = 1
 INDEPENDENT_VIAL = 2
+DISCONNECT_ENABLED = 4
+ANDROID_ONLY = 8
+EXPERIMENTAL_FLAGS = INDEPENDENT_VIAL | DISCONNECT_ENABLED | ANDROID_ONLY
+
+
+def custom_mask(flags):
+    """Only fields exposed by this device can be edited, including shared bytes."""
+    mask = bytearray(OPTIONS.stop - OPTIONS.start)
+    for bit, section in ((LOCK_INDICATORS, "Lock indicators"), (LAYER_INDICATORS, "Layer indicators"),
+                         (POWER, "Power")):
+        if flags & bit:
+            for index in SECTION_FIELDS[section]:
+                mask[index] = 0xff
+    if not flags & OUTPUT_INDICATORS:
+        mask[LAYER3_COLOR] &= ~LAYER3_OUTPUT
+    if not flags & LAYER_INDICATORS:
+        mask[10] = 0  # Retaining lock colors on layers requires both groups.
+    if flags & OS_DETECTION:
+        mask[12] = 0xff if flags & SWAP else 0
+        mask[13] = 0xff if flags & LOCK_INDICATORS else 0
+    if flags & CONNECTIVITY:
+        mask[CONNECTION_FLAGS] |= AUTO_USB
+    if flags & CHANNEL_SEPARATION:
+        mask[CONNECTION_FLAGS] |= INDEPENDENT_VIAL
+    if flags & DISCONNECT_INACTIVE:
+        mask[CONNECTION_FLAGS] |= DISCONNECT_ENABLED
+        if flags & OS_DETECTION:
+            mask[CONNECTION_FLAGS] |= ANDROID_ONLY
+    return bytes(mask)
+
+
+def merge_options(base, values, mask):
+    if len(base) != len(values) or len(values) != len(mask):
+        raise ValueError("Unexpected AKT settings size.")
+    return bytes((old & ~bits) | (new & bits) for old, new, bits in zip(base, values, mask))
 
 
 # One bit per physical HID usage pair, in the firmware's report order.
 ALT_GUI_LEFT, ALT_GUI_RIGHT = 1, 2
 CTRL_GUI_LEFT, CTRL_GUI_RIGHT = 4, 8
 CTRL_CAPS, GRAVE_ESC, BACKSLASH_BACKSPACE = 16, 32, 64
+GUI_OFF = 0x80
 ALT_GUI = ALT_GUI_LEFT | ALT_GUI_RIGHT
 SWAP_PAIRS = {
     ALT_GUI_LEFT: (0xe2, 0xe3), ALT_GUI_RIGHT: (0xe6, 0xe7),
@@ -50,6 +100,10 @@ def swap_usages(mask):
             if a in result or b in result:
                 raise ValueError("Conflicting key swaps")
             result[a], result[b] = b, a
+    if mask & GUI_OFF:
+        # Swaps are symmetric. Block the source of each effective GUI usage.
+        for gui in (0xe3, 0xe7):
+            result[result.get(gui, gui)] = None
     return result
 
 
@@ -64,9 +118,9 @@ def host_label(channel, host):
 def decode_mapping(data):
     """Decode the three-byte typing status without an additional HID request."""
     applied, target, route = data
-    if not applied & 0x80 or target & 0x80 or route >> 5 > 4:
+    # GUI Off applies to new presses immediately and never waits on a swap.
+    if (applied ^ target) & GUI_OFF or route >> 5 > 4:
         raise ValueError("Unexpected keyboard mapping format")
-    applied &= 0x7f
     for mask in (applied, target):
         swap_usages(mask)  # Reject conflicting mappings before displaying either state.
     return route & 3, (route >> 2) & 7, route >> 5, applied, applied ^ target
@@ -76,30 +130,106 @@ def reset_section(draft, defaults, section):
     result = bytearray(draft)
     for index in SECTION_FIELDS[section]:
         result[index] = defaults[index]
-    mask = {"Connectivity": AUTO_USB, "Experimental": INDEPENDENT_VIAL}.get(section, 0)
+    mask = {"Connectivity": AUTO_USB, "Experimental": EXPERIMENTAL_FLAGS}.get(section, 0)
     result[CONNECTION_FLAGS] = (draft[CONNECTION_FLAGS] & ~mask) | (defaults[CONNECTION_FLAGS] & mask)
     return bytes(result)
 
 
-def is_minimi_candidate(desc):
-    """Enumeration can only narrow down candidates before Vial opens the device."""
-    return (isinstance(desc, dict) and desc.get("vendor_id") == MINIMI_VID
-            and desc.get("product_id") == MINIMI_PID)
+class AktProfile(NamedTuple):
+    uid: int
+    model: str
+    manufacturer: str
+    unlock: tuple
+    flags: int
+    keys: tuple
+    modifiers: tuple
+    triggers: tuple
+    defaults: bytes
 
 
-def matches_minimi(desc, uid):
-    return is_minimi_candidate(desc) and uid == MINIMI_VIAL_UID
+def akt_capabilities(report):
+    # Only inspect a real Vial GetKeyboardId response. The base fields are unchanged.
+    if len(report) != 32 or not any(report[4:12]) or report[16:20] != AKT_HEADER[1:]:
+        return 0
+    flags = struct.unpack_from("<I", report, 20)[0]
+    if flags & ~KNOWN_CAPABILITIES:
+        return 0
+    if flags & BLE_DFU and not flags & BATTERY:
+        return 0
+    if flags & USB_UF2 and not flags & USB_DFU:
+        return 0
+    if flags & OUTPUT_INDICATORS and not flags & LAYER_INDICATORS:
+        return 0
+    if flags & (LOCK_INDICATORS | LAYER_INDICATORS) and not flags & RGB:
+        return 0
+    return flags
 
 
-def is_minimi(device):
+def parse_profile(report, definition):
+    flags = akt_capabilities(report)
+    info = definition.get("akatech")
+    model = definition.get("name")
+    if (not flags or not isinstance(info, dict) or info.get("protocol") != "AKT"
+            or info.get("version") != 1 or type(info.get("capabilities")) is not int
+            or info["capabilities"] != flags
+            or not isinstance(model, str) or not re.fullmatch(r"[^<>\x00-\x1f]{1,64}", model)
+            or bool(flags & RGB) != (definition.get("lighting") == "qmk_rgblight")):
+        return None
+    unlock = info.get("unlock")
+    manufacturer = info.get("manufacturer", "")
+    if (not isinstance(manufacturer, str) or not re.fullmatch(r"[^<>\x00-\x1f]{0,64}", manufacturer)
+            or not isinstance(unlock, list) or len(unlock) != 2 or unlock[0] == unlock[1]
+            or not all(isinstance(pair, list) and len(pair) == 2 and
+                       all(type(i) is int and 0 <= i < 255 for i in pair) for pair in unlock)):
+        return None
+    keys, mods, triggers, defaults = (), (), (), b""
+    if flags & COMBOS:
+        names, positions = info.get("keys"), info.get("modifiers")
+        values, reserved = info.get("defaults"), info.get("reserved")
+        if (not isinstance(names, list) or not 1 <= len(names) <= 64
+                or not all(isinstance(k, str) and 1 <= len(k) <= 32 for k in names)
+                or not isinstance(positions, list) or not 2 <= len(positions) <= len(names)
+                or not isinstance(values, list) or len(values) != 11
+                or not all(type(v) is int for v in positions + values + [reserved])
+                or not all(0 <= v < len(names) for v in positions + [reserved])
+                or len(set(positions)) != len(positions) or reserved in positions):
+            return None
+        keys, mods = tuple(names), tuple(positions)
+        triggers = tuple(i for i in range(len(keys)) if i not in mods and i != reserved)
+        if (len(set(values[:7])) != 7 or not set(values[:2]) <= set(mods)
+                or not set(values[2:7]) <= set(triggers)
+                or not all(1 <= seconds <= COMBO_MAX_SECONDS for seconds in values[7:])):
+            return None
+        if not flags & BATTERY:
+            values = values.copy()
+            values[2] |= COMBO_DISABLED
+        defaults = bytes(values)
+    return AktProfile(int.from_bytes(report[4:12], "little"), model, manufacturer,
+                      tuple(map(tuple, unlock)), flags, keys, mods, triggers, defaults)
+
+
+def supports_akt(device, feature=KNOWN_CAPABILITIES):
+    """Match a verified device advertising any bit in the requested mask."""
     keyboard = getattr(device, "keyboard", None)
-    return matches_minimi(getattr(device, "desc", None), getattr(keyboard, "keyboard_id", None))
+    profile = getattr(keyboard, "akt_profile", None)
+    return (isinstance(profile, AktProfile) and not getattr(keyboard, "sideload", False)
+            and profile.uid == getattr(keyboard, "keyboard_id", None) and bool(profile.flags & feature))
 
 
 OPCODE = {"Read": 0, "Status": 0, "Defaults": 1, "Preview": 2, "Save": 3,
           "Toggle": 4, "ReadCombos": 5, "ApplyCombos": 6, "Firmware": 7, "PrepareDFU": 8,
           "FirmwareVersion": 9, "StartTrial": 11, "ConfirmTrial": 12, "RollbackTrial": 14,
-          "ChangeUpload": 15, "DfuAuth": 16}
+          "ChangeUpload": 15, "DfuAuth": 16, "Uf2": 17, "ReleaseVial": 18}
+
+# The firmware checks its current disconnect policy at exit. No last-minute
+# status request is possible once the browser starts tearing the page down.
+RELEASE_ON_EXIT = 0xff
+
+
+def exit_release_report(pin):
+    if not pin:
+        return b""
+    return (AKT_HEADER + bytes((OPCODE["ReleaseVial"], 0, 0xff, pin, RELEASE_ON_EXIT))).ljust(32, b"\0")
 
 
 def write_payload(values, revision):
@@ -119,7 +249,7 @@ def valid_unlock_progress(left, maximum, phase):
 
 
 def valid_unlock_poll(data):
-    """MiniMi++ reports tenths remaining and the physical hold phase in bytes 2 and 3."""
+    """AKT reports tenths remaining and the physical hold phase in bytes 2 and 3."""
     if len(data) != 32:
         return False
     unlocked, pending, left, phase = data[:4]
@@ -163,8 +293,8 @@ class MiniMiProtocol:
     def request(self, kb, action, payload=b""):
         opcode = OPCODE[action]
         self.sequence = (self.sequence + 1) % 256
-        prefix = bytes([8, 0, 77, 80, MP_VERSION, opcode, self.sequence])
-        # Do not replay a toggle or Apply after a timeout.
+        prefix = AKT_HEADER + bytes([opcode, self.sequence])
+        # hid_send defaults to one attempt. Never replay a write after a timeout.
         reply = bytes(kb.usb_send(kb.dev, prefix + bytes([255]) + payload))
         if len(reply) != 32 or reply[:7] != prefix or reply[7] == 255:
             raise ValueError("No reply. Check the active connection, unlock the keyboard and read again.")
@@ -179,79 +309,58 @@ class UnsupportedFirmware(ValueError):
     pass
 
 
+def firmware_identity(reply):
+    if len(reply) != 32 or reply[7] or not any(reply[8:]):
+        raise UnsupportedFirmware("Invalid firmware identity response.")
+    major, minor, revision, build = struct.unpack_from("<BBHI", reply, 8)
+    return f"{major}.{minor}.{revision}+{build}", reply[16:].hex() if any(reply[16:]) else None
+
+
 class FirmwareStatus:
-    UF2, MCUBOOT = 1, 2
-    (UNAVAILABLE, READY, ARMED, RECEIVING, RECEIVED, TESTING, BUSY,
-     NO_POWER, NO_PEER, UNKNOWN_LOADER, SMALL_MTU, NO_SERVICE, TRIAL_NO_POWER) = range(13)
+    (UNAVAILABLE, READY, RECEIVING, RECEIVED, TESTING, BUSY, NO_POWER, NO_PEER,
+     UNKNOWN_LOADER, SMALL_MTU, NO_SERVICE, TRIAL_NO_POWER) = range(12)
 
     def __init__(self, reply):
-        if len(reply) != 32 or reply[7] or (reply[8], reply[9]) not in (
-                (2, self.UF2), (2, self.MCUBOOT), (3, self.MCUBOOT), (4, self.MCUBOOT),
-                (5, self.MCUBOOT), (6, self.MCUBOOT), (7, self.MCUBOOT),
-                (8, self.UF2), (8, self.MCUBOOT)):
-            raise UnsupportedFirmware("Unsupported DFU protocol. Install compatible firmware for this keyboard.")
-        self.independent_unlock = reply[8] == 8
-        self.usb_signed = reply[9] == self.MCUBOOT and reply[8] >= 3
-        self.trial_controls = self.usb_signed and reply[8] >= 4
-        self.separate_deadlines = self.usb_signed and reply[8] >= 5
-        self.trial_rollback = self.usb_signed and reply[8] >= 6
-        self.can_replace = self.usb_signed and reply[8] >= 7
-        self.layout, self.typing, self.config, self.state, self.seconds = reply[9:14]
-        self.unlocked = reply[14] == 1
-        self.transferring = self.separate_deadlines and self.state == self.RECEIVING and not self.seconds
-        self.loader = reply[15:24].rstrip(b"\0").decode("ascii")
+        if len(reply) != 32 or reply[7]:
+            raise ValueError("Invalid firmware status.")
+        self.typing, self.config, self.state, self.seconds, authorized = reply[8:13]
+        self.unlocked = bool(authorized)
+        self.transferring = self.state == self.RECEIVING and not self.seconds
+        self.loader = reply[13:24].rstrip(b"\0").decode("ascii")
         self.window = reply[24:32]
-        if ((self.trial_controls and self.state == self.ARMED)
-                or max(self.typing, self.config) > 3 or self.state > self.TRIAL_NO_POWER or reply[14] > 1
+        if (max(self.typing, self.config) > 3 or self.state > self.TRIAL_NO_POWER or authorized > 1
                 or not re.fullmatch(r"[0-9A-Za-z.+-]*", self.loader)):
             raise ValueError("Invalid firmware status.")
 
-    def version_label(self, reply):
-        # The version is informational. DFU capability comes from the status schema.
-        if len(reply) == 32 and reply[7] == 0:
-            label = reply[8:].rstrip(b"\0")
-            if not label:
-                return "Not reported"
-            if self.layout == self.UF2 and re.fullmatch(b"[0-9a-f]+(-dirty)?", label):
-                return "Build " + label.decode("ascii")
-            if self.layout == self.MCUBOOT and re.fullmatch(rb"[0-9]+\.[0-9]+\.[0-9]+\+[0-9]+", label):
-                return label.decode("ascii")
-        raise UnsupportedFirmware("Invalid firmware version response.")
+    @property
+    def trial(self):
+        return self.state in (self.TESTING, self.TRIAL_NO_POWER)
 
     @property
     def bootloader(self):
-        if self.layout == self.UF2:
-            return "UF2 layout (version unknown)"
         if not self.loader or self.state == self.UNKNOWN_LOADER:
             return "MCUboot (unverified)"
         return "MCUboot " + self.loader
 
     @property
     def usb(self):
-        if self.typing != 0 or self.config != 0:
-            return False
-        if self.layout == self.UF2:
-            return self.state == self.READY
-        return self.usb_signed and self.signed_ready
+        return self.typing == self.config == 0 and self.signed_ready
 
     @property
     def signed_ready(self):
-        return (self.layout == self.MCUBOOT and bool(self.loader) and not self.transferring
-                and (self.state in (self.READY, self.RECEIVING)
-                     or (self.trial_controls and self.state in (self.RECEIVED, self.TESTING))))
+        return (bool(self.loader) and not self.transferring
+                and self.state in (self.READY, self.RECEIVING, self.RECEIVED, self.TESTING))
 
     @property
     def ble_power_ready(self):
         # Use the keyboard's gate, never a cached host battery percentage.
         # Loader and swap failures can precede the firmware's power check.
-        if self.layout != self.MCUBOOT or self.config == 0 or self.typing != self.config:
+        if self.config == 0 or self.typing != self.config:
             return None
         if self.state in (self.NO_POWER, self.TRIAL_NO_POWER):
             return False
-        if self.state in (self.READY, self.ARMED, self.RECEIVING, self.RECEIVED,
+        if self.state in (self.READY, self.TESTING, self.RECEIVING, self.RECEIVED,
                           self.NO_PEER, self.SMALL_MTU, self.NO_SERVICE):
-            return True
-        if self.state == self.TESTING and self.usb_signed:
             return True
         return None
 

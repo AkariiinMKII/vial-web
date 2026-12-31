@@ -30,11 +30,8 @@ if "add_akatech_about(self)" not in text:
     text = text.replace(anchor, anchor + """
         from editor.minimi import add_akatech_about
         add_akatech_about(self)""")
-# The desktop launcher reuses its patched checkout on every start.
-text = text.replace('(self.minimi, "Custom"), (self.mod_combos, "Mod Combos"),',
-                    '(self.mod_combos, "Mod Combos"), (self.minimi, "Custom"),')
 # HIDAPI can still list the inactive USB interface and paired Bluetooth profiles.
-if not args.web and "MiniMi++ connection unavailable" not in text:
+if not args.web and "Keyboard connection unavailable" not in text:
     anchor = "        except ProtocolError:"
     if text.count(anchor) != 1:
         raise SystemExit("Unsupported Vial device selection revision")
@@ -45,7 +42,7 @@ if not args.web and "MiniMi++ connection unavailable" not in text:
             self.autorefresh.select_device(-1)
             self.rebuild()
             self.refresh_tabs()
-            QMessageBox.warning(self, "MiniMi++ connection unavailable",
+            QMessageBox.warning(self, "Keyboard connection unavailable",
                                 "Check the USB or Bluetooth connection used for Vial, "
                                 "then click Refresh and choose the matching device.")
             return
@@ -55,7 +52,7 @@ if "from editor.minimi import MiniMiLighting as RGBConfigurator" not in text:
     if text.count(anchor) != 1:
         raise SystemExit("Unsupported Vial lighting editor revision")
     text = text.replace(anchor, "from editor.minimi import MiniMiLighting as RGBConfigurator")
-if args.web and "def update_bootloader_action(" not in text:
+if "def update_bootloader_action(" not in text:
     action = "        self.security_menu.addAction(keyboard_reset_act)"
     reboot = "    def reboot_to_bootloader(self):"
     if text.count(action) != 1 or text.count(reboot) != 1:
@@ -65,25 +62,28 @@ if args.web and "def update_bootloader_action(" not in text:
         self.minimi.transport_changed.connect(self.update_bootloader_action)""")
     text = text.replace(reboot, """    def update_bootloader_action(self, transport):
         device = self.minimi.device
-        usb_required = is_minimi(device) and transport != "USB"
-        label = tr("MenuSecurity", "Reboot to bootloader")
+        recovery = supports_akt(device, USB_UF2)
+        visible = recovery or not supports_akt(device)
+        self.keyboard_reset_act.setVisible(visible)
+        usb_required = recovery and transport != "USB"
+        label = "Enter UF2 bootloader…" if recovery else tr("MenuSecurity", "Reboot to bootloader")
         self.keyboard_reset_act.setText(label + " (USB required)" if usb_required else label)
-        self.keyboard_reset_act.setEnabled(not usb_required)
+        self.keyboard_reset_act.setEnabled(visible and not usb_required)
 
 """ + reboot)
 if "from editor.minimi_firmware import FirmwareUpgrade" not in text:
     for anchor, replacement in [
         ("from editor.minimi import MiniMi, ModCombos", "from editor.minimi import MiniMi, ModCombos\n"
-         "from editor.minimi_firmware import FirmwareUpgrade\nfrom editor.minimi_protocol import is_minimi"),
+         "from editor.minimi_firmware import FirmwareUpgrade\nfrom editor.minimi_protocol import DFU, USB_UF2, supports_akt"),
         ("self.minimi = MiniMi(self.combobox_devices)", "self.minimi = MiniMi(self.combobox_devices)\n"
          "        self.minimi_upgrade = FirmwareUpgrade()"),
         ('(self.minimi, "Custom"),', '(self.minimi, "Custom"), (self.minimi_upgrade, "Firmware Upgrade"),'),
         ("self.minimi, self.qmk_settings,", "self.minimi, self.minimi_upgrade, self.qmk_settings,"),
         ("    def reboot_to_bootloader(self):", """    def reboot_to_bootloader(self):
         device = self.autorefresh.current_device
-        if is_minimi(device):
-            if device is self.minimi_upgrade.device:
-                self.minimi_upgrade.start_usb()
+        if supports_akt(device):
+            if supports_akt(device, USB_UF2) and device is self.minimi_upgrade.device:
+                self.minimi_upgrade.start_uf2()
             return"""),
     ]:
         if text.count(anchor) != 1:
@@ -95,32 +95,32 @@ if args.web and 'desc.get("resume_trial")' not in text:
         raise SystemExit("Unsupported Vial Web startup sequence")
     text = text.replace(ready, ready + """
             device = self.autorefresh.current_device
-            if is_minimi(device) and device.desc.get("resume_trial"):
+            if supports_akt(device, DFU) and device.desc.get("resume_trial"):
                 for i in range(self.tabs.count()):
                     if self.tabs.widget(i).editor is self.minimi_upgrade:
                         self.tabs.setCurrentIndex(i)
                         break""")
-# Keep upstream Lock for other keyboards. Only MiniMi++ uses verified lock status.
+# Keep upstream Lock for other keyboards. Use verified lock status on AKT keyboards.
 if "self.minimi_upgrade.lock_device(" not in text:
     handler = """    def lock_keyboard(self):
         if isinstance(self.autorefresh.current_device, VialKeyboard):
             self.autorefresh.current_device.keyboard.lock()"""
-    refresh = "\n            self.minimi_upgrade.refresh_security(self.autorefresh.current_device)"
+    refresh = """
+            if supports_akt(self.autorefresh.current_device, DFU):
+                self.minimi_upgrade.refresh_security(self.autorefresh.current_device)"""
     unlock = """    def unlock_keyboard(self):
         if isinstance(self.autorefresh.current_device, VialKeyboard):
             Unlocker.unlock(self.autorefresh.current_device.keyboard)"""
     if text.count(handler) != 1 or text.count(unlock) != 1:
         raise SystemExit("Unsupported Vial security handlers")
-    text = text.replace(handler + refresh, handler)
     text = text.replace(handler, """    def lock_keyboard(self):
         device = self.autorefresh.current_device
         if isinstance(device, VialKeyboard):
-            if is_minimi(device):
+            if supports_akt(device, DFU):
                 self.minimi_upgrade.lock_device(device)
             else:
                 device.keyboard.lock()""")
-    if unlock + refresh not in text:
-        text = text.replace(unlock, unlock + refresh)
+    text = text.replace(unlock, unlock + refresh)
 if "from editor.minimi_keymap import MiniMiKeymap" not in text:
     for before, after in [
         ("from editor.keymap_editor import KeymapEditor", "from editor.minimi_keymap import MiniMiKeymap as KeymapEditor"),
@@ -144,18 +144,46 @@ if "from editor.minimi_legend import draw_legend" not in source:
     compile(source, str(widget), "exec")
     widget.write_text(source)
 compile(text, str(window), "exec")
-for name in ("minimi", "minimi_protocol", "minimi_panel", "minimi_custom", "minimi_combos", "minimi_firmware",
+for name in ("akt_unlock", "minimi", "minimi_protocol", "minimi_panel", "minimi_custom", "minimi_combos", "minimi_firmware",
              "minimi_keymap", "minimi_legend"):
     module = Path(__file__).with_name(name + ".py")
     compile(module.read_text(), str(module), "exec")
     shutil.copyfile(module, root / "editor" / module.name)
+if not args.web and "self.minimi.release_on_close()" not in text:
+    anchor = "    def closeEvent(self, e):"
+    if text.count(anchor) != 1:
+        raise SystemExit("Unsupported Vial close handler")
+    text = text.replace(anchor, anchor + """
+        if self.minimi.device is self.autorefresh.current_device:
+            self.minimi.release_on_close()""")
 window.write_text(text)
 # Both clients must reject a cancelled or expired unlock and abort the pending edit.
 from web_unlock import install_unlock_cancellation
 install_unlock_cancellation(root)
 
+# Parse the optional AKT extension only from the HID response for this layout.
+# A file override or stale metadata from an earlier reload cannot grant access.
+from web_unlock import replace
+comm = root / "protocol" / "keyboard_comm.py"
+replace(comm, "        self.sideload = False\n        if sideload_json is not None:", """        self.sideload = False
+        self.akt_profile = None
+        if sideload_json is not None:""")
+replace(comm, "            # get the size", """            identity = bytes(data)
+            # get the size""")
+replace(comm, "            payload = json.loads(lzma.decompress(payload))", """            payload = json.loads(lzma.decompress(payload))
+            from editor.minimi_protocol import parse_profile
+            self.akt_profile = parse_profile(identity, payload)""")
+device = root / "vial_device.py"
+anchor = "        self.keyboard = Keyboard(self.dev)\n        self.keyboard.reload(override_json)"
+replace(device, anchor, anchor + """
+        if self.keyboard.akt_profile:
+            profile = self.keyboard.akt_profile
+            self.desc["product_string"] = profile.model
+            if profile.manufacturer:
+                self.desc["manufacturer_string"] = profile.manufacturer""")
+
 if args.web:
-    # Keep channel-specific GAP names out of the Vial device title.
+    # Release the temporary browser lock after a standard Vial identity reply.
     proxy = root / "hidproxy.py"
     source = proxy.read_text()
     if "vialglue.standard_device()" not in source:
@@ -163,29 +191,23 @@ if args.web:
             uid = data[4:12]"""
         if source.count(anchor) != 1:
             raise SystemExit("Unsupported Vial Web UID probe")
-        source = source.replace(anchor, """            from editor.minimi_protocol import is_minimi_candidate, matches_minimi
-            candidate = is_minimi_candidate(desc)
+        source = source.replace(anchor, """            from editor.minimi_protocol import akt_capabilities, cancel_interrupted_unlock
             try:
-                data = hid_send(dev, struct.pack("BB", CMD_VIA_VIAL_PREFIX, CMD_VIAL_GET_KEYBOARD_ID),
-                                retries=3 if candidate else 20)
+                data = hid_send(dev, struct.pack("BB", CMD_VIA_VIAL_PREFIX, CMD_VIAL_GET_KEYBOARD_ID), retries=20)
             except RuntimeError:
-                if not candidate:
-                    raise
-                vialglue.fatal_error("MiniMi++ did not respond. Reload Vial and choose the keyboard's active USB or Bluetooth output.")
+                vialglue.fatal_error("Keyboard did not respond. Reload Vial and choose the active connection.")
                 return []
             uid = data[4:12]
-            if matches_minimi(desc, int.from_bytes(uid, "little")):
-                from editor.minimi_protocol import cancel_interrupted_unlock
+            if akt_capabilities(data):
                 try:
                     ready = cancel_interrupted_unlock(dev, hid_send)
                 except (RuntimeError, OSError, ValueError):
-                    vialglue.fatal_error("Could not verify MiniMi++ lock status. Check the connection and retry.")
+                    vialglue.fatal_error("Could not verify the keyboard lock. Check the connection and retry.")
                     return []
                 if not ready:
-                    vialglue.fatal_error("MiniMi++ is still waiting for unlock. Disconnect and reconnect the active USB or Bluetooth link, then retry.")
+                    vialglue.fatal_error("The keyboard is still waiting for unlock. Disconnect and reconnect the active USB or Bluetooth link, then retry.")
                     return []
-                desc.update(manufacturer_string="AkaTech", product_string="MiniMi++")
-            elif candidate:
+            else:
                 vialglue.standard_device()""")
     if "def close(self):" not in source:
         anchor = "        def write(self, data):"
@@ -205,47 +227,20 @@ if args.web:
     sys.exit(0)
 
 # Some Bluetooth HID stacks expose an address instead of the DIS serial marker.
-# Restrict fallback discovery to the MiniMi++ vendor collection.
+# Only include the vendor Raw HID collection. Keep VIA stacks and sideloads first.
 util = root / "util.py"
 source = util.read_text()
-# Refresh the generated discovery hook on repeated desktop installs.
-marker = "def find_vial_devices("
-loop = "    for dev in hid.enumerate():"
-if source.count(marker) != 1 or source.count(loop) != 1:
-    raise SystemExit("Unsupported Vial device discovery revision")
-if "def minimi_transport(" in source:
-    source = source[:source.index("def minimi_transport(")] + source[source.index(marker):]
-    start = source.index(loop) + len(loop)
-    end = source.index('        if dev["vendor_id"] == sideload_vid', start)
-    source = source[:start] + "\n" + source[end:]
-helper = """def minimi_transport(dev):
-    from editor.minimi_protocol import is_minimi_candidate
-    if not is_minimi_candidate(dev) or (dev.get("usage_page"), dev.get("usage")) != (0xFF60, 0x61):
-        return None
-    return {1: "USB", 2: "BLE"}.get(dev.get("bus_type"))
-
-
-"""
-source = source.replace(marker, helper + marker)
-source = source.replace(loop, loop + """
-        transport = minimi_transport(dev)
-        if transport:
-            dev = dict(dev, minimi_transport=transport)
-            if transport == "BLE" and is_rawhid(dev, quiet):
-                filtered.append(VialKeyboard(dev))
-                continue""")
-compile(source, str(util), "exec")
-util.write_text(source)
-
-device = root / "vial_device.py"
-source = device.read_text()
-if "if is_minimi(self):" not in source:
-    anchor = "        self.keyboard = Keyboard(self.dev)\n        self.keyboard.reload(override_json)"
-    if source.count(anchor) != 1:
-        raise SystemExit("Unsupported Vial keyboard initialization")
-    source = source.replace(anchor, anchor + """
-        from editor.minimi_protocol import is_minimi
-        if is_minimi(self):
-            self.desc.update(manufacturer_string="AkaTech", product_string="MiniMi++")""")
-    compile(source, str(device), "exec")
-    device.write_text(source)
+if "minimi_transport=transport" not in source:
+    loop = "    for dev in hid.enumerate():"
+    tail = "                filtered.append(VialKeyboard(dev, via_stack=True))"
+    if source.count(loop) != 1 or source.count(tail) != 1:
+        raise SystemExit("Unsupported Vial device discovery revision")
+    source = source.replace(loop, loop + """
+        transport = {1: "USB", 2: "BLE"}.get(dev.get("bus_type"))
+        if transport and (dev.get("usage_page"), dev.get("usage")) == (0xFF60, 0x61):
+            dev = dict(dev, minimi_transport=transport)""")
+    source = source.replace(tail, tail + """
+        elif dev.get("minimi_transport") == "BLE" and is_rawhid(dev, quiet):
+            filtered.append(VialKeyboard(dev))""")
+    compile(source, str(util), "exec")
+    util.write_text(source)

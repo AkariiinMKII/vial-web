@@ -100,6 +100,20 @@ void vialglue_set_device_desc(const char *s) {
     g_device_desc = s;
 }
 
+// Prepare a single optional report while the Python worker is still available.
+static PyObject *vialglue_exit_release(PyObject *self, PyObject *args) {
+    const uint8_t *data;
+    Py_ssize_t size;
+    if (!PyArg_ParseTuple(args, "y#", &data, &size))
+        return NULL;
+    if (size && size != 32)
+        return PyErr_Format(PyExc_ValueError, "Invalid exit report size");
+    EM_ASM({
+        postMessage({cmd: "exit_release", data: $1 ? HEAPU8.slice($0, $0 + $1) : null});
+    }, data, (int)size);
+    Py_RETURN_NONE;
+}
+
 static PyObject *vialglue_host_poll(PyObject *self, PyObject *args) {
     int delay;
     if (!PyArg_ParseTuple(args, "i", &delay))
@@ -123,15 +137,17 @@ static PyObject * vialglue_unlock_cancelled(PyObject *self, PyObject *args) {
 }
 
 static PyObject * vialglue_dfu_prompt(PyObject *self, PyObject *args) {
-    const char *stage, *left = "", *right = "";
+    const char *stage;
     int seconds;
-    if (!PyArg_ParseTuple(args, "si|ss", &stage, &seconds, &left, &right))
+    const char *reference = NULL;
+    if (!PyArg_ParseTuple(args, "si|z", &stage, &seconds, &reference))
         return NULL;
-    if (!strcmp(stage, "unlock") || !strcmp(stage, "dfu_unlock")) atomic_store(&cancel_unlock, 0);
+    if (!strcmp(stage, "unlock") || !strcmp(stage, "dfu_unlock") || !strcmp(stage, "uf2_unlock"))
+        atomic_store(&cancel_unlock, 0);
     EM_ASM({
         postMessage({cmd: "dfu_prompt", stage: UTF8ToString($0), seconds: $1,
-                     left: UTF8ToString($2), right: UTF8ToString($3)});
-    }, stage, seconds, left, right);
+                     reference: $2 ? UTF8ToString($2) : null});
+    }, stage, seconds, reference);
     Py_RETURN_NONE;
 }
 
@@ -146,13 +162,13 @@ static PyObject * vialglue_dfu_decision(PyObject *self, PyObject *args) {
 }
 
 static PyObject * vialglue_dfu_upload(PyObject *self, PyObject *args) {
-    const char *window_id, *version;
+    const char *window_id, *version, *target;
     int usb;
-    if (!PyArg_ParseTuple(args, "ssp", &window_id, &version, &usb))
+    if (!PyArg_ParseTuple(args, "ssps", &window_id, &version, &usb, &target))
         return NULL;
     EM_ASM({
-        postMessage({cmd: "dfu_upload", windowId: UTF8ToString($0), version: UTF8ToString($1), usb: !!$2});
-    }, window_id, version, usb);
+        postMessage({cmd: "dfu_upload", windowId: UTF8ToString($0), version: UTF8ToString($1), usb: !!$2, target: UTF8ToString($3)});
+    }, window_id, version, usb, target);
     Py_RETURN_NONE;
 }
 
@@ -244,6 +260,7 @@ static PyMethodDef VialglueMethods[] = {
     {"read_device",  vialglue_read_device, METH_VARARGS, ""},
     {"standard_device", vialglue_standard_device, METH_NOARGS, ""},
     {"close_device", vialglue_close_device, METH_NOARGS, ""},
+    {"exit_release", vialglue_exit_release, METH_VARARGS, ""},
     {"host_poll", vialglue_host_poll, METH_VARARGS, ""},
     {"dfu_prompt", vialglue_dfu_prompt, METH_VARARGS, ""},
     {"dfu_decision", vialglue_dfu_decision, METH_VARARGS, ""},
