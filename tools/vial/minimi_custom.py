@@ -12,6 +12,7 @@ from editor.minimi_protocol import (
     ALT_GUI, ALT_GUI_LEFT, ALT_GUI_RIGHT, decode_mapping, host_label,
     AUTO_USB, HOST, INDEPENDENT_VIAL, OPTIONS, REVISION, TIMEOUT_DISABLED,
     BATTERY, CHANNEL_SEPARATION, CONNECTIVITY, LAYER_INDICATORS, LOCK_INDICATORS,
+    DISCONNECT_INACTIVE, DISCONNECT_ENABLED, ANDROID_ONLY, EXPERIMENTAL_FLAGS,
     LAYER3_COLOR, LAYER3_OUTPUT, USB_INDICATOR, BLE_INDICATOR, OUTPUT_INDICATORS,
     OS_DETECTION, POWER, RGB, SWAP, custom_mask, merge_options, supports_akt, reset_section, write_payload,
 )
@@ -187,6 +188,23 @@ class MiniMi(MiniMiPanel):
         choices = QVBoxLayout()
         choices.addWidget(self.auto_swap)
         choices.addWidget(self.hide_locks_on_apple)
+        self.disconnect_row = QWidget()
+        disconnect = QHBoxLayout(self.disconnect_row)
+        disconnect.setContentsMargins(0, 0, 0, 0)
+        self.disconnect_inactive = QCheckBox("Disconnect from")
+        self.disconnect_inactive.setAccessibleName("Disconnect inactive Bluetooth devices")
+        self.disconnect_scope = PanelComboBox()
+        self.disconnect_scope.setAccessibleName("Bluetooth devices to disconnect")
+        self.disconnect_scope.addItem("all", 0)
+        self.disconnect_scope.addItem("Android", ANDROID_ONLY)
+        self.disconnect_suffix = QLabel("devices when inactive.")
+        disconnect.addWidget(self.disconnect_inactive)
+        disconnect.addWidget(self.disconnect_scope)
+        disconnect.addWidget(self.disconnect_suffix)
+        disconnect.addStretch()
+        choices.addWidget(self.disconnect_row)
+        self.disconnect_note = note("")
+        choices.addWidget(self.disconnect_note)
         choices.addWidget(self.independent_vial)
         row = QHBoxLayout()
         row.addLayout(choices, 1)
@@ -279,10 +297,10 @@ class MiniMi(MiniMiPanel):
             self.buttons[action] = button
         # Each LED group sends off before on.
         self.indicators = [field for pair in self.lock_pairs for field in pair] + self.layer_colors
-        for picker in (*self.indicators, self.idle_interval, self.deep_sleep_interval):
+        for picker in (*self.indicators, self.idle_interval, self.deep_sleep_interval, self.disconnect_scope):
             picker.currentIndexChanged.connect(self.changed)
         for toggle in (self.show_locks, self.hold_locks_on_layer, self.layer3_output,
-                       self.auto_swap, self.hide_locks_on_apple,
+                       self.auto_swap, self.hide_locks_on_apple, self.disconnect_inactive,
                        self.idle_enabled, self.deep_sleep_enabled, self.auto_switch_to_usb, self.independent_vial):
             toggle.toggled.connect(self.changed)
         self.lock_timeout.valueChanged.connect(self.changed)
@@ -302,6 +320,16 @@ class MiniMi(MiniMiPanel):
         )
 
     def update_controls(self):
+        disconnect = self.disconnect_inactive.isChecked()
+        self.disconnect_scope.setEnabled(disconnect and self.disconnect_scope.count() > 1)
+        self.disconnect_suffix.setEnabled(disconnect)
+        self.disconnect_note.setVisible(disconnect and supports_akt(self.device, DISCONNECT_INACTIVE))
+        hint = "Bluetooth pairings are kept. Switching back may take a moment."
+        if self.disconnect_scope.currentData() == ANDROID_ONLY:
+            hint += " Only devices identified as Android will disconnect."
+        if self.independent_vial.isChecked():
+            hint += " The independent Vial connection stays active."
+        self.disconnect_note.setText(hint)
         # With only one indicator group the other transport still uses this color.
         self.layer_colors[2].setEnabled(
             self.output_indicators != OUTPUT_INDICATORS or not self.layer3_output.isChecked()
@@ -341,6 +369,7 @@ class MiniMi(MiniMiPanel):
         layers = supports_akt(device, LAYER_INDICATORS)
         detect = supports_akt(device, OS_DETECTION)
         separate = supports_akt(device, CHANNEL_SEPARATION)
+        disconnect = supports_akt(device, DISCONNECT_INACTIVE)
         swap = supports_akt(device, SWAP)
         connectivity = supports_akt(device, CONNECTIVITY)
         flags = device.keyboard.akt_profile.flags if self.valid() else 0
@@ -365,8 +394,14 @@ class MiniMi(MiniMiPanel):
         self.hide_locks_on_apple.setVisible(detect and locks)
         self.independent_vial.setVisible(separate)
         self.separation_hint.setVisible(separate)
-        self.experimental_section.setVisible(detect or separate)
-        self.reset_buttons["Experimental"].setVisible(separate or (detect and (swap or locks)))
+        self.disconnect_row.setVisible(disconnect)
+        self.disconnect_note.hide()
+        if detect and self.disconnect_scope.count() == 1:
+            self.disconnect_scope.addItem("Android", ANDROID_ONLY)
+        elif not detect and self.disconnect_scope.count() == 2:
+            self.disconnect_scope.removeItem(1)
+        self.experimental_section.setVisible(detect or separate or disconnect)
+        self.reset_buttons["Experimental"].setVisible(disconnect or separate or (detect and (swap or locks)))
         self.connectivity_section.setVisible(connectivity)
         self.power_section.setVisible(supports_akt(device, POWER))
         paused = []
@@ -378,7 +413,7 @@ class MiniMi(MiniMiPanel):
         self.power_note.setText(f"On battery, {idle}. USB power wakes Idle.\n"
                                 "Deep sleep also requires battery power. Travel mode has its own 5 s timer.")
         self.status_panel.setVisible(detect)
-        self.divider.setVisible(separate or swap or locks)
+        self.divider.setVisible(disconnect or separate or swap or locks)
         values = (self.configuration, self.output, self.host, self.mapping)
         for i, available in enumerate((separate, True, True, swap)):
             visible = detect and available
@@ -430,7 +465,9 @@ class MiniMi(MiniMiPanel):
             self.auto_swap.isChecked(), self.hide_locks_on_apple.isChecked(),
             timer(self.deep_sleep_enabled, self.deep_sleep_interval),
             (AUTO_USB if self.auto_switch_to_usb.isChecked() else 0)
-            | (INDEPENDENT_VIAL if self.independent_vial.isChecked() else 0),
+            | (INDEPENDENT_VIAL if self.independent_vial.isChecked() else 0)
+            | (DISCONNECT_ENABLED if self.disconnect_inactive.isChecked() else 0)
+            | self.disconnect_scope.currentData(),
             timer(self.idle_enabled, self.idle_interval),
         ))
 
@@ -447,7 +484,7 @@ class MiniMi(MiniMiPanel):
         if (len(indicator_values) != len(self.indicators) or -1 in indices or min(deep_sleep_index, idle_index) < 0
                 or not self.lock_timeout.minimum() <= lock_timeout_ticks <= self.lock_timeout.maximum()
                 or max(hold_locks_on_layer, hide_locks, auto_swap, hide_locks_on_apple) > 1
-                or connection_flags & ~(AUTO_USB | INDEPENDENT_VIAL)):
+                or connection_flags & ~(AUTO_USB | EXPERIMENTAL_FLAGS)):
             raise ValueError("Invalid settings received. Check the keyboard firmware.")
         self.loading = True
         try:
@@ -461,6 +498,8 @@ class MiniMi(MiniMiPanel):
             self.hide_locks_on_apple.setChecked(bool(hide_locks_on_apple))
             self.auto_switch_to_usb.setChecked(bool(connection_flags & AUTO_USB))
             self.independent_vial.setChecked(bool(connection_flags & INDEPENDENT_VIAL))
+            self.disconnect_inactive.setChecked(bool(connection_flags & DISCONNECT_ENABLED))
+            self.disconnect_scope.setCurrentIndex(self.disconnect_scope.findData(connection_flags & ANDROID_ONLY))
             self.idle_enabled.setChecked(not (idle_setting & TIMEOUT_DISABLED))
             self.idle_interval.setCurrentIndex(idle_index)
             self.deep_sleep_enabled.setChecked(not (deep_sleep_setting & TIMEOUT_DISABLED))

@@ -3,12 +3,12 @@ from functools import lru_cache
 
 from PyQt5.QtCore import QSize, Qt
 from PyQt5.QtGui import QColor, QIcon, QPainter, QPixmap
-from PyQt5.QtWidgets import QHBoxLayout, QLabel, QToolButton, QWidget
+from PyQt5.QtWidgets import QGridLayout, QHBoxLayout, QLabel, QToolButton, QWidget
 
 from editor.keymap_editor import KeymapEditor
 from editor.minimi_protocol import (
     ALT_GUI_LEFT, ALT_GUI_RIGHT, CTRL_GUI_LEFT, CTRL_GUI_RIGHT,
-    CTRL_CAPS, GRAVE_ESC, BACKSLASH_BACKSPACE, SWAP, supports_akt, swap_usages,
+    CTRL_CAPS, GRAVE_ESC, BACKSLASH_BACKSPACE, GUI_OFF, SWAP, supports_akt, swap_usages,
 )
 from keycodes.keycodes import Keycode
 from util import KeycodeDisplay
@@ -20,6 +20,8 @@ decode_binding = lru_cache(maxsize=256)(Keycode.deserialize)
 
 
 def usage_label(usage):
+    if usage is None:
+        return "Off"
     if usage == 0x39:
         return "Caps"
     return KeycodeDisplay.get_label(Keycode.serialize(usage)).split("\n")[-1]
@@ -37,6 +39,8 @@ def modifier_label(mods, mapping):
         usage = base + i
         output = mapping.get(usage, usage)
         affected |= usage != output
+        if output is None:
+            continue
         if output == 0x39:  # Left Ctrl can become a regular key.
             labels.append("Caps")
         else:
@@ -49,14 +53,14 @@ def modifier_label(mods, mapping):
 
 
 def output_label(code, mapping):
-    """Preview the applied HID permutation without editing the saved binding."""
+    """Preview the effective HID output without editing the saved binding."""
     raw = decode_binding(code)
     if raw in (0x7c1c, 0x7c1d):  # Space Cadet Alt holds, shifted number taps
         hold, tap = (0xe2, "(") if raw == 0x7c1c else (0xe6, ")")
         return f"{usage_label(mapping[hold])}/{tap}" if hold in mapping else None
     if 0x52a0 <= raw < 0x52c0:  # One-shot modifier
         label, affected = modifier_label(raw & 31, mapping)
-        return label if affected else None
+        return (label or "Off") if affected else None
     if not 0 <= raw < 0x5000:
         return None
 
@@ -66,13 +70,14 @@ def output_label(code, mapping):
     modifier, affected = modifier_label((raw >> 8) & 31, mapping)
     if not affected and tap not in mapping:
         return None
-    label = usage_label(mapping.get(tap, tap))
-    if not label:
-        return modifier
-    return modifier + ("/" if raw >= 0x2000 else "+") + label
+    output = mapping.get(tap, tap)
+    if raw >= 0x2000:  # Mod-Tap has two independent outputs.
+        return "/".join(part for part in (modifier or "Off", usage_label(output)) if part)
+    label = usage_label(output) if output is not None else ""
+    return "+".join(part for part in (modifier, label) if part) or "Off"
 
 
-# Left and right share the same state for swaps without a side.
+# Indicators without a side share one state across both lamps.
 LAMP_SIZE = QSize(28, 14)
 INDICATORS = (
     ("Alt / GUI", "Alt and GUI", (ALT_GUI_LEFT, ALT_GUI_RIGHT)),
@@ -80,7 +85,18 @@ INDICATORS = (
     ("Ctrl / Caps", "Left Control and Caps Lock", (CTRL_CAPS,)),
     ("Grv / Esc", "Grave and Escape", (GRAVE_ESC,)),
     ("Bsls / Bksp", "Backslash and Backspace", (BACKSLASH_BACKSPACE,)),
+    ("Unknown", "Windows / Command keys", (GUI_OFF,)),
 )
+
+
+def lamp_state(applied, pending, bit):
+    if applied is None:
+        return "Unavailable"
+    if bit == GUI_OFF:
+        return "Disabled" if applied & bit else "Enabled"
+    if pending & bit:
+        return "Pending"
+    return "Swapped" if applied & bit else "Unswapped"
 
 
 def lamp_icon(left, right):
@@ -90,7 +106,7 @@ def lamp_icon(left, right):
     painter = QPainter(pixmap)
     painter.setRenderHint(QPainter.Antialiasing)
     for i, state in enumerate((left, right)):
-        color = {"Swapped": "#14a879", "Pending": "#d99519"}.get(state, "#89939e")
+        color = {"Swapped": "#14a879", "Enabled": "#14a879", "Pending": "#d99519"}.get(state, "#89939e")
         painter.setPen(QColor(color))
         painter.setBrush(Qt.NoBrush if state == "Unavailable" else QColor(color))
         painter.drawEllipse(2 + 14 * i, 2, 10, 10)
@@ -104,22 +120,32 @@ class MiniMiKeymap(KeymapEditor):
         self.mapping = {}
         self.status = None
         self.indicator = QWidget()
-        row = QHBoxLayout(self.indicator)
-        row.setContentsMargins(0, 0, 0, 0)
-        row.setSpacing(4)
-        heading = QLabel("Swap")
-        heading.setToolTip("Green means swapped. Gray means unswapped.\n"
-                           "Amber means waiting for key release. Hollow means unavailable.")
-        row.addWidget(heading)
-        row.addSpacing(12)
+        grid = QGridLayout(self.indicator)
+        grid.setContentsMargins(0, 0, 0, 0)
+        grid.setHorizontalSpacing(16)
+        grid.setVerticalSpacing(0)
+        swap_heading = QLabel("Swap")
+        swap_heading.setToolTip("Green means swapped. Gray means unswapped.\n"
+                                "Amber means waiting for key release. Hollow means status unavailable.")
+        gui_heading = QLabel("GUI")
+        gui_heading.setToolTip("Green means Windows / Command keys are enabled. Gray means disabled.\n"
+                               "Hollow means status unavailable.")
+        grid.addWidget(swap_heading, 0, 0)
+        grid.addWidget(gui_heading, 1, 0)
+        swaps = QHBoxLayout()
+        swaps.setSpacing(4)
+        grid.addLayout(swaps, 0, 1)
         self.lamps = []
-        for label, _, _ in INDICATORS:
+        for label, _, bits in INDICATORS:
             button = QToolButton()
             button.setAutoRaise(True)
             button.setToolButtonStyle(Qt.ToolButtonTextBesideIcon)
             button.setIconSize(LAMP_SIZE)
             button.setText(label)
-            row.addWidget(button)
+            if bits == (GUI_OFF,):
+                grid.addWidget(button, 1, 1, Qt.AlignLeft)
+            else:
+                swaps.addWidget(button)
             self.lamps.append(button)
         self.indicator.hide()
         self.container.parentWidget().layout().insertWidget(1, self.indicator, 0, Qt.AlignLeft)
@@ -153,9 +179,10 @@ class MiniMiKeymap(KeymapEditor):
             return
         previous = self.status[0] if self.status else None
         self.status = applied, pending
-        for button, (_, name, bits) in zip(self.lamps, INDICATORS):
-            states = ["Unavailable" if applied is None else "Pending" if pending & bit
-                      else "Swapped" if applied & bit else "Unswapped" for bit in bits]
+        for button, (label, name, bits) in zip(self.lamps, INDICATORS):
+            states = [lamp_state(applied, pending, bit) for bit in bits]
+            if bits == (GUI_OFF,):
+                button.setText({"Enabled": "On", "Disabled": "Off"}.get(states[0], label))
             detail = f"Left: {states[0]} · Right: {states[1]}" if len(bits) == 2 else states[0]
             tooltip = f"{name}\n{detail}"
             if "Pending" in states:
@@ -173,23 +200,13 @@ class MiniMiKeymap(KeymapEditor):
         if supports_akt(self.device, SWAP):
             self.refresh_outputs()
 
-    def preview_code(self, key, code):
-        # Preview the default layer stack. The function layer has both momentary
-        # layers beneath it, while each momentary layer falls back to Base.
-        if code == "KC_TRNS" and key.desc.row is not None and self.current_layer:
-            for layer in ((2, 1, 0) if self.current_layer == 3 else (0,)):
-                code = self.keyboard.layout.get((layer, key.desc.row, key.desc.col), "KC_TRNS")
-                if code != "KC_TRNS":
-                    break
-        return code
-
     def refresh_outputs(self):
         for key in self.container.widgets:
             if not self.mapping and not getattr(key, "output_label", None):
                 key.output_label = None
                 continue
             code = self.code_for_widget(key)
-            label = output_label(self.preview_code(key, code), self.mapping) if self.mapping else None
+            label = output_label(code, self.mapping) if self.mapping and code != "KC_TRNS" else None
             if label or getattr(key, "output_label", None):
                 tooltip = Keycode.tooltip(code) or code
                 key.setToolTip(f"{tooltip}\nTyping output: {label}" if label else tooltip)

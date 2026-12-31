@@ -8,7 +8,7 @@ from editor.layout_editor import LayoutEditor
 from editor.minimi_custom import MiniMi
 from editor.minimi_keymap import MiniMiKeymap, decode_binding, output_label
 from akt_fixture import PROFILE, UID
-from editor.minimi_protocol import ALT_GUI, POWER, SWAP, decode_mapping, swap_usages
+from editor.minimi_protocol import ALT_GUI, GUI_OFF, POWER, SWAP, decode_mapping, swap_usages
 from keycodes.keycodes import KEYCODES_MODIFIERS, Keycode, recreate_keyboard_keycodes
 from kle_serial import Key
 from tabbed_keycodes import TabbedKeycodes
@@ -42,6 +42,7 @@ recreate_keyboard_keycodes(keyboard)
 for first, aliases in (
     (0x7000, "CL_SWAP CL_NORM"),
     (0x7005, "LAG_SWP LAG_NRM RAG_SWP RAG_NRM"),
+    (0x7009, "GUI_ON GUI_OFF GUI_TOGG"),
     (0x700c, "GE_SWAP GE_NORM BS_SWAP BS_NORM"),
     (0x7014, "AG_SWAP AG_NORM AG_TOGG LCG_SWP LCG_NRM RCG_SWP RCG_NRM CG_SWAP CG_NORM CG_TOGG"),
 ):
@@ -96,11 +97,20 @@ app.processEvents()
 before = keyboard.layout.copy()
 original = [(key.text, key.mask_text) for key in editor.container.widgets]
 assert editor.indicator.isVisible()
-heading = editor.indicator.layout().itemAt(0).widget()
-assert heading.text() == "Swap" and heading.isVisible()
-assert editor.lamps[0].geometry().left() - heading.geometry().right() > 12
-assert len(editor.lamps) == 5
-assert all(" / " in button.text() for button in editor.lamps)
+grid = editor.indicator.layout()
+swap_heading = grid.itemAtPosition(0, 0).widget()
+gui_heading = grid.itemAtPosition(1, 0).widget()
+assert swap_heading.text() == "Swap" and gui_heading.text() == "GUI"
+assert swap_heading.isVisible() and gui_heading.isVisible()
+assert len(editor.lamps) == 6
+swaps, gui = editor.lamps[:-1], editor.lamps[-1]
+assert all(" / " in button.text() for button in swaps)
+assert gui.text() == "Unknown" and gui.isVisible()
+assert swaps[0].geometry().left() - swap_heading.geometry().right() > 12
+assert gui.geometry().left() == swaps[0].geometry().left()
+assert all(button.geometry().bottom() < gui.geometry().top() for button in swaps)
+assert swaps[-1].geometry().right() < editor.indicator.width()
+assert gui.geometry().bottom() < editor.indicator.height()
 
 
 def lamp_colors(button):
@@ -128,12 +138,14 @@ assert not any(key.output_label for key in editor.container.widgets)
 editor.switch_layer(0)
 assert editor.container.widgets[0].output_label == "LGui"
 show(0)
-assert all("Unswapped" in button.toolTip() for button in editor.lamps)
+assert all("Unswapped" in button.toolTip() for button in swaps)
+assert gui.text() == "On" and "Enabled" in gui.toolTip()
 assert "Typing output" not in editor.container.widgets[0].tooltip
 assert not any(key.output_label for key in editor.container.widgets)
 show(3)
 custom.clear_host()
 assert all("Unavailable" in button.toolTip() for button in editor.lamps)
+assert gui.text() == "Unknown" and all(color[3] == 0 for color in lamp_colors(gui))
 assert not any(key.output_label for key in editor.container.widgets)
 assert keyboard.layout == before
 assert decode_binding.cache_info().hits > 0
@@ -144,7 +156,8 @@ assert custom.mapping.text() == "Left only"
 on, off = lamp_colors(editor.lamps[0])
 assert on != off and on[3] == off[3] == 255
 assert lamp_colors(editor.lamps[1]) == (off, on)
-assert all(lamp_colors(b) == (off, off) for b in editor.lamps[2:])
+assert all(lamp_colors(b) == (off, off) for b in swaps[2:])
+assert lamp_colors(gui) == (on, on)
 assert "Left: Swapped · Right: Unswapped" in editor.lamps[0].toolTip()
 assert "Left: Unswapped · Right: Swapped" in editor.lamps[1].toolTip()
 assert [k.output_label for k in editor.container.widgets[:4]] == ["LGui", "LAlt", None, "RCtrl"]
@@ -157,8 +170,8 @@ assert output_label("KC_RCTRL", swap_usages(12)) == "RGui"
 
 # Three swaps with mirrored lamps. Ctrl/Caps crosses the HID modifier and key fields.
 show(16 | 32 | 64)
-assert all("Swapped" in b.toolTip() and "Right:" not in b.toolTip() for b in editor.lamps[2:])
-assert all(lamp_colors(b) == (on, on) for b in editor.lamps[2:])
+assert all("Swapped" in b.toolTip() and "Right:" not in b.toolTip() for b in swaps[2:])
+assert all(lamp_colors(b) == (on, on) for b in swaps[2:])
 for code, expected in {
     "KC_LCTRL": "Caps", "KC_CAPSLOCK": "LCtrl", "KC_RCTRL": None,
     "KC_ESCAPE": chr(96), "KC_GRAVE": "Esc", "KC_BSLASH": "Bksp", "KC_BSPACE": chr(92),
@@ -179,19 +192,52 @@ with patch.object(editor, "refresh_outputs", wraps=editor.refresh_outputs) as re
     show(96)
     refresh.assert_called_once()
 
-# A transparent key inherits Base on a momentary layer, then 2/1/0 on the function layer.
+# GUI Off follows the effective output, even during a deferred swap.
+show(GUI_OFF)
+assert lamp_colors(gui) == (off, off) and "Disabled" in gui.toolTip()
+assert gui.text() == "Off" and "Disabled" in gui.accessibleName()
+assert all(lamp_colors(b) == (off, off) for b in swaps)
+assert custom.swap_channel == 2 and custom.mapping.text() == "Unswapped"
+assert [key.output_label for key in editor.container.widgets[:7]] == [
+    None, "Off", None, "Off", None, "Off", "Off/B"]
+assert output_label("LGUI(KC_C)", editor.mapping) == "C"
+assert output_label("LAG(KC_D)", editor.mapping) == "LAlt+D"
+assert output_label("LCTL_T(KC_RGUI)", editor.mapping) == "LCtrl/Off"
+assert output_label("MAGIC_NO_GUI", editor.mapping) is None
+show(GUI_OFF | ALT_GUI, GUI_OFF)
+assert lamp_colors(gui) == (off, off) and "Pending" in swaps[0].toolTip()
+assert [key.output_label for key in editor.container.widgets[:7]] == [
+    "Off", "LAlt", "Off", "RAlt", "C", "RAlt", "LAlt/B"]
+assert output_label("KC_LAPO", editor.mapping) == "Off/("
+show(GUI_OFF | 4)
+assert output_label("KC_LCTRL", editor.mapping) == "Off"
+assert output_label("KC_LGUI", editor.mapping) == "LCtrl"
+show(0)
+assert lamp_colors(gui) == (on, on) and gui.text() == "On"
+assert "Enabled" in gui.accessibleName()
+assert not any(key.output_label for key in editor.container.widgets)
+assert keyboard.layout == before
+
+# Transparent bindings keep Vial's own legend and tooltip, even above a swapped or blocked key.
 for layer in (1, 3):
     keyboard.layout[layer, 0, 0] = "KC_TRNS"
 keyboard.layout[2, 0, 0] = "KC_GRAVE"
 show(1 | 32)
-editor.switch_layer(1)
+for layer, explicit in ((1, 0), (3, 2)):
+    editor.switch_layer(explicit)
+    assert editor.container.widgets[0].output_label == ("LGui" if explicit == 0 else "Esc")
+    editor.switch_layer(layer)
+    key = editor.container.widgets[0]
+    for flags in (1 | 32, GUI_OFF | 1 | 32, 0, 1 | 32):
+        show(flags)
+        assert key.text == Keycode.find("KC_TRNS").label and key.output_label is None
+        assert "Typing output" not in key.tooltip
+    assert keyboard.layout[layer, 0, 0] == "KC_TRNS"
+editor.switch_layer(0)
 assert editor.container.widgets[0].output_label == "LGui"
-editor.switch_layer(3)
-assert editor.container.widgets[0].output_label == "Esc"
-assert keyboard.layout[3, 0, 0] == "KC_TRNS"
 
-# Reject conflicting or unknown swap bits and invalid configuration pins.
-for data in ((5, 0, 0), (0, 10, 0), (0, 20, 0), (0, 0, 160), (0xff, 0, 0), (0, 0xff, 0)):
+# Reject conflicting swaps, inconsistent GUI status and invalid configuration pins.
+for data in ((5, 0, 0), (0, 10, 0), (0, 20, 0), (0, 0, 160), (GUI_OFF, 0, 0), (0, GUI_OFF, 0)):
     show(1)
     custom.show_host(bytes(data))
     assert not editor.mapping and not custom.toggle_swap.isEnabled()

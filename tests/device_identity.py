@@ -22,7 +22,7 @@ for seconds in (0, 1, 6, 10, 11):
     candidate["akatech"]["defaults"][7:] = [seconds] * 4
     assert bool(parse_profile(identity(), candidate)) == (1 <= seconds <= 10)
 full = akt.KNOWN_CAPABILITIES
-assert identity()[20:24] == bytes((15, 63, 3, 7))
+assert identity()[20:24] == bytes((15, 63, 7, 7))
 for flags in (akt.BLE_DFU, akt.LOCK_INDICATORS, akt.LAYER_INDICATORS, akt.USB_INDICATOR,
               akt.BLE_INDICATOR | akt.RGB, full | (1 << 31)):
     assert not parse_profile(identity(flags=flags), definition(flags))
@@ -61,10 +61,10 @@ for vid, pid in ((0xa1ca, 0x323e), (0xa1ca, 0xa546), (1, 2)):
 # Switch between layouts and a partial-capability device in the same client.
 keyboard.sideload = False
 cases = [akt.COMBOS, akt.SWAP, akt.USB_DFU, akt.CONNECTIVITY, akt.POWER, akt.BATTERY | akt.BLE_DFU,
-         akt.OS_DETECTION, akt.CHANNEL_SEPARATION, akt.RGB | akt.LOCK_INDICATORS, akt.RGB | akt.LAYER_INDICATORS]
+         akt.OS_DETECTION, akt.CHANNEL_SEPARATION, akt.DISCONNECT_INACTIVE, akt.RGB | akt.LOCK_INDICATORS, akt.RGB | akt.LAYER_INDICATORS]
 for indicators in (akt.USB_INDICATOR, akt.BLE_INDICATOR, akt.OUTPUT_INDICATORS):
     cases.append(akt.RGB | akt.LAYER_INDICATORS | indicators)
-for rgb, battery, detect, separate in product((False, True), repeat=4):
+for rgb, battery, detect, separate, disconnect in product((False, True), repeat=5):
     flags = akt.SWAP | akt.COMBOS | akt.CONNECTIVITY | akt.POWER | akt.USB_DFU
     if rgb:
         flags |= akt.RGB | akt.LOCK_INDICATORS | akt.LAYER_INDICATORS
@@ -74,6 +74,8 @@ for rgb, battery, detect, separate in product((False, True), repeat=4):
         flags |= akt.OS_DETECTION
     if separate:
         flags |= akt.CHANNEL_SEPARATION
+    if disconnect:
+        flags |= akt.DISCONNECT_INACTIVE
     cases.append(flags)
 
 for index, flags in enumerate(cases):
@@ -91,6 +93,7 @@ for index, flags in enumerate(cases):
             panel.rebuild(device)
     detect = bool(flags & akt.OS_DETECTION)
     separate = bool(flags & akt.CHANNEL_SEPARATION)
+    disconnect = bool(flags & akt.DISCONNECT_INACTIVE)
     swap = bool(flags & akt.SWAP)
     locks = bool(flags & akt.LOCK_INDICATORS)
     layers = bool(flags & akt.LAYER_INDICATORS)
@@ -101,7 +104,8 @@ for index, flags in enumerate(cases):
         (custom.layer3_output, bool(flags & akt.OUTPUT_INDICATORS)),
         (custom.connectivity_section, bool(flags & akt.CONNECTIVITY)),
         (custom.power_section, bool(flags & akt.POWER)),
-        (custom.experimental_section, detect or separate),
+        (custom.experimental_section, detect or separate or disconnect),
+        (custom.disconnect_row, disconnect),
         (custom.status_panel, detect), (custom.auto_swap, detect and swap),
         (custom.toggle_swap, detect and swap), (custom.hide_locks_on_apple, detect and locks),
         (custom.independent_vial, separate), (custom.separation_hint, separate),

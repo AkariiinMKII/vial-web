@@ -9,12 +9,13 @@ LOCK_INDICATORS, LAYER_INDICATORS = 1 << 8, 1 << 9
 CONNECTIVITY, POWER = 1 << 10, 1 << 11
 USB_INDICATOR, BLE_INDICATOR = 1 << 12, 1 << 13
 OUTPUT_INDICATORS = USB_INDICATOR | BLE_INDICATOR
-OS_DETECTION, CHANNEL_SEPARATION = 1 << 16, 1 << 17
+OS_DETECTION, CHANNEL_SEPARATION, DISCONNECT_INACTIVE = 1 << 16, 1 << 17, 1 << 18
 USB_DFU, BLE_DFU = 1 << 24, 1 << 25
 TRIAL_MANAGEMENT = 1 << 26
 UPLOADS = USB_DFU | BLE_DFU
 DFU = UPLOADS | TRIAL_MANAGEMENT
-CUSTOM = LOCK_INDICATORS | LAYER_INDICATORS | CONNECTIVITY | POWER | OS_DETECTION | CHANNEL_SEPARATION
+CUSTOM = (LOCK_INDICATORS | LAYER_INDICATORS | CONNECTIVITY | POWER |
+          OS_DETECTION | CHANNEL_SEPARATION | DISCONNECT_INACTIVE)
 KNOWN_CAPABILITIES = CUSTOM | OUTPUT_INDICATORS | SWAP | COMBOS | RGB | BATTERY | DFU
 LAYER3_COLOR = 8  # Offset in the AKT options, shared with the output indicator flag.
 LAYER3_OUTPUT = 0x80
@@ -37,10 +38,13 @@ SECTION_FIELDS = {
 }
 
 
-# Connectivity and Experimental each own one bit in the connection byte.
+# Connectivity and Experimental share the connection byte.
 CONNECTION_FLAGS = 15
 AUTO_USB = 1
 INDEPENDENT_VIAL = 2
+DISCONNECT_ENABLED = 4
+ANDROID_ONLY = 8
+EXPERIMENTAL_FLAGS = INDEPENDENT_VIAL | DISCONNECT_ENABLED | ANDROID_ONLY
 
 
 def custom_mask(flags):
@@ -62,6 +66,10 @@ def custom_mask(flags):
         mask[CONNECTION_FLAGS] |= AUTO_USB
     if flags & CHANNEL_SEPARATION:
         mask[CONNECTION_FLAGS] |= INDEPENDENT_VIAL
+    if flags & DISCONNECT_INACTIVE:
+        mask[CONNECTION_FLAGS] |= DISCONNECT_ENABLED
+        if flags & OS_DETECTION:
+            mask[CONNECTION_FLAGS] |= ANDROID_ONLY
     return bytes(mask)
 
 
@@ -75,6 +83,7 @@ def merge_options(base, values, mask):
 ALT_GUI_LEFT, ALT_GUI_RIGHT = 1, 2
 CTRL_GUI_LEFT, CTRL_GUI_RIGHT = 4, 8
 CTRL_CAPS, GRAVE_ESC, BACKSLASH_BACKSPACE = 16, 32, 64
+GUI_OFF = 0x80
 ALT_GUI = ALT_GUI_LEFT | ALT_GUI_RIGHT
 SWAP_PAIRS = {
     ALT_GUI_LEFT: (0xe2, 0xe3), ALT_GUI_RIGHT: (0xe6, 0xe7),
@@ -90,6 +99,10 @@ def swap_usages(mask):
             if a in result or b in result:
                 raise ValueError("Conflicting key swaps")
             result[a], result[b] = b, a
+    if mask & GUI_OFF:
+        # Swaps are symmetric. Block the source of each effective GUI usage.
+        for gui in (0xe3, 0xe7):
+            result[result.get(gui, gui)] = None
     return result
 
 
@@ -104,7 +117,8 @@ def host_label(channel, host):
 def decode_mapping(data):
     """Decode the three-byte typing status without an additional HID request."""
     applied, target, route = data
-    if (applied | target) & 0x80 or route >> 5 > 4:
+    # GUI Off applies to new presses immediately and never waits on a swap.
+    if (applied ^ target) & GUI_OFF or route >> 5 > 4:
         raise ValueError("Unexpected keyboard mapping format")
     for mask in (applied, target):
         swap_usages(mask)  # Reject conflicting mappings before displaying either state.
@@ -115,7 +129,7 @@ def reset_section(draft, defaults, section):
     result = bytearray(draft)
     for index in SECTION_FIELDS[section]:
         result[index] = defaults[index]
-    mask = {"Connectivity": AUTO_USB, "Experimental": INDEPENDENT_VIAL}.get(section, 0)
+    mask = {"Connectivity": AUTO_USB, "Experimental": EXPERIMENTAL_FLAGS}.get(section, 0)
     result[CONNECTION_FLAGS] = (draft[CONNECTION_FLAGS] & ~mask) | (defaults[CONNECTION_FLAGS] & mask)
     return bytes(result)
 

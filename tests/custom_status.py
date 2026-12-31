@@ -7,7 +7,8 @@ from PyQt5.QtWidgets import QApplication, QWidget
 from editor.minimi_custom import MiniMi
 from akt_fixture import PROFILE, UID
 from editor.minimi_protocol import (
-    HOST, OPTIONS, REVISION, CHANNEL_SEPARATION, OS_DETECTION, LAYER_INDICATORS,
+    DISCONNECT_INACTIVE, DISCONNECT_ENABLED, ANDROID_ONLY,
+    HOST, OPTIONS, REVISION, GUI_OFF, CHANNEL_SEPARATION, OS_DETECTION, LAYER_INDICATORS,
     LOCK_INDICATORS, RGB, USB_INDICATOR, BLE_INDICATOR, OUTPUT_INDICATORS,
 )
 
@@ -57,7 +58,7 @@ bar = page.panel.verticalScrollBar()
 assert bar.maximum() > 0 and keyboard.reads == 1
 # A wheel gesture crossing a combo or slider must not edit the draft.
 before = page.encode()
-for field in (page.lock_pairs[0][0], page.layer_colors[0], page.lock_timeout, page.idle_interval):
+for field in (page.disconnect_scope, page.lock_pairs[0][0], page.layer_colors[0], page.lock_timeout, page.idle_interval):
     for delta in (-120, 120):
         event = QWheelEvent(QPointF(), QPointF(), QPoint(), QPoint(0, delta),
                             Qt.NoButton, Qt.NoModifier, Qt.NoScrollPhase, False)
@@ -72,14 +73,14 @@ assert page.configuration.text() == "USB" and page.output.text() == "Bluetooth C
 keyboard.masks = (0, 3)
 page.poll_host()
 assert page.mapping.text() == "Unswapped" and not page.toggle_swap.isEnabled()
-keyboard.masks = (3, 3)
+keyboard.masks = (GUI_OFF | 3, GUI_OFF | 3)
 for _ in range(8):
     page.poll_host()
 assert keyboard.reads == 7 and not page.host_timer.isActive()
 assert page.mapping.text() == "Swapped" and page.toggle_swap.isEnabled()
-keyboard.masks = (0, 0)
+keyboard.masks = (GUI_OFF, GUI_OFF)
 page.refresh_status.click()
-assert keyboard.reads == 8 and page.mapping.text() == "Unswapped"
+assert keyboard.reads == 8 and page.mapping.text() == "Unswapped" and page.toggle_swap.isEnabled()
 assert (page.encode(), page.revision) == (draft, revision)
 bar.setValue(0)
 page.poll_host()
@@ -114,7 +115,7 @@ keyboard.offline = False
 keyboard.keyboard_id = UID
 device = SimpleNamespace(desc={}, keyboard=keyboard)
 for separation in (True, False, True):
-    flags = PROFILE.flags & ~OS_DETECTION
+    flags = PROFILE.flags & ~(OS_DETECTION | DISCONNECT_INACTIVE)
     if not separation:
         flags &= ~CHANNEL_SEPARATION
     keyboard.akt_profile = PROFILE._replace(flags=flags)
@@ -182,3 +183,40 @@ for feature, label in ((USB_INDICATOR, "USB"), (BLE_INDICATOR, "Bluetooth"), (0,
     picker.setCurrentIndex(picker.findData(9))
     assert page.encode()[8] == 0x89  # Preserve hidden bit even when editing the fallback color.
 print("Layer 3 output, single or missing groups, preview, read, save, preserved color and resets PASS")
+
+keyboard.akt_profile = PROFILE
+page.rebuild(device)
+scope = page.disconnect_scope
+switch = page.disconnect_inactive
+assert switch.isVisible() and not switch.isChecked() and not scope.isEnabled()
+assert [scope.itemText(i) for i in range(scope.count())] == ["all", "Android"]
+switch.click()
+assert scope.isEnabled() and page.encode()[15] == 3 | DISCONNECT_ENABLED
+scope.setCurrentIndex(1)
+assert page.disconnect_note.isVisible() and "Android" in page.disconnect_note.text()
+page.buttons["Preview"].click()
+assert keyboard.values[15] == 15 and keyboard.saved[15] == 3
+page.buttons["Read"].click()
+assert switch.isChecked() and scope.currentData() == ANDROID_ONLY
+switch.click()
+assert not scope.isEnabled() and page.encode()[15] == 3 | ANDROID_ONLY
+switch.click()
+page.buttons["Save"].click()
+assert keyboard.saved[15] == 15
+page.reset_buttons["Connectivity"].click()
+assert page.encode()[15] == 15
+page.auto_switch_to_usb.click()
+page.reset_buttons["Experimental"].click()
+assert page.encode()[15] == 2 and not switch.isChecked() and scope.currentData() == 0
+assert keyboard.saved[15] == 15
+# A device without OS detection offers all hosts only. No stale Android selection.
+keyboard.values = keyboard.defaults
+keyboard.akt_profile = PROFILE._replace(flags=DISCONNECT_INACTIVE)
+page.rebuild(device)
+assert switch.isVisible() and scope.count() == 1 and not scope.isEnabled()
+switch.click()
+assert page.encode()[15] == 7 and not scope.isEnabled()
+keyboard.akt_profile = PROFILE
+page.rebuild(device)
+assert scope.count() == 2 and not switch.isChecked()
+print("Inactive Bluetooth host scope, capability changes, read, preview, save and independent resets PASS")
