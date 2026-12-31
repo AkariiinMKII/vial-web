@@ -1,4 +1,4 @@
-# Build and preview Vial Web
+# Build and package Vial Web
 
 Run commands from the repository root. Both build paths use the same pinned Vial GUI revision. Prepare the two source checkouts once.
 
@@ -19,10 +19,9 @@ docker run --rm --platform linux/amd64 -v "$PWD:/work:ro" -v "$PWD/sources:/work
 ./docker-local.sh check
 ./docker-local.sh deps
 ./docker-local.sh build
-python3 tools/preview.py
 ```
 
-`check` verifies the GUI revision and six dependency archives. `deps` rebuilds CPython, Qt and PyQt in the Docker volume. For editor changes, stop the server, repeat `build` and restart the preview at [localhost](http://127.0.0.1:8000/).
+`check` verifies the GUI revision and six dependency archives. `deps` rebuilds CPython, Qt and PyQt in the Docker volume. Run `./docker-local.sh build` again after editing the application.
 
 ## Native Linux
 
@@ -33,14 +32,39 @@ After preparing the same two checkouts, run the native scripts.
 ./fetch-deps.sh
 ./build-deps.sh
 (cd src && ./build.sh)
+```
+
+## Verify the build
+
+Use a fresh output directory to package the compiled files and check that they match the current sources.
+
+```sh
+python3 tools/package.py src/build release
+```
+
+Serve `release/static` with the isolation headers from `release/config.json`. The [development guide](#local-development-and-tests) covers local previews and automated tests.
+
+## Desktop checkout
+
+To prepare a desktop development copy, run these commands from the repository root. The installer edits only the new checkout.
+
+```sh
+git clone https://github.com/vial-kb/vial-gui.git ../vial-gui-desktop
+git -C ../vial-gui-desktop checkout --detach "$(cat tools/vial/revision.txt)"
+python3 tools/vial/install.py ../vial-gui-desktop
+```
+
+## Local development and tests
+
+On `dev`, `./docker-local.sh check` also tests the compiler and editor installation. A local Docker build automatically archives the verified site. After either build method, start the preview from the repository root.
+
+```sh
 python3 tools/preview.py
 ```
 
-## Verification
+The preview verifies `src/build` and serves the site at [localhost](http://127.0.0.1:8000/) without caching. Restart the preview after rebuilding. To archive without starting a server, use `python3 tools/preview.py --archive-only`. Run `shasum -a 256 -c SHA256SUMS` in `build-test/web/<commit>-<content>/` to verify an archive.
 
-The preview checks `src/build` against the source tree and serves without caching. Use `python3 tools/preview.py --archive-only` to keep a verified local build without starting a server. Local archives live in `build-test/web/<commit>-<content>/`. Run `shasum -a 256 -c SHA256SUMS` inside an archive.
-
-To prepare a desktop development copy, run these commands from the repository root. The installer edits only the new checkout.
+For an isolated desktop test, use this checkout in place of the separate desktop copy above.
 
 ```sh
 git clone https://github.com/vial-kb/vial-gui.git build-test/desktop
@@ -48,7 +72,7 @@ git -C build-test/desktop checkout --detach "$(cat tools/vial/revision.txt)"
 python3 tools/vial/install.py build-test/desktop
 ```
 
-On `dev`, use the desktop Python environment with Qt installed and Node.js 22 or later.
+Run the following checks with Qt installed in the desktop Python environment and Node.js 22 or later.
 
 ```sh
 PYTHONPATH="$PWD/build-test/desktop/src/main/python" QT_QPA_PLATFORM=offscreen python3 tests/firmware_upgrade.py
