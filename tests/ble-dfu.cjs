@@ -60,7 +60,7 @@ async function decisions(firmware, target) {
     vm.runInNewContext(fs.readFileSync(require.resolve("../src/ble-dfu.js"), "utf8"), context);
     const {decision, closeDecision, prompt, unlockProgress} = context.module.exports;
     field("time").classList.remove = () => {};
-    for (const [stage, max] of [["unlock", 50], ["dfu_unlock", 5000]]) {
+    for (const [stage, max] of [["unlock", 50], ["dfu_unlock", 5000], ["uf2_unlock", 5000]]) {
         let frame, finish;
         context.setTimeout = fn => { finish = fn; return 1; };
         context.clearTimeout = () => { finish = undefined; };
@@ -100,7 +100,7 @@ async function decisions(firmware, target) {
         assert.equal(bar.value, max);
         assert.equal(cue.textContent, "Release");
         assert(unlockProgress(null));
-        assert(hold.open && field("button").disabled);
+        assert(hold.open && field(".close").disabled);
         finish();
         assert(!hold.open && !unlockProgress(200));
         prompt({stage, seconds: stage === "unlock" ? 0 : 5});
@@ -127,6 +127,73 @@ async function decisions(firmware, target) {
         delete context.cancelAnimationFrame;
     }
     prompt({stage: "idle"});
+    const recovery = {recovery: true, token: 41, seconds: 120, title: "Restart into the UF2 bootloader?",
+                      description: "Release both keys.", detail: "Check MCUboot.", action: "Restart into UF2"};
+    const answers = [];
+    function authorize() {
+        prompt({stage: "uf2_unlock", seconds: 5});
+        unlockProgress(0);
+        const originalClose = hold.close;
+        hold.close = () => assert.fail("UF2 must stay in the authorization dialog");
+        decision(recovery, choice => answers.push(choice));
+        hold.close = originalClose;
+        assert(hold.open && !dialog.open && !field(".primary").hidden);
+        assert.equal(field("#unlock_action").textContent, "Authorized. Revoking in 120 s");
+        assert.equal(hold.dataset.authorized, "true");
+        assert.equal(field("progress").max, 120);
+        assert.equal(field("progress").value, 120);
+        assert.equal(field(".primary").textContent, recovery.action);
+        assert.equal(field("small").textContent, recovery.detail);
+        assert.equal(focused, ".close");
+        assert.equal(field(".close").textContent, "Cancel");
+    }
+    authorize();
+    const staleRestart = field(".primary").onclick, oldTick = tick;
+    now += 60000;
+    tick();
+    assert.equal(field("progress").value, 60);
+    assert.equal(field("#unlock_action").textContent, "Authorized. Revoking in 60 s");
+    closeDecision(40);
+    assert(hold.open);
+    closeDecision(41); // Worker timeout or device switch.
+    assert(!hold.open && field(".primary").hidden);
+    authorize();
+    staleRestart();
+    oldTick();
+    assert.equal(field("progress").value, 120);
+    assert(hold.open && !answers.length);
+    field(".close").onclick();
+    authorize();
+    hold.oncancel({preventDefault() {}});
+    authorize();
+    field(".primary").onclick();
+    field(".primary").onclick();
+    assert.deepEqual(answers, ["cancel", "cancel", "accept"]);
+    authorize();
+    now += 119999;
+    tick();
+    assert.equal(field("#unlock_action").textContent, "Authorized. Revoking in 1 s");
+    assert(hold.open && field("progress").value > 0);
+    now++;
+    tick();
+    assert(!hold.open && !hold.dataset.authorized && !field("progress").value);
+    authorize();
+    now += 121000;
+    field(".primary").onclick(); // A suspended tab can miss the last tick.
+    assert.deepEqual(answers, ["cancel", "cancel", "accept", "cancel", "cancel"]);
+    prompt({stage: "uf2_unlock", seconds: 5});
+    context._vialglue_cancel_unlock = () => {};
+    field(".close").onclick();
+    unlockProgress(0);
+    decision(recovery, choice => answers.push(choice));
+    assert.equal(answers.at(-1), "cancel");
+    assert(!hold.open);
+    prompt({stage: "dfu_unlock", seconds: 5});
+    assert(field(".primary").hidden && field(".close").textContent === "Close");
+    assert.equal(field("progress").ariaLabel, "Unlock progress");
+    assert.equal(field("progress").max, 5000);
+    assert.equal(field("progress").value, 0);
+    unlockProgress(null);
     const show = (step, rollback = true, seconds = step === 1 ? 0 : 10, canReplace = step === 3) => {
         decision({step, rollback, canReplace, token: step, seconds, action: step === 3 ? "Restart" : "Keep firmware",
             version: step === 4 ? "0.1.0+35" : "0.1.0+34", windowId: id,
@@ -137,6 +204,39 @@ async function decisions(firmware, target) {
         assert.equal(steps["aria-label"], "Step " + step + " of 4");
         assert.deepEqual(steps.children.filter(item => item["aria-current"] === "step"), [steps.children[step - 1]]);
     };
+    // Enter accepts the exact warning once, never a partial statement or IME selection.
+    show(1);
+    const acknowledgement = field("input");
+    const keyDown = acknowledgement.onkeydown;
+    let clicks = 0;
+    field(".primary").click = function () { clicks++; this.onclick(); };
+    function enter(options = {}) {
+        const event = {key: "Enter", preventDefault() { this.prevented = true; },
+            stopPropagation() { this.stopped = true; }, ...options};
+        keyDown(event);
+        return event.prevented && event.stopped;
+    }
+    assert(enter());
+    acknowledgement.value = "Check thi";
+    acknowledgement.oninput();
+    assert(enter());
+    acknowledgement.value = field("strong").textContent;
+    assert(enter()); // A disabled button must stay inert.
+    acknowledgement.oninput();
+    assert(!enter({key: "Tab"}));
+    assert(!enter({isComposing: true}));
+    assert(!enter({keyCode: 229}));
+    assert(enter({repeat: true}));
+    acknowledgement.value += " ";
+    assert(enter()); // Recheck the value even if the button still looks enabled.
+    assert(dialog.open && !clicks && !outcomes.length);
+    acknowledgement.value = field("strong").textContent;
+    acknowledgement.oninput();
+    assert(enter());
+    enter();
+    assert(!dialog.open && clicks === 1);
+    assert.deepEqual(outcomes.splice(0), ["accept"]);
+
     show(1);
     assert(field(".dfu-versions").hidden);
     assert.equal(focused, "input");
@@ -145,6 +245,8 @@ async function decisions(firmware, target) {
     field("input").value = field("strong").textContent;
     field("input").oninput();
     assert(!field(".primary").disabled);
+    enter(); // The previous dialog's handler must not accept the new one.
+    assert(dialog.open && clicks === 1);
     field(".primary").onclick();
     storage.set("minimi.dfu.versions", JSON.stringify({windowId: id, installed: "0.1.0+34", selected: "0.1.0+35"}));
     // Only a matching, still-open upload can transition to automatic restart.

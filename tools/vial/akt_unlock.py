@@ -3,8 +3,47 @@
 import sys
 
 from PyQt5.QtCore import QByteArray, QBuffer, QIODevice
+from PyQt5.QtGui import QPalette
 from editor.minimi_protocol import UNLOCK_BLOCKED, supports_akt, valid_unlock_poll
 from unlocker import Unlocker
+from widgets.keyboard_widget import KeyboardWidget
+
+
+def is_akatech_model(profile):
+    return profile.model.casefold() in {"minimi++", "s46r"}
+
+
+def compact_chord(profile):
+    return is_akatech_model(profile) and set(profile.unlock) == {(3, 3), (3, 6)}
+
+
+def reference_png(widget):
+    data = QByteArray()
+    buffer = QBuffer(data)
+    buffer.open(QIODevice.WriteOnly)
+    widget.grab().save(buffer, "PNG")
+    return data.toBase64().data().decode("ascii")
+
+
+def challenge_reference(keyboard):
+    # Use the verified AKT matrix positions without starting a Vial unlock.
+    profile = keyboard.akt_profile
+    if compact_chord(profile):
+        return None
+    widget = KeyboardWidget(Unlocker.global_layout_editor)
+    widget.set_enabled(False)
+    widget.set_scale(0.5)
+    widget.set_keys(keyboard.keys, keyboard.encoders)
+    for key in widget.widgets:
+        if (key.desc.row, key.desc.col) in profile.unlock:
+            key.setOn(True)
+    # The Web prompt grabs this widget before Qt adds it to a dialog. Match the
+    # native Unlocker background and fit the drawing to the active layout.
+    palette = widget.palette()
+    palette.setColor(QPalette.Window, palette.color(QPalette.Button).lighter(130))
+    widget.setPalette(palette)
+    widget.resize(widget.minimumSizeHint())
+    return widget
 
 
 def unlock_dialog(native, keyboard):
@@ -17,20 +56,9 @@ def unlock_dialog(native, keyboard):
 class AktUnlocker(Unlocker):
     def compact_reference(self):
         profile = self.keyboard.akt_profile
-        if profile.model.casefold() not in {"minimi++", "s46r"}:
-            return False
         # A custom chord on either model still needs the real matrix drawing.
         highlighted = {(key.desc.row, key.desc.col) for key in self.keyboard_reference.widgets if key.on}
-        return highlighted == set(profile.unlock) == {(3, 3), (3, 6)}
-
-    def reference_png(self):
-        # Unlocker.update_reference already laid out and highlighted the active
-        # Vial layout from get_unlock_keys(). Never infer positions from keycodes.
-        data = QByteArray()
-        buffer = QBuffer(data)
-        buffer.open(QIODevice.WriteOnly)
-        self.keyboard_reference.grab().save(buffer, "PNG")
-        return data.toBase64().data().decode("ascii")
+        return compact_chord(profile) and highlighted == set(profile.unlock)
 
     def perform_unlock(self):
         self.progress.setTextVisible(False)
@@ -39,7 +67,7 @@ class AktUnlocker(Unlocker):
         web = sys.platform == "emscripten"
         if web:
             import vialglue
-            reference = None if self.compact_reference() else self.reference_png()
+            reference = None if self.compact_reference() else reference_png(self.keyboard_reference)
             self.keyboard_reference.hide()
         self.keyboard.unlock_start()
         if web:

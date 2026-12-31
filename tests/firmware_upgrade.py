@@ -1,16 +1,18 @@
 """Run with the installed Python GUI on PYTHONPATH and Qt offscreen."""
+import json
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 from unlocker import Unlocker
 
-from PyQt5.QtCore import QEvent, QPoint
-from PyQt5.QtWidgets import QApplication, QLabel, QPushButton, QWidget
+from PyQt5.QtCore import QEvent, QPoint, Qt
+from PyQt5.QtTest import QTest
+from PyQt5.QtWidgets import QApplication, QLabel, QMessageBox, QPushButton, QWidget
 from editor import minimi_firmware as firmware
 from main_window import MainWindow
 from vial_device import VialKeyboard
 from themes import palettes
 from akt_fixture import PROFILE, UID, definition, identity, parse_profile
-from editor.minimi_protocol import FirmwareStatus as State, USB_DFU, BLE_DFU, BATTERY, TRIAL_MANAGEMENT
+from editor.minimi_protocol import FirmwareStatus as State, USB_DFU, USB_UF2, BLE_DFU, BATTERY, TRIAL_MANAGEMENT
 
 app = QApplication([])
 host = QWidget()
@@ -91,7 +93,7 @@ assert page.target == bytes(range(16)).hex()
 page.refresh()
 assert keyboard.version_reads == 1 and not keyboard.prepares
 
-# A keyboard without USB DFU should not advertise the corresponding menu command.
+# The Security menu must not infer UF2 support from signed uploads.
 action = Mock()
 menu = SimpleNamespace(minimi=SimpleNamespace(device=device), keyboard_reset_act=action)
 keyboard.akt_profile = PROFILE._replace(flags=BATTERY | BLE_DFU)
@@ -101,6 +103,157 @@ keyboard.akt_profile = None
 MainWindow.update_bootloader_action(menu, "")
 action.setVisible.assert_called_with(True)
 action.setEnabled.assert_called_with(True)
+menu.autorefresh = SimpleNamespace(current_device=device)
+menu.minimi_upgrade = page
+keyboard.reset = Mock()
+with patch.object(Unlocker, "unlock", return_value=True) as unlock:
+    MainWindow.reboot_to_bootloader(menu)
+    unlock.assert_called_once_with(keyboard)
+    keyboard.reset.assert_called_once_with()
+    keyboard.akt_profile = PROFILE._replace(flags=USB_DFU)
+    MainWindow.update_bootloader_action(menu, "USB")
+    action.setVisible.assert_called_with(False)
+    MainWindow.reboot_to_bootloader(menu)
+    assert unlock.call_count == keyboard.reset.call_count == 1 and page.dialog is None
+keyboard.akt_profile = PROFILE
+assert PROFILE.flags & USB_UF2
+for transport in ("BLE", "unknown", "USB"):
+    MainWindow.update_bootloader_action(menu, transport)
+    action.setVisible.assert_called_with(True)
+    action.setEnabled.assert_called_with(transport == "USB")
+action.setText.assert_called_with("Enter UF2 bootloader…")
+
+
+class RecoveryKeyboard(Keyboard):
+    token = bytes(range(16))
+
+    def __init__(self):
+        self.actions = []
+        self.dev = Mock()
+        self.unlocked = True  # Vial is already unlocked. UF2 still needs its own challenge.
+
+    def usb_send(self, dev, request, retries=1):
+        if request[5] == 7:
+            return super().usb_send(dev, request, retries)
+        assert request[:6] == b"\x08AKT\x01\x11" and request[7] == 255 and retries == 1
+        reply = bytearray(32)
+        reply[:7] = request[:7]
+        self.actions.append(request[8])
+        if request[8] == 1:
+            reply[8:24] = self.token
+            reply[24:26] = (5000).to_bytes(2, "little")
+        else:
+            assert request[8] in (2, 3, 4) and request[9:] == self.token
+        return reply
+
+
+def test_recovery(web, model):
+    firmware.WEB = web
+    glue = firmware.vialglue = Mock()
+    glue.unlock_cancelled.return_value = False
+    kb = device.keyboard = RecoveryKeyboard()
+    kb.akt_profile = PROFILE._replace(model=model)
+    page.rebuild(device)
+    assert page.displayed is None
+    with patch.object(page, "uf2_error") as error:
+        for kb.typing, kb.config, kb.state in [(1, 1, State.READY), (1, 0, State.READY),
+                                              (0, 0, State.RECEIVING), (0, 0, State.TESTING)]:
+            MainWindow.reboot_to_bootloader(menu)
+        assert not kb.actions and error.call_count == 4
+        kb.state = State.READY
+        MainWindow.reboot_to_bootloader(menu)
+        page.dialog.reject()
+        assert kb.actions == [1, 3] and page.dialog is None
+        for choice in ("Cancel", "timeout", "late click", "channel changed", "restart"):
+            kb.actions.clear()
+            MainWindow.reboot_to_bootloader(menu)
+            MainWindow.reboot_to_bootloader(menu)
+            if web:
+                glue.dfu_prompt.assert_called_with("uf2_unlock", 5)
+            hold = page.dialog
+            if not web:
+                assert hold.isVisible() and hold.restart.isHidden()
+            hold.poll()
+            assert hold is page.dialog and kb.actions == [1, 2]
+            assert hold.timer.interval() == 120000 and hold.timer.isActive()
+            if web:
+                glue.unlock_done.assert_called_once()  # Only the earlier cancellation.
+                content = json.loads(glue.dfu_decision.call_args.args[0])
+                assert content["recovery"] and "MCUboot" in content["detail"]
+                assert content["action"] == "Restart into UF2" and content["seconds"] == 120
+                token = content["token"]
+                page.finish_decision(token - 1, 1)
+                assert page.dialog is hold and kb.actions == [1, 2]
+            else:
+                assert hold.isVisible() and hold.restart.isVisible()
+                assert hold.cancel.isDefault() and not hold.restart.isDefault()
+                assert "MCUboot" in hold.detail.text()
+                assert hold.bar.maximum() == 120000 and hold.repaint_timer.isActive()
+                app.processEvents()
+                for message in (hold.hint, hold.detail):
+                    assert message.height() >= message.heightForWidth(message.width())
+                assert hold.countdown.geometry().bottom() < hold.bar.geometry().top()
+                for left, seconds in [(120000, 120), (60000, 60), (1, 1)]:
+                    with patch.object(firmware, "monotonic", return_value=hold.deadline - left / 1000):
+                        hold.update_countdown()
+                    assert hold.bar.value() == left
+                    assert hold.countdown.text() == f"Authorized. Revoking in {seconds} s"
+            if choice == "timeout":
+                hold.timer.timeout.emit()
+            elif choice == "late click":
+                with patch.object(firmware, "monotonic", return_value=hold.deadline):
+                    if web:
+                        page.finish_decision(token, 1)
+                    else:
+                        hold.restart.click()
+            else:
+                if choice == "channel changed":
+                    kb.typing = 1
+                if web:
+                    page.finish_decision(token, int(choice != "Cancel"))
+                elif choice == "Cancel":
+                    QTest.keyClick(hold, Qt.Key_Return)
+                else:
+                    hold.restart.click()
+                kb.typing = 0
+            if web:
+                page.finish_decision(token, 1)  # Queued duplicate or expired confirmation.
+            assert page.dialog is None
+            if not web:
+                assert not hold.repaint_timer.isActive()
+            assert kb.actions == [1, 2, 4 if choice == "restart" else 3]
+        assert error.call_count == 5
+        assert glue.close_device.call_count == int(web)
+        assert kb.dev.close.call_count == int(not web)
+    assert kb.unlocked
+    # Losing the device must never send an old grant to the next keyboard.
+    MainWindow.reboot_to_bootloader(menu)
+    page.dialog.poll()
+    device.keyboard = keyboard
+    page.rebuild(device)
+    assert page.dialog is None and kb.actions[-2:] == [1, 2]
+
+
+for web in (False, True):
+    for model in ("MiniMi++", "S46r"):
+        test_recovery(web, model)
+    # Other AKT models retain their keyboard drawing and separate confirmation.
+    firmware.WEB = web
+    kb = device.keyboard = RecoveryKeyboard()
+    kb.akt_profile = PROFILE._replace(model="Other keyboard")
+    page.rebuild(device)
+    with patch.object(firmware, "challenge_reference", return_value=QLabel()), \
+            patch.object(firmware, "reference_png", return_value="image"):
+        MainWindow.reboot_to_bootloader(menu)
+        page.dialog.poll()
+        box = page.dialog.decision
+        assert isinstance(box, QMessageBox) and "MCUboot" in box.informativeText()
+        assert box.defaultButton() is box.button(QMessageBox.Cancel)
+        box.defaultButton().click()
+        assert page.dialog is None and kb.actions == [1, 2, 3]
+    device.keyboard = keyboard
+    page.rebuild(device)
+print("Native reboot, third-party confirmation and in-place AKT USB recovery on desktop and Web PASS")
 
 # A USB-only DFU build keeps Vial on BLE but never offers a Bluetooth upload.
 flags = USB_DFU | BATTERY
@@ -498,9 +651,11 @@ assert isinstance(page.dialog, firmware.UpgradeDialog)
 check_step(page.dialog, 1)
 page.dialog.warning.setText(firmware.UPLOAD_WARNING[:-1])
 assert not page.dialog.proceed.isEnabled()
+QTest.keyClick(page.dialog.warning, Qt.Key_Return)
+assert not kb.prepares and page.dialog.isVisible()
 page.dialog.warning.setText(firmware.UPLOAD_WARNING)
 assert page.dialog.proceed.isEnabled()
-page.dialog.proceed.click()
+QTest.keyClick(page.dialog.warning, Qt.Key_Enter)
 assert kb.state == State.RECEIVING and kb.prepares == 1
 kb.state = State.RECEIVED
 page.refresh()

@@ -248,6 +248,8 @@ body {
 }
 #unlock_action { margin-top: auto; text-align: center; }
 #dfu_hold progress { margin-top: 0; }
+#dfu_hold[data-authorized] #unlock_action { color: #74df9f; }
+#dfu_hold[data-authorized] progress { accent-color: #74df9f; }
 #ble_dfu time {
     flex: 1;
     align-self: center;
@@ -432,7 +434,10 @@ body {
     <small></small>
     <div id="unlock_action" role="status"></div>
     <progress max="50" value="0" aria-label="Unlock progress"></progress>
-    <div class="dfu-actions"><button>Close</button></div>
+    <div class="dfu-actions">
+        <button class="primary" hidden>Restart into UF2</button>
+        <button class="close" autofocus>Close</button>
+    </div>
 </dialog>
 <dialog class="dfu-dialog" id="dfu_decision" aria-labelledby="decision_title">
     <header class="dfu-header">
@@ -537,7 +542,7 @@ body {
     }
 
     function isFirmwareReport(data) {
-        return MiniMiDfu.isAktReport(data) && [7, 8, 9, 11, 12, 14, 15, 16].includes(data[5]);
+        return MiniMiDfu.isAktReport(data) && [7, 8, 9, 11, 12, 14, 15, 16, 17].includes(data[5]);
     }
 
     function acceptHidReport(view) {

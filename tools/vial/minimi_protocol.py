@@ -12,11 +12,12 @@ OUTPUT_INDICATORS = USB_INDICATOR | BLE_INDICATOR
 OS_DETECTION, CHANNEL_SEPARATION, DISCONNECT_INACTIVE = 1 << 16, 1 << 17, 1 << 18
 USB_DFU, BLE_DFU = 1 << 24, 1 << 25
 TRIAL_MANAGEMENT = 1 << 26
+USB_UF2 = 1 << 27
 UPLOADS = USB_DFU | BLE_DFU
 DFU = UPLOADS | TRIAL_MANAGEMENT
 CUSTOM = (LOCK_INDICATORS | LAYER_INDICATORS | CONNECTIVITY | POWER |
           OS_DETECTION | CHANNEL_SEPARATION | DISCONNECT_INACTIVE)
-KNOWN_CAPABILITIES = CUSTOM | OUTPUT_INDICATORS | SWAP | COMBOS | RGB | BATTERY | DFU
+KNOWN_CAPABILITIES = CUSTOM | OUTPUT_INDICATORS | SWAP | COMBOS | RGB | BATTERY | DFU | USB_UF2
 LAYER3_COLOR = 8  # Offset in the AKT options, shared with the output indicator flag.
 LAYER3_OUTPUT = 0x80
 TIMEOUT_DISABLED = 0x80
@@ -155,6 +156,8 @@ def akt_capabilities(report):
         return 0
     if flags & BLE_DFU and not flags & BATTERY:
         return 0
+    if flags & USB_UF2 and not flags & USB_DFU:
+        return 0
     if flags & OUTPUT_INDICATORS and not flags & LAYER_INDICATORS:
         return 0
     if flags & (LOCK_INDICATORS | LAYER_INDICATORS) and not flags & RGB:
@@ -216,7 +219,7 @@ def supports_akt(device, feature=KNOWN_CAPABILITIES):
 OPCODE = {"Read": 0, "Status": 0, "Defaults": 1, "Preview": 2, "Save": 3,
           "Toggle": 4, "ReadCombos": 5, "ApplyCombos": 6, "Firmware": 7, "PrepareDFU": 8,
           "FirmwareVersion": 9, "StartTrial": 11, "ConfirmTrial": 12, "RollbackTrial": 14,
-          "ChangeUpload": 15, "DfuAuth": 16}
+          "ChangeUpload": 15, "DfuAuth": 16, "Uf2": 17}
 
 
 def write_payload(values, revision):

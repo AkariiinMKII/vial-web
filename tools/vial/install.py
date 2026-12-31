@@ -62,17 +62,19 @@ if "def update_bootloader_action(" not in text:
         self.minimi.transport_changed.connect(self.update_bootloader_action)""")
     text = text.replace(reboot, """    def update_bootloader_action(self, transport):
         device = self.minimi.device
-        self.keyboard_reset_act.setVisible(not supports_akt(device) or supports_akt(device, USB_DFU))
-        usb_required = supports_akt(device, USB_DFU) and transport != "USB"
-        label = tr("MenuSecurity", "Reboot to bootloader")
+        recovery = supports_akt(device, USB_UF2)
+        visible = recovery or not supports_akt(device)
+        self.keyboard_reset_act.setVisible(visible)
+        usb_required = recovery and transport != "USB"
+        label = "Enter UF2 bootloader…" if recovery else tr("MenuSecurity", "Reboot to bootloader")
         self.keyboard_reset_act.setText(label + " (USB required)" if usb_required else label)
-        self.keyboard_reset_act.setEnabled(not usb_required)
+        self.keyboard_reset_act.setEnabled(visible and not usb_required)
 
 """ + reboot)
 if "from editor.minimi_firmware import FirmwareUpgrade" not in text:
     for anchor, replacement in [
         ("from editor.minimi import MiniMi, ModCombos", "from editor.minimi import MiniMi, ModCombos\n"
-         "from editor.minimi_firmware import FirmwareUpgrade\nfrom editor.minimi_protocol import DFU, USB_DFU, supports_akt"),
+         "from editor.minimi_firmware import FirmwareUpgrade\nfrom editor.minimi_protocol import DFU, USB_UF2, supports_akt"),
         ("self.minimi = MiniMi(self.combobox_devices)", "self.minimi = MiniMi(self.combobox_devices)\n"
          "        self.minimi_upgrade = FirmwareUpgrade()"),
         ('(self.minimi, "Custom"),', '(self.minimi, "Custom"), (self.minimi_upgrade, "Firmware Upgrade"),'),
@@ -80,8 +82,8 @@ if "from editor.minimi_firmware import FirmwareUpgrade" not in text:
         ("    def reboot_to_bootloader(self):", """    def reboot_to_bootloader(self):
         device = self.autorefresh.current_device
         if supports_akt(device):
-            if supports_akt(device, USB_DFU) and device is self.minimi_upgrade.device:
-                self.minimi_upgrade.start_usb()
+            if supports_akt(device, USB_UF2) and device is self.minimi_upgrade.device:
+                self.minimi_upgrade.start_uf2()
             return"""),
     ]:
         if text.count(anchor) != 1:

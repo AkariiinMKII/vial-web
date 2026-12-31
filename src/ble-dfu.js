@@ -335,7 +335,8 @@ const MiniMiDfu = (() => {
 
     const titles = {
         unlock: "Unlock the keyboard",
-        dfu_unlock: "Authorize this firmware update"
+        dfu_unlock: "Authorize this firmware update",
+        uf2_unlock: "Authorize USB bootloader access"
     };
     let phase = "idle";
     let transferring = false;
@@ -347,6 +348,11 @@ const MiniMiDfu = (() => {
     function closeDecision(token) {
         if (!currentDecision || (token !== undefined && token !== currentDecision.token)) return;
         clearInterval(currentDecision.timer);
+        if (currentDecision.recovery) {
+            phase = "idle";
+            delete currentDecision.dialog.dataset.authorized;
+            currentDecision.dialog.querySelector(".primary").hidden = true;
+        }
         currentDecision.dialog.close();
         currentDecision = null;
     }
@@ -383,9 +389,57 @@ const MiniMiDfu = (() => {
         }
     }
 
-    function decision({token, step, title, description, detail, rollbackNote, action, warning, seconds,
-                       version, windowId, rollback, canReplace}, done) {
+    function confirmRecovery({token, title, description, detail, action, seconds}, done) {
+        // The same modal stays open. A late Close during the last HID reply wins.
+        const dialog = document.getElementById("dfu_hold");
+        const cancel = dialog.querySelector(".close");
+        const bar = dialog.querySelector("progress");
+        if (phase !== "uf2_unlock" || !dialog.open || cancel.disabled || bar.value !== bar.max ||
+            !Number.isFinite(seconds) || seconds <= 0) {
+            if (phase === "uf2_unlock") prompt({stage: "idle"});
+            done("cancel");
+            return;
+        }
+        phase = "uf2_confirm";
+        const active = currentDecision = {dialog, token, recovery: true};
+        const expires = performance.now() + seconds * 1000;
+        const finish = choice => {
+            if (currentDecision !== active || !dialog.open) return;
+            closeDecision(token);
+            done(performance.now() >= expires ? "cancel" : choice);
+        };
+        dialog.dataset.authorized = "true";
+        dialog.querySelector("h3").textContent = title;
+        dialog.querySelector("#hold_help").textContent = description;
+        dialog.querySelector("small").textContent = detail;
+        const cue = dialog.querySelector("#unlock_action");
+        bar.max = seconds;
+        bar.ariaLabel = "UF2 authorization time remaining";
+        const tick = () => {
+            if (currentDecision !== active) return;
+            const left = Math.max(0, (expires - performance.now()) / 1000);
+            bar.value = left;
+            if (!left) return finish("cancel");
+            const text = "Authorized. Revoking in " + Math.ceil(left) + " s";
+            if (cue.textContent !== text) cue.textContent = text;
+        };
+        active.timer = setInterval(tick, 100);
+        tick();
+        const restart = dialog.querySelector(".primary");
+        restart.textContent = action;
+        restart.hidden = false;
+        restart.onclick = () => finish("accept");
+        cancel.textContent = "Cancel";
+        cancel.onclick = () => finish("cancel");
+        dialog.oncancel = event => { event.preventDefault(); finish("cancel"); };
+        cancel.focus();
+    }
+
+    function decision(content, done) {
         closeDecision();
+        if (content.recovery) return confirmRecovery(content, done);
+        const {token, step, title, description, detail, rollbackNote, action, warning, seconds,
+               version, windowId, rollback, canReplace} = content;
         const restart = step === 3;
         const dialog = document.getElementById(restart ? "ble_dfu" : "dfu_decision");
         // Closing the upload before the keyboard confirms receipt cancels auto-restart.
@@ -422,6 +476,14 @@ const MiniMiDfu = (() => {
             find("strong").textContent = warning;
             input.value = "";
             input.oninput = () => { proceed.disabled = input.value !== warning; };
+            input.onkeydown = warning ? event => {
+                // Enter can also confirm an IME candidate.
+                if (event.key !== "Enter" || event.isComposing || event.keyCode === 229) return;
+                event.preventDefault();
+                event.stopPropagation();
+                if (event.repeat || currentDecision !== active || !dialog.open) return;
+                if (!proceed.disabled && input.value === warning) proceed.click();
+            } : null;
             const revert = find(".rollback");
             revert.hidden = step !== 4 || !rollback;
             revert.onclick = revert.hidden ? null : () => finish("rollback");
@@ -470,7 +532,7 @@ const MiniMiDfu = (() => {
     const holding = 1, blocked = 2;
     let holdFrame, releaseTimer;
     function unlockProgress(remaining, holdPhase = 0) {
-        if (phase !== "unlock" && phase !== "dfu_unlock") return false;
+        if (!Object.hasOwn(titles, phase)) return false;
         if (holdFrame !== undefined) {
             cancelAnimationFrame(holdFrame);
             holdFrame = undefined;
@@ -481,7 +543,7 @@ const MiniMiDfu = (() => {
             // Only the final keyboard acknowledgement can fill the bar.
             // Keep the cue visible briefly without holding up the worker.
             if (progress.value === progress.max) {
-                dialog.querySelector("button").disabled = true;
+                dialog.querySelector(".close").disabled = true;
                 releaseTimer = setTimeout(() => prompt({stage: "idle"}), 600);
             } else {
                 prompt({stage: "idle"});
@@ -506,7 +568,7 @@ const MiniMiDfu = (() => {
         if (remaining && target > from && typeof requestAnimationFrame === "function") {
             const start = performance.now();
             const draw = now => {
-                if (phase !== "dfu_unlock" && phase !== "unlock") return;
+                if (!Object.hasOwn(titles, phase)) return;
                 const ratio = Math.min(1, Math.max(0, now - start) / 100);
                 progress.value = from + (target - from) * ratio;
                 holdFrame = ratio < 1 ? requestAnimationFrame(draw) : undefined;
@@ -533,6 +595,7 @@ const MiniMiDfu = (() => {
     function prompt({stage, seconds, reference}) {
         const hold = document.getElementById("dfu_hold");
         const upload = document.getElementById("ble_dfu");
+        if (currentDecision?.recovery) closeDecision();
         const changed = phase !== stage || releaseTimer !== undefined;
         phase = stage;
         clearInterval(clock);
@@ -575,16 +638,18 @@ const MiniMiDfu = (() => {
         }
         if (!changed || !Object.hasOwn(titles, stage)) return;
         const layout = hold.querySelector(".unlock-layout");
-        const fullLayout = stage === "unlock" && !!reference;
+        const fullLayout = !!reference;
         hold.querySelector(".unlock-keys").hidden = fullLayout;
         layout.hidden = !fullLayout;
         if (fullLayout) layout.src = "data:image/png;base64," + reference;
         else layout.removeAttribute("src");
         hold.querySelector("h3").textContent = titles[stage];
-        hold.querySelector("small").textContent = stage === "dfu_unlock"
-            ? "This authorizes only this update. Vial security settings stay unchanged."
-            : "Unlock only on a trusted computer. Use Security → Lock when finished.";
-        const close = hold.querySelector("button");
+        hold.querySelector("small").textContent = {
+            uf2_unlock: "Release both keys when the bar fills. The keyboard will wait for your confirmation.",
+            dfu_unlock: "This authorizes only this update. Vial security settings stay unchanged.",
+            unlock: "Unlock only on a trusted computer. Use Security → Lock when finished."
+        }[stage];
+        const close = hold.querySelector(".close");
         close.disabled = false;
         close.textContent = "Close";
         close.onclick = () => {
@@ -594,7 +659,8 @@ const MiniMiDfu = (() => {
         };
         hold.oncancel = event => event.preventDefault();
         const bar = hold.querySelector("progress");
-        bar.max = stage === "dfu_unlock" ? seconds * 1000 : 50;
+        bar.ariaLabel = "Unlock progress";
+        bar.max = stage === "unlock" ? 50 : seconds * 1000;
         unlockProgress(bar.max);
         hold.showModal();
     }

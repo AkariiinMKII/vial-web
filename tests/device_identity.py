@@ -22,8 +22,8 @@ for seconds in (0, 1, 6, 10, 11):
     candidate["akatech"]["defaults"][7:] = [seconds] * 4
     assert bool(parse_profile(identity(), candidate)) == (1 <= seconds <= 10)
 full = akt.KNOWN_CAPABILITIES
-assert identity()[20:24] == bytes((15, 63, 7, 7))
-for flags in (akt.BLE_DFU, akt.LOCK_INDICATORS, akt.LAYER_INDICATORS, akt.USB_INDICATOR,
+assert identity()[20:24] == bytes((15, 63, 7, 15))
+for flags in (akt.BLE_DFU, akt.USB_UF2, akt.LOCK_INDICATORS, akt.LAYER_INDICATORS, akt.USB_INDICATOR,
               akt.BLE_INDICATOR | akt.RGB, full | (1 << 31)):
     assert not parse_profile(identity(flags=flags), definition(flags))
 for invalid in ({}, definition(full ^ akt.USB_DFU), definition(full, "<b>spoof</b>"), definition(full, shift=28)):
@@ -45,6 +45,7 @@ for vid, pid in ((0xa1ca, 0x323e), (0xa1ca, 0xa546), (1, 2)):
             raise AssertionError("Sent an AKT command to an unrelated device")
     upgrade.start_usb()
     upgrade.start_ble()
+    upgrade.start_uf2()
     lighting = MiniMiLighting.__new__(MiniMiLighting)
     lighting.device = device
     with patch.object(RGBConfigurator, "activate") as activate, patch.object(RGBConfigurator, "on_save") as save:

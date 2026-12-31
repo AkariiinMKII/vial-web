@@ -128,7 +128,8 @@ static PyObject * vialglue_dfu_prompt(PyObject *self, PyObject *args) {
     const char *reference = NULL;
     if (!PyArg_ParseTuple(args, "si|z", &stage, &seconds, &reference))
         return NULL;
-    if (!strcmp(stage, "unlock") || !strcmp(stage, "dfu_unlock")) atomic_store(&cancel_unlock, 0);
+    if (!strcmp(stage, "unlock") || !strcmp(stage, "dfu_unlock") || !strcmp(stage, "uf2_unlock"))
+        atomic_store(&cancel_unlock, 0);
     EM_ASM({
         postMessage({cmd: "dfu_prompt", stage: UTF8ToString($0), seconds: $1,
                      reference: $2 ? UTF8ToString($2) : null});

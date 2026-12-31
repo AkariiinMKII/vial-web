@@ -4,10 +4,11 @@ import sys
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
+from PyQt5.QtGui import QImage
 from PyQt5.QtWidgets import QApplication, QDialog
 
 from akt_fixture import PROFILE, UID
-from editor.akt_unlock import AktUnlocker
+from editor.akt_unlock import AktUnlocker, challenge_reference, reference_png
 from editor.minimi_protocol import POWER
 from kle_serial import Key
 from unlocker import Unlocker
@@ -90,6 +91,13 @@ custom = challenge(None, "native", other)
 assert custom != reference
 assert challenge(PROFILE._replace(unlock=other), "layout", other) == custom
 assert challenge(PROFILE, "layout", other) == custom
+for profile, expected in ((PROFILE, None), (generic, reference), (PROFILE._replace(unlock=other), custom)):
+    widget = challenge_reference(SimpleNamespace(akt_profile=profile, keys=keys, encoders=[]))
+    if expected is None:
+        assert widget is None
+    else:
+        actual = QImage.fromData(b64decode(reference_png(widget)))
+        assert actual.convertToFormat(QImage.Format_ARGB32) == QImage.fromData(expected).convertToFormat(QImage.Format_ARGB32)
 challenge(generic, "layout", cancel=True)
 challenge(PROFILE, "compact", cancel=True)
 challenge(generic, "layout", web=False)

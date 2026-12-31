@@ -11,8 +11,9 @@ from PyQt5.QtWidgets import (
     QProgressBar, QPushButton, QVBoxLayout, QWidget,
 )
 from editor.minimi_panel import MiniMiPanel, note
+from editor.akt_unlock import challenge_reference, is_akatech_model, reference_png
 from editor.minimi_protocol import (
-    BATTERY, BLE_DFU, CHANNEL_SEPARATION, DFU, TRIAL_MANAGEMENT, UPLOADS, USB_DFU,
+    BATTERY, BLE_DFU, CHANNEL_SEPARATION, DFU, TRIAL_MANAGEMENT, UPLOADS, USB_DFU, USB_UF2,
     supports_akt, firmware_identity,
     UNLOCK_BLOCKED, FirmwareStatus as State,
     UnsupportedFirmware, lock_and_verify, valid_unlock_progress,
@@ -114,6 +115,14 @@ class UpgradeSteps(QWidget):
 
 
 DECISION_SECONDS = 10
+GRANT_SECONDS = 120
+UF2_CONFIRM = dict(
+    title="Restart into the UF2 bootloader?",
+    description="Release both keys. Restarting disconnects Vial and opens the UF2 drive.",
+    detail=("Use only a recovery UF2 for this keyboard. A standard UF2 can overwrite MCUboot. "
+            "For a signed .bin file, use Firmware Upgrade."),
+    action="Restart into UF2",
+)
 DFU_AUTH_REQUIRED = 6
 ROLLBACK, REPLACE, DISCARD = 2, 3, 4  # Distinct from QDialog.Accepted (1) and QDialog.Rejected (0).
 
@@ -124,7 +133,7 @@ def decision_content(state, version, auto_restart):
     if step == 1:
         description = ("This is an experimental feature. "
                        "Be aware of the risk and input the statement below to continue.")
-        detail = "Open the upload window within 120 seconds of authorization."
+        detail = f"Open the upload window within {GRANT_SECONDS} seconds of authorization."
     elif step == 3:
         description = "MCUboot will verify the signature before trial boot."
         detail = "Cancel stops the countdown. " if auto_restart else ""
@@ -143,12 +152,18 @@ def decision_content(state, version, auto_restart):
 
 
 class DfuUnlock(QDialog):
-    """A single physical DFU challenge, independent of Security → Unlock."""
+    """The hold UI is shared. Update and recovery use distinct commands and grants."""
     START, POLL, CANCEL = b"\x01", b"\x02", b"\x03"
 
-    def __init__(self, parent, request):
+    def __init__(self, parent, request, keyboard, *, recovery=False):
         super().__init__(parent)
         self.request = request
+        self.operation = "Uf2" if recovery else "DfuAuth"
+        self.stage = "uf2_unlock" if recovery else "dfu_unlock"
+        self.title = "Authorize USB bootloader access" if recovery else "Authorize this firmware update"
+        self.reference = challenge_reference(keyboard)
+        self.inline_uf2 = recovery and is_akatech_model(keyboard.akt_profile)
+        self.decision = None
         self.token = None
         self.error = None
         self.timer = QTimer(self)
@@ -157,26 +172,51 @@ class DfuUnlock(QDialog):
         self.finished.connect(self.stop)
         if not WEB:
             self.setModal(True)
-            self.setWindowTitle("Authorize this firmware update")
+            self.setWindowTitle(self.title)
             layout = QVBoxLayout(self)
-            self.instructions = "Hold the two keys on either side of Space until the bar fills, then release."
+            self.instructions = ("Hold the highlighted keys until the bar fills, then release." if self.reference
+                                 else "Hold the two keys on either side of Space until the bar fills, then release.")
             self.hint = QLabel(self.instructions)
             layout.addWidget(self.hint)
+            if self.reference:
+                layout.addWidget(self.reference, alignment=Qt.AlignHCenter)
             self.bar = QProgressBar()
             self.bar.setTextVisible(False)
             layout.addWidget(self.bar)
-            close = QPushButton("Close")
-            close.clicked.connect(self.reject)
-            layout.addWidget(close)
+            self.cancel = QPushButton("Close")
+            self.cancel.clicked.connect(self.reject)
+            if self.inline_uf2:
+                layout.setContentsMargins(18, 18, 18, 18)
+                layout.setSpacing(10)
+                self.setMinimumWidth(440)
+                self.hint.setWordWrap(True)
+                self.detail = QLabel(UF2_CONFIRM["detail"])
+                self.detail.setWordWrap(True)
+                self.detail.hide()
+                layout.insertWidget(layout.indexOf(self.bar), self.detail)
+                actions = QHBoxLayout()
+                actions.addStretch()
+                self.restart = QPushButton(UF2_CONFIRM["action"])
+                self.restart.setAutoDefault(False)
+                self.restart.hide()
+                actions.addWidget(self.restart)
+                actions.addWidget(self.cancel)
+                self.cancel.setDefault(True)
+                layout.addLayout(actions)
+            else:
+                layout.addWidget(self.cancel)
 
     def present(self):
-        reply = self.request("DfuAuth", self.START)
+        reply = self.request(self.operation, self.START)
         self.duration = int.from_bytes(reply[24:26], "little")
         if reply[7] or self.duration < 1000 or self.duration % 1000 or not any(reply[8:24]):
-            raise ValueError("Release all keys and check the active connection before starting DFU.")
+            raise ValueError("Release all keys and check the active connection before trying again.")
         self.token = reply[8:24]
         if WEB:
-            vialglue.dfu_prompt("dfu_unlock", self.duration // 1000)
+            if self.reference:
+                vialglue.dfu_prompt(self.stage, self.duration // 1000, reference_png(self.reference))
+            else:
+                vialglue.dfu_prompt(self.stage, self.duration // 1000)
         else:
             self.bar.setRange(0, self.duration)
             self.show()
@@ -187,11 +227,11 @@ class DfuUnlock(QDialog):
             self.reject()
             return
         try:
-            reply = self.request("DfuAuth", self.POLL + self.token)
+            reply = self.request(self.operation, self.POLL + self.token)
             left = int.from_bytes(reply[24:26], "little")
             phase = reply[26]
             if reply[7] or not valid_unlock_progress(left, self.duration, phase):
-                raise ValueError("DFU authorization expired. Release all keys and try again.")
+                raise ValueError("Authorization expired. Release all keys and try again.")
         except (OSError, RuntimeError, ValueError) as error:
             self.error = error
             self.reject()
@@ -206,12 +246,87 @@ class DfuUnlock(QDialog):
             self.hint.setText("Release all keys before trying again." if phase == UNLOCK_BLOCKED else self.instructions)
         if left:
             self.timer.start(100)
+        elif self.operation == "Uf2":
+            self.confirm_restart()
         else:
             self.accept()
 
+    def confirm_restart(self):
+        # Stop polling immediately. A grant is single-use and must never auto-restart.
+        self.timer.timeout.disconnect(self.poll)
+        self.timer.timeout.connect(self.reject)
+        self.timer.setTimerType(Qt.PreciseTimer)
+        self.deadline = monotonic() + GRANT_SECONDS
+        self.timer.start(GRANT_SECONDS * 1000)
+        if not self.inline_uf2:
+            # Keep the standard confirmation for third-party AKT layouts.
+            if WEB:
+                vialglue.unlock_done()
+            else:
+                self.hide()
+            box = self.decision = QMessageBox(
+                QMessageBox.Warning, UF2_CONFIRM["title"], UF2_CONFIRM["description"],
+                QMessageBox.Cancel, self.parentWidget())
+            box.setInformativeText(UF2_CONFIRM["detail"])
+            restart = box.addButton(UF2_CONFIRM["action"], QMessageBox.AcceptRole)
+            box.setDefaultButton(QMessageBox.Cancel)
+            box.finished.connect(lambda: self.accept() if box.clickedButton() is restart else self.reject())
+            box.open()
+        elif WEB:
+            self.decision = WebUpgradeDialog(self, dict(UF2_CONFIRM, recovery=True, seconds=GRANT_SECONDS))
+            self.decision.finished.connect(self.finish_restart)
+            self.decision.present()
+        else:
+            self.setWindowTitle(UF2_CONFIRM["title"])
+            self.hint.setText(UF2_CONFIRM["description"])
+            self.detail.show()
+            self.cancel.setText("Cancel")
+            self.cancel.setFocus()
+            self.restart.clicked.connect(lambda: self.finish_restart(QDialog.Accepted))
+            self.restart.show()
+            self.countdown = QLabel()
+            self.countdown.setAlignment(Qt.AlignCenter)
+            dark = self.palette().window().color().lightness() < 128
+            green = check_colors(True, dark)[0]
+            track = "#222529" if dark else "#dedede"
+            self.countdown.setStyleSheet(f"color: {green}; font-size: 18px; font-weight: bold;")
+            self.layout().insertWidget(self.layout().indexOf(self.bar), self.countdown)
+            self.bar.setRange(0, GRANT_SECONDS * 1000)
+            self.bar.setFixedHeight(8)
+            self.bar.setAccessibleName("UF2 authorization time remaining")
+            self.bar.setStyleSheet(
+                f"QProgressBar {{background: {track}; border: 0; border-radius: 4px;}}"
+                f"QProgressBar::chunk {{background: {green}; border-radius: 4px;}}")
+            self.repaint_timer = QTimer(self)
+            self.repaint_timer.timeout.connect(self.update_countdown)
+            self.finished.connect(self.repaint_timer.stop)
+            self.update_countdown()
+            self.countdown.show()
+            # The confirmation has more wrapped text than the hold prompt.
+            self.layout().activate()
+            self.setMinimumHeight(self.layout().totalHeightForWidth(self.width()))
+            self.repaint_timer.start(100)
+
+    def update_countdown(self):
+        # Redrawing after a delayed tick must never extend authorization.
+        left = max(0, self.deadline - monotonic())
+        self.bar.setValue(round(left * 1000))
+        self.countdown.setText(f"Authorized. Revoking in {ceil(left)} s")
+
+    def finish_restart(self, result):
+        # An overdue click can arrive before the timer's timeout signal.
+        if result == QDialog.Accepted and monotonic() < self.deadline:
+            self.accept()
+        else:
+            self.reject()
+
     def stop(self):
         self.timer.stop()
-        if WEB:
+        if self.decision:
+            self.decision.blockSignals(True)
+            self.decision.reject()
+            self.decision.deleteLater()
+        elif WEB:
             vialglue.unlock_done()
 
 
@@ -303,6 +418,7 @@ class UpgradeDialog(QDialog):
             self.warning.setAccessibleName("Risk acknowledgement")
             self.proceed.setEnabled(False)
             self.warning.textChanged.connect(lambda text: self.proceed.setEnabled(text == UPLOAD_WARNING))
+            self.warning.returnPressed.connect(self.proceed.click)
             layout.addWidget(self.warning)
             self.warning.setFocus()
         self.auto_restart = step == 3 and bool(content["seconds"])
@@ -896,8 +1012,9 @@ class FirmwareUpgrade(MiniMiPanel):
 
     def finish_decision(self, token, result):
         # Ignore stale replies after disconnect, cancel or a new dialog.
-        if isinstance(self.dialog, WebUpgradeDialog) and self.dialog.token == token:
-            self.dialog.finished.emit(result)
+        decision = self.dialog.decision if isinstance(self.dialog, DfuUnlock) else self.dialog
+        if isinstance(decision, WebUpgradeDialog) and decision.token == token:
+            decision.finished.emit(result)
             # Native browser dialogs finish outside Qt's input loop. Paint the
             # new status even if confirmation stopped the last polling timer.
             self.paint_status()
@@ -908,16 +1025,29 @@ class FirmwareUpgrade(MiniMiPanel):
         self.panel.window().repaint()
         QCoreApplication.processEvents(QEventLoop.ExcludeUserInputEvents)
 
-    def cancel_auth(self, token):
+    def cancel_auth(self, token, operation="DfuAuth"):
         # A lost session invalidates its token. Never fall back to a global Lock.
         try:
-            self.request("DfuAuth", DfuUnlock.CANCEL + token)
+            self.request(operation, DfuUnlock.CANCEL + token)
         except (OSError, RuntimeError, ValueError):
             pass
 
     def authorize_dfu(self, state, continuation):
         device = self.device
-        dialog = self.dialog = DfuUnlock(self.panel, self.request)
+
+        def authorized(token):
+            fresh = self.read_state()
+            if (device is not self.device or not self.same_step(state, fresh) or not fresh.unlocked
+                    or not (self.ble if fresh.config else self.usb).isEnabled()):
+                raise ValueError("Update conditions changed. Refresh and try again.")
+            continuation(fresh, token)
+
+        self.physical_challenge(authorized)
+
+    def physical_challenge(self, continuation, *, recovery=False):
+        device = self.device
+        on_error = self.uf2_error if recovery else self.disable
+        dialog = self.dialog = DfuUnlock(self.panel.window(), self.request, device.keyboard, recovery=recovery)
 
         def finished(result):
             dialog.deleteLater()
@@ -927,23 +1057,19 @@ class FirmwareUpgrade(MiniMiPanel):
             if device is not self.device or not self.valid():
                 return
             if result != QDialog.Accepted:
-                self.cancel_auth(dialog.token)
+                self.cancel_auth(dialog.token, dialog.operation)
                 if dialog.error:
-                    self.disable(dialog.error)
-                else:
+                    on_error(dialog.error)
+                elif not recovery:
                     self.refresh()
                 return
             self.busy = True
             try:
-                fresh = self.read_state()
-                if (device is not self.device or not self.same_step(state, fresh) or not fresh.unlocked
-                        or not (self.ble if fresh.config else self.usb).isEnabled()):
-                    raise ValueError("Update conditions changed. Refresh and try again.")
-                continuation(fresh, dialog.token)
+                continuation(dialog.token)
             except (OSError, RuntimeError, ValueError) as error:
                 if device is self.device:
-                    self.cancel_auth(dialog.token)
-                    self.disable(error)
+                    self.cancel_auth(dialog.token, dialog.operation)
+                    on_error(error)
             finally:
                 self.busy = False
 
@@ -954,6 +1080,45 @@ class FirmwareUpgrade(MiniMiPanel):
             self.dialog = None
             dialog.deleteLater()
             raise
+
+    def uf2_error(self, error):
+        box = QMessageBox(QMessageBox.Warning, "USB bootloader", str(error),
+                          QMessageBox.Ok, self.panel.window())
+        box.setAttribute(Qt.WA_DeleteOnClose)
+        box.show()
+
+    def check_uf2(self, device):
+        # Security is available before the user has visited Firmware Upgrade.
+        state = State(self.query("Firmware"))
+        if device is not self.device or not supports_akt(device, USB_UF2):
+            raise ValueError("The keyboard changed. Select it again.")
+        if state.typing or state.config:
+            raise ValueError("Use USB for both typing and Vial to enter the UF2 bootloader.")
+        if not state.usb or state.state != State.READY or state.unlocked:
+            raise ValueError("UF2 is unavailable. Finish any pending update or trial first.")
+
+    def start_uf2(self):
+        if self.busy or self.dialog or not supports_akt(self.device, USB_UF2):
+            return
+        self.busy = True
+        try:
+            self.check_uf2(self.device)
+            self.physical_challenge(self.restart_uf2, recovery=True)
+        except (OSError, RuntimeError, ValueError) as error:
+            self.uf2_error(error)
+        finally:
+            self.busy = False
+
+    def restart_uf2(self, token):
+        device = self.device
+        self.check_uf2(device)
+        if self.request("Uf2", b"\x04" + token)[7]:
+            raise ValueError("Authorization expired or the keyboard is busy. Release all keys and retry.")
+        self.timer.stop()
+        if WEB:
+            vialglue.close_device()
+        else:
+            device.keyboard.dev.close()
 
     def change_upload(self, current, *, replace):
         payload = current.window + (b"\x01" if replace else b"\x02")
