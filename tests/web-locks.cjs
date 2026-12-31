@@ -156,8 +156,11 @@ async function test() {
     const retry = second.connect();
     await tick();
     assert(second.device.opened && second.get("connection_error").hidden);
-    second.message("fatal_error");
+    const routeNotice = "Vial is pinned to another connection.";
+    second.my_onmessage({data: {cmd: "fatal_error", msg: routeNotice}});
     await retry;
+    assert.equal(second.get("connection_error").textContent, routeNotice);
+    assert(!second.device.opened);
     assert.equal(held.size, 0);
     const failed = tab();
     failed.device.open = async () => { throw Error("unplugged"); };

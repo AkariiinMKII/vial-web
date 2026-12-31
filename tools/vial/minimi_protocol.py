@@ -147,6 +147,19 @@ class AktProfile(NamedTuple):
     defaults: bytes
 
 
+def route_error(report):
+    # A negative GetKeyboardId reply must match in full, including the empty
+    # UID and capability mask. Never infer the route from a name or timeout.
+    prefix = bytes(16) + AKT_HEADER[1:] + bytes(4) + b"ROUTE" + bytes(2)
+    if report == prefix + bytes([1]):
+        return ("Vial follows the typing connection. Switch typing to this Bluetooth "
+                "channel, then reload Vial.")
+    if report == prefix + bytes([2]):
+        return ("Vial is pinned to another connection. Use that connection or click "
+                "Release in Custom there, then reconnect on the typing channel.")
+    return None
+
+
 def akt_capabilities(report):
     # Only inspect a real Vial GetKeyboardId response. The base fields are unchanged.
     if len(report) != 32 or not any(report[4:12]) or report[16:20] != AKT_HEADER[1:]:

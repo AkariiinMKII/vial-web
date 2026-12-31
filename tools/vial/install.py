@@ -191,11 +191,15 @@ if args.web:
             uid = data[4:12]"""
         if source.count(anchor) != 1:
             raise SystemExit("Unsupported Vial Web UID probe")
-        source = source.replace(anchor, """            from editor.minimi_protocol import akt_capabilities, cancel_interrupted_unlock
+        source = source.replace(anchor, """            from editor.minimi_protocol import akt_capabilities, cancel_interrupted_unlock, route_error
             try:
                 data = hid_send(dev, struct.pack("BB", CMD_VIA_VIAL_PREFIX, CMD_VIAL_GET_KEYBOARD_ID), retries=20)
             except RuntimeError:
                 vialglue.fatal_error("Keyboard did not respond. Reload Vial and choose the active connection.")
+                return []
+            error = route_error(data)
+            if error:
+                vialglue.fatal_error(error)
                 return []
             uid = data[4:12]
             if akt_capabilities(data):
