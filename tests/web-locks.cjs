@@ -29,8 +29,9 @@ function tab(productId = 0x323e, {runWorker = false} = {}) {
     const elements = {};
     const page = vm.createContext({
         MiniMiDfu: {isAktReport, prompt() {}, closeDecision() {}, reconnectMs: 60000, responseTimeout: ms => ms},
-        navigator: {hid, locks}, window: {}, HTMLCanvasElement: class {},
-        document: {getElementById: id => elements[id] ??= Object.assign(new EventTarget(), {style: {}})},
+        navigator: {hid, locks}, window: new EventTarget(), HTMLCanvasElement: class {},
+        document: {querySelector: () => null,
+                   getElementById: id => elements[id] ??= Object.assign(new EventTarget(), {style: {}})},
         location: {reload() { page.reloaded = true; }},
         clearInterval, clearTimeout
     });
@@ -78,7 +79,7 @@ async function test() {
     send(7, 42);
     assert.equal(wait, 30000);
     first.read_timeout();
-    for (const op of [11, 12, 14, 15, 16, 17]) {
+    for (const op of [11, 12, 14, 15, 16, 17, 18]) {
         let attached = false;
         first.MiniMiDfu.attachTrialReceipt = data => { attached = true; assert.equal(data[5], op); };
         send(op, 2);
@@ -290,6 +291,45 @@ async function test() {
     assert(!rollback.reloaded);
     advanceTo(10000);
     assert(rollback.reloaded && !timers.size);
+
+    const leaving = tab();
+    const open = leaving.connect();
+    await tick();
+    const exitReport = Uint8Array.of(8,65,75,84,1,18,0,255,2,255);
+    const arm = data => leaving.my_onmessage({data: {cmd: "exit_release", data}});
+    const hide = (persisted = false) =>
+        leaving.window.dispatchEvent(Object.assign(new Event("pagehide"), {persisted}));
+    let exitWrites = 0;
+    leaving.device.sendReport = async (id, data) => {
+        exitWrites++;
+        assert.equal(id, 0);
+        assert.equal(data, exitReport);
+        throw Error("HID closed before delivery");
+    };
+    hide();
+    arm(exitReport);
+    leaving.window.dispatchEvent(new Event("blur"));
+    hide(true);
+    leaving.document.querySelector = () => ({open:true});
+    hide();
+    leaving.document.querySelector = () => null;
+    for (const field of ["dfuTransfer", "queuedWrite", "g_read_timeout", "restarting"]) {
+        vm.runInContext(field+" = true", leaving);
+        hide();
+        vm.runInContext(field+" = "+(field==="restarting"?"false":"null"), leaving);
+    }
+    arm(null);
+    hide();
+    assert.equal(exitWrites, 0);
+    arm(exitReport);
+    hide();
+    hide();
+    assert.equal(exitWrites, 1);
+    leaving.disconnect();
+    await open;
+    hide();
+    assert.equal(exitWrites, 1);
+    console.log("Exit release, background tabs, suspended pages, busy HID and failed delivery PASS");
 
     const fallback = tab();
     delete fallback.navigator.locks;

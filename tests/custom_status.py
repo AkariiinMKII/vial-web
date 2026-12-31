@@ -1,10 +1,12 @@
 """Exercise Custom with a simulated MiniMi++ and Qt offscreen."""
 from types import SimpleNamespace
+from unittest.mock import Mock, patch
 
 from PyQt5.QtCore import QPoint, QPointF, Qt
 from PyQt5.QtGui import QWheelEvent
 from PyQt5.QtWidgets import QApplication, QWidget
 from editor.minimi_custom import MiniMi
+from editor import minimi_custom
 from akt_fixture import PROFILE, UID
 from editor.minimi_protocol import (
     DISCONNECT_INACTIVE, DISCONNECT_ENABLED, ANDROID_ONLY,
@@ -126,6 +128,7 @@ for separation in (True, False, True):
     assert page.experimental_section.isVisible() == separation
     assert page.independent_vial.isVisible() == separation
     assert page.connection_note.isVisible() == separation
+    assert page.release_button.isVisible() == separation
     assert not page.status_panel.isVisible() and not page.toggle_swap.isVisible()
     assert not page.toggle_swap.isEnabled() and not page.host_timer.isActive()
     page.watch_host()
@@ -220,3 +223,57 @@ keyboard.akt_profile = PROFILE
 page.rebuild(device)
 assert scope.count() == 2 and not switch.isChecked()
 print("Inactive Bluetooth host scope, capability changes, read, preview, save and independent resets PASS")
+
+# CH1 owns Vial, CH2 types. Explicit release affects the link, never the draft or saved flags.
+keyboard.akt_profile = PROFILE
+page.rebuild(device)
+page.disconnect_inactive.setChecked(True)
+assert "excludes" in page.disconnect_note.text()
+draft, saved = page.encode(), keyboard.saved
+page.show_host(bytes((0, 0, 0x41)))
+assert page.release_button.isEnabled() and "Typing stays on Bluetooth CH1" in page.connection_note.text()
+page.show_host(bytes((0, 0, 1)))
+assert not page.release_button.isEnabled()
+for result in ("rejected", "lost", "released"):
+    page.show_host(bytes((0, 0, 0x42)))
+    assert page.release_button.isEnabled()
+    assert "CH1" in page.connection_note.text() and "CH2" in page.connection_note.text()
+    response = bytearray(32)
+    response[7:10] = bytes((int(result == "rejected"), 2, 2))
+    release = Mock(return_value=response, side_effect=OSError() if result == "lost" else None)
+    with patch.object(page, "request", release), patch.object(minimi_custom, "WEB", True), \
+            patch.object(minimi_custom, "vialglue", create=True) as bridge:
+        page.release_button.click()
+        release.assert_called_once_with("ReleaseVial", bytes((2, 2)))
+        assert bridge.close_device.call_count == int(result == "released")
+    assert not page.release_button.isEnabled() and page.independent_vial.isChecked()
+    assert (page.encode(), keyboard.saved) == (draft, saved)
+    assert page.panel.isEnabled() == (result != "released")
+assert "Reconnect Vial on Bluetooth CH2" in page.status.text()
+print("Independent Vial release, protected channel, stale routes, lost reply and settings preservation PASS")
+
+# Exit is armed by live flags only. The form and the last typing host may be stale.
+for flags in (0, 2, 4, 6, 14):
+    keyboard.values = keyboard.defaults[:15] + bytes((flags, 30))
+    page.rebuild(device)
+    armed = flags in (6, 14)
+    assert page.exit_pin == int(armed)
+    page.disconnect_inactive.toggle()
+    with patch.object(page, "request", side_effect=OSError()) as send:
+        page.release_on_close()
+        page.release_on_close()
+        if armed:
+            send.assert_called_once_with("ReleaseVial", bytes((1, 255)))
+        else:
+            send.assert_not_called()
+with patch.object(minimi_custom, "WEB", True), patch.object(minimi_custom, "vialglue", create=True) as bridge:
+    page.exchange("Status")
+    packet = b"\x08AKT\x01\x12\x00\xff\x01\xff".ljust(32, b"\0")
+    bridge.exit_release.assert_called_once_with(packet)
+    page.exchange("Status")
+    assert bridge.exit_release.call_count == 1
+    page.exchange("Defaults")
+    assert page.exit_pin == 1
+    page.clear_host()
+    bridge.exit_release.assert_called_with(b"")
+print("Desktop and Web close policy, draft isolation, same-channel release and no retries PASS")

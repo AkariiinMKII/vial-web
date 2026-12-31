@@ -219,7 +219,17 @@ def supports_akt(device, feature=KNOWN_CAPABILITIES):
 OPCODE = {"Read": 0, "Status": 0, "Defaults": 1, "Preview": 2, "Save": 3,
           "Toggle": 4, "ReadCombos": 5, "ApplyCombos": 6, "Firmware": 7, "PrepareDFU": 8,
           "FirmwareVersion": 9, "StartTrial": 11, "ConfirmTrial": 12, "RollbackTrial": 14,
-          "ChangeUpload": 15, "DfuAuth": 16, "Uf2": 17}
+          "ChangeUpload": 15, "DfuAuth": 16, "Uf2": 17, "ReleaseVial": 18}
+
+# The firmware checks its current disconnect policy at exit. No last-minute
+# status request is possible once the browser starts tearing the page down.
+RELEASE_ON_EXIT = 0xff
+
+
+def exit_release_report(pin):
+    if not pin:
+        return b""
+    return (AKT_HEADER + bytes((OPCODE["ReleaseVial"], 0, 0xff, pin, RELEASE_ON_EXIT))).ljust(32, b"\0")
 
 
 def write_payload(values, revision):
@@ -284,7 +294,7 @@ class MiniMiProtocol:
         opcode = OPCODE[action]
         self.sequence = (self.sequence + 1) % 256
         prefix = AKT_HEADER + bytes([opcode, self.sequence])
-        # Do not replay a toggle or Apply after a timeout.
+        # hid_send defaults to one attempt. Never replay a write after a timeout.
         reply = bytes(kb.usb_send(kb.dev, prefix + bytes([255]) + payload))
         if len(reply) != 32 or reply[:7] != prefix or reply[7] == 255:
             raise ValueError("No reply. Check the active connection, unlock the keyboard and read again.")

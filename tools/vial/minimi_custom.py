@@ -13,6 +13,7 @@ from editor.minimi_protocol import (
     AUTO_USB, HOST, INDEPENDENT_VIAL, OPTIONS, REVISION, TIMEOUT_DISABLED,
     BATTERY, CHANNEL_SEPARATION, CONNECTIVITY, LAYER_INDICATORS, LOCK_INDICATORS,
     DISCONNECT_INACTIVE, DISCONNECT_ENABLED, ANDROID_ONLY, EXPERIMENTAL_FLAGS,
+    CONNECTION_FLAGS, RELEASE_ON_EXIT, exit_release_report,
     LAYER3_COLOR, LAYER3_OUTPUT, USB_INDICATOR, BLE_INDICATOR, OUTPUT_INDICATORS,
     OS_DETECTION, POWER, RGB, SWAP, custom_mask, merge_options, supports_akt, reset_section, write_payload,
 )
@@ -73,6 +74,8 @@ class MiniMi(MiniMiPanel):
         super().__init__()
         self.device_list = device_list
         self.transport = None
+        self.release_routes = None
+        self.exit_pin = 0
         self.loading = False
         self.lock_pairs = []
         self.layer_colors = []
@@ -205,17 +208,21 @@ class MiniMi(MiniMiPanel):
         choices.addWidget(self.disconnect_row)
         self.disconnect_note = note("")
         choices.addWidget(self.disconnect_note)
-        choices.addWidget(self.independent_vial)
+        independent_row = QHBoxLayout()
+        independent_row.addWidget(self.independent_vial)
+        self.release_button = QPushButton("Release")
+        self.release_button.setAccessibleName("Release the independent Vial connection")
+        self.release_button.clicked.connect(self.release_connection)
+        independent_row.addWidget(self.release_button)
+        independent_row.addStretch()
+        choices.addLayout(independent_row)
         row = QHBoxLayout()
         row.addLayout(choices, 1)
         row.addWidget(reset(experimental), 0, Qt.AlignTop)
         layout.addLayout(row)
         self.separation_hint = note("By default, Vial follows the typing output. Enable this to keep Vial on the current connection.")
         layout.addWidget(self.separation_hint)
-        self.connection_note = note(
-            "To move Vial, turn this off and apply, or disconnect the configuration device. "
-            "Then reconnect Vial on the typing device.\n"
-            "Matrix tester only shows key presses when both connections match. Unlock again after switching outputs.")
+        self.connection_note = note("")
         layout.addWidget(self.connection_note)
         self.independent_vial.toggled.connect(self.update_connection_notes)
         self.update_connection_notes()
@@ -312,7 +319,20 @@ class MiniMi(MiniMiPanel):
 
     def update_connection_notes(self):
         independent = supports_akt(self.device, CHANNEL_SEPARATION) and self.independent_vial.isChecked()
+        self.release_button.setVisible(independent)
+        self.release_button.setEnabled(independent and self.release_routes is not None)
         self.connection_note.setVisible(independent)
+        if independent:
+            if self.release_routes:
+                source, target = self.configuration.text(), self.output.text()
+                if self.separate_channels:
+                    note = f"Release ends this session on {source}. Reconnect on {target} to continue."
+                else:
+                    note = f"Release ends this session. Typing stays on {source}."
+                note += " Independent mode stays on."
+            else:
+                note = "Vial stays on this connection when you switch typing devices."
+            self.connection_note.setText(note + "\nMatrix tester and updates require matching connections.")
         self.usb_note.setText(
             ("Plugging in a USB data cable switches typing to USB. Vial stays on its current connection. "
              if independent else "Plugging in a USB data cable switches both typing and Vial to USB. ")
@@ -327,8 +347,9 @@ class MiniMi(MiniMiPanel):
         hint = "Bluetooth pairings are kept. Switching back may take a moment."
         if self.disconnect_scope.currentData() == ANDROID_ONLY:
             hint += " Only devices identified as Android will disconnect."
-        if self.independent_vial.isChecked():
-            hint += " The independent Vial connection stays active."
+        if supports_akt(self.device, CHANNEL_SEPARATION) and self.independent_vial.isChecked():
+            hint += (" This excludes the connection used by Vial. Closing or reloading Vial tries to "
+                     "release it. Click Release before leaving to confirm the request.")
         self.disconnect_note.setText(hint)
         # With only one indicator group the other transport still uses this color.
         self.layer_colors[2].setEnabled(
@@ -575,10 +596,30 @@ class MiniMi(MiniMiPanel):
         self.schedule_host_poll(self.followups - 1)
         self.exchange("Status")
 
+    def set_exit_pin(self, pin):
+        if self.exit_pin == pin:
+            return
+        self.exit_pin = pin
+        if WEB:
+            vialglue.exit_release(exit_release_report(pin))
+
+    def release_on_close(self):
+        # Desktop only. Never block closing with a dialog or retry a lost reply.
+        pin = self.exit_pin
+        self.set_exit_pin(0)
+        if pin and supports_akt(self.device, CHANNEL_SEPARATION):
+            try:
+                self.request("ReleaseVial", bytes((pin, RELEASE_ON_EXIT)))
+            except (RuntimeError, OSError, ValueError, TypeError):
+                pass
+
     def clear_host(self, message="Status unavailable"):
+        self.set_exit_pin(0)
         for value in (self.configuration, self.output, self.host, self.mapping):
             value.setText("—")
         self.separate_channels = False
+        self.release_routes = None
+        self.update_connection_notes()
         self.mapping_changed.emit(None, 0)
         self.swap_channel = None
         self.toggle_swap.setEnabled(False)
@@ -601,6 +642,10 @@ class MiniMi(MiniMiPanel):
         if pending:
             self.host_error.setText("Release the affected keys to apply the swap.")
         self.output.setText(f"Bluetooth CH{channel}" if channel else "USB")
+        routes = bytes((pin, channel)) if pin else None
+        if self.release_routes != routes:
+            self.release_routes = routes
+            self.update_connection_notes()
         self.set_transport("BLE" if configuration else "USB")
         if self.device_list is not None and self.device_list.currentIndex() >= 0:
             title = self.dropdown_title(self.device, self.transport)
@@ -613,6 +658,39 @@ class MiniMi(MiniMiPanel):
         if supports_akt(self.device, SWAP):
             self.mapping_changed.emit(None if host == 7 else applied, pending)
         return pending
+
+    def release_connection(self):
+        routes = self.release_routes
+        if not routes or not supports_akt(self.device, CHANNEL_SEPARATION):
+            return
+        self.schedule_host_poll(0)
+        self.release_button.setEnabled(False)
+        try:
+            reply = self.request("ReleaseVial", routes)
+            if reply[7] or reply[8:10] != routes:
+                self.clear_host("Release declined. Read the current connections before retrying.")
+                self.status.setText("Release declined. Finish any update and click Read to check the connections.")
+                return
+        except (RuntimeError, OSError, ValueError):
+            self.clear_host("Check the active connection.")
+            self.status.setText("Release could not be verified. Check the typing device before reconnecting.")
+            return
+        self.end_connection("Connection released.")
+        if WEB:
+            vialglue.close_device()
+        elif self.device_list is not None:
+            self.device_list.setCurrentIndex(-1)
+
+    def end_connection(self, message):
+        target = self.output.text()
+        self.schedule_host_poll(0)
+        self.set_transport("unknown")
+        self.clear_host(f"Vial now follows {target}. Reconnect to continue.")
+        self.connection_note.hide()
+        self.status.setText(f"{message} Reconnect Vial on {target}.")
+        self.panel.setEnabled(False)
+        self.buttons["Preview"].setEnabled(False)
+        self.buttons["Save"].setEnabled(False)
 
     def exchange(self, action, section=None):
         writing = action in ("Preview", "Save")
@@ -638,6 +716,14 @@ class MiniMi(MiniMiPanel):
             if reply[7] or (writing and reply[OPTIONS] != payload[:OPTIONS.stop - OPTIONS.start]):
                 raise ValueError("Settings rejected. Read again to check current values.")
             pending = self.show_host(reply[HOST])
+            if action != "Defaults":
+                # Only live keyboard flags can arm exit release. Draft edits,
+                # including a section reset, must not change close behavior.
+                flags = reply[OPTIONS][CONNECTION_FLAGS]
+                enabled = (self.release_routes and supports_akt(self.device, CHANNEL_SEPARATION)
+                           and supports_akt(self.device, DISCONNECT_INACTIVE)
+                           and flags & INDEPENDENT_VIAL and flags & DISCONNECT_ENABLED)
+                self.set_exit_pin(self.release_routes[0] if enabled else 0)
             if action == "Toggle" and pending:
                 self.schedule_host_poll(STATUS_FOLLOWUPS)
             if action in ("Status", "Toggle"):
@@ -652,14 +738,11 @@ class MiniMi(MiniMiPanel):
                 self.raw_options = bytes(values)
                 self.revision = reply[REVISION]
             if writing and not self.independent_vial.isChecked() and self.separate_channels:
-                target = self.output.text()
-                self.set_transport("unknown")
-                self.clear_host(f"Vial now follows {target}. Reconnect to continue.")
-                self.status.setText(f"Settings applied. Reconnect Vial on {target}.")
-                self.panel.setEnabled(False)
-                self.buttons["Preview"].setEnabled(False)
-                self.buttons["Save"].setEnabled(False)
+                self.end_connection("Settings applied.")
                 return
+            if writing and self.independent_vial.isChecked() and not self.release_routes:
+                # The first pin is established after the write reply is queued.
+                self.exchange("Status")
             self.status.setText({
                 "Read": "Settings loaded from the keyboard.",
                 "Defaults": "Defaults loaded. Preview or save to update the keyboard.",

@@ -100,6 +100,20 @@ void vialglue_set_device_desc(const char *s) {
     g_device_desc = s;
 }
 
+// Prepare a single optional report while the Python worker is still available.
+static PyObject *vialglue_exit_release(PyObject *self, PyObject *args) {
+    const uint8_t *data;
+    Py_ssize_t size;
+    if (!PyArg_ParseTuple(args, "y#", &data, &size))
+        return NULL;
+    if (size && size != 32)
+        return PyErr_Format(PyExc_ValueError, "Invalid exit report size");
+    EM_ASM({
+        postMessage({cmd: "exit_release", data: $1 ? HEAPU8.slice($0, $0 + $1) : null});
+    }, data, (int)size);
+    Py_RETURN_NONE;
+}
+
 static PyObject *vialglue_host_poll(PyObject *self, PyObject *args) {
     int delay;
     if (!PyArg_ParseTuple(args, "i", &delay))
@@ -246,6 +260,7 @@ static PyMethodDef VialglueMethods[] = {
     {"read_device",  vialglue_read_device, METH_VARARGS, ""},
     {"standard_device", vialglue_standard_device, METH_NOARGS, ""},
     {"close_device", vialglue_close_device, METH_NOARGS, ""},
+    {"exit_release", vialglue_exit_release, METH_VARARGS, ""},
     {"host_poll", vialglue_host_poll, METH_VARARGS, ""},
     {"dfu_prompt", vialglue_dfu_prompt, METH_VARARGS, ""},
     {"dfu_decision", vialglue_dfu_decision, METH_VARARGS, ""},

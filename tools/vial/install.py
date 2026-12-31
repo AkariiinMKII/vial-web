@@ -149,6 +149,13 @@ for name in ("akt_unlock", "minimi", "minimi_protocol", "minimi_panel", "minimi_
     module = Path(__file__).with_name(name + ".py")
     compile(module.read_text(), str(module), "exec")
     shutil.copyfile(module, root / "editor" / module.name)
+if not args.web and "self.minimi.release_on_close()" not in text:
+    anchor = "    def closeEvent(self, e):"
+    if text.count(anchor) != 1:
+        raise SystemExit("Unsupported Vial close handler")
+    text = text.replace(anchor, anchor + """
+        if self.minimi.device is self.autorefresh.current_device:
+            self.minimi.release_on_close()""")
 window.write_text(text)
 # Both clients must reject a cancelled or expired unlock and abort the pending edit.
 from web_unlock import install_unlock_cancellation

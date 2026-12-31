@@ -542,7 +542,7 @@ body {
     }
 
     function isFirmwareReport(data) {
-        return MiniMiDfu.isAktReport(data) && [7, 8, 9, 11, 12, 14, 15, 16, 17].includes(data[5]);
+        return MiniMiDfu.isAktReport(data) && [7, 8, 9, 11, 12, 14, 15, 16, 17, 18].includes(data[5]);
     }
 
     function acceptHidReport(view) {
@@ -559,6 +559,18 @@ body {
     }
 
     let hostPoll;
+    let exitRelease = null;
+
+    // A page in the back/forward cache may resume. Switching tabs or losing
+    // focus never ends a session. During teardown there is no time for a retry.
+    window.addEventListener("pagehide", event => {
+        if (event.persisted || !exitRelease || !g_device?.opened || !useStandardDevice ||
+            restarting || dfuTransfer || queuedWrite || g_read_timeout !== null ||
+            document.querySelector("dialog[open]")) return;
+        const report = exitRelease;
+        exitRelease = null;
+        g_device.sendReport(0, report).catch(() => {});
+    });
 
     let finishSession, useStandardDevice;
     let restarting = false, resumeTrial = false;
@@ -613,6 +625,7 @@ body {
             useStandardDevice = null;
             if (candidate) navigator.hid.removeEventListener("disconnect", disconnected);
             finishSession = null;
+            exitRelease = null;
             g_device = null;
             clearTimeout(hostPoll);
             device.oninputreport = null;
@@ -667,6 +680,8 @@ body {
             useStandardDevice?.();
         } else if (e.data.cmd == "close_device") {
             finishSession?.(true);
+        } else if (e.data.cmd == "exit_release") {
+            exitRelease = useStandardDevice ? e.data.data : null;
         } else if (e.data.cmd == "host_poll") {
             clearTimeout(hostPoll);
             if (e.data.delay) hostPoll = setTimeout(() => {
