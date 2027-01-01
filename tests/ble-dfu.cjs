@@ -357,7 +357,7 @@ async function decisions(firmware, target) {
     assert.equal(outcomes.length, 4);
     for (const usb of [true, false]) {
         const events = [];
-        context.module.exports.show(id, "0.1.0+34", usb, null, event => events.push(event));
+        context.module.exports.show("1011121314151618", "0.1.0+34", usb, null, event => events.push(event));
         assert.equal(field(".file-name").textContent, "or drag & drop here");
         assert.equal(field("h3").textContent, "Upload firmware");
         assert.equal(field(".primary").textContent, "Upload");
@@ -412,7 +412,10 @@ async function decisions(firmware, target) {
             reply[7] = 0;
             return reply;
         };
-        client.show(id, "0.0.0+0", usb, send, () => {}, target);
+        const windowId = usb ? "1011121314151619" : id;
+        const notices = [];
+        const openWindow = key => client.show(key, "0.0.0+0", usb, send, event => notices.push(event), target);
+        openWindow(windowId);
         dialog.open = true;
         const input = field("input");
         input.files = [new File([firmware], "update.signed.bin")];
@@ -458,6 +461,16 @@ async function decisions(firmware, target) {
             assert.equal(upload.className, "pending");
             assert.equal(restart.className, "pending");
             assert.equal(output.textContent, "No first reply");
+        } else {
+            assert.match(output.textContent, /No keyboard selected/);
+            field(".close").onclick();
+            client.prompt({stage: "upload_select", seconds: 57});
+            openWindow(windowId);
+            field(".close").onclick();
+            assert(!notices.includes("cancelled"));
+            openWindow("1011121314151620");
+            field(".close").onclick();
+            assert.equal(notices.at(-1), "cancelled");
         }
         dialog.open = false;
     }

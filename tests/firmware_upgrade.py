@@ -496,6 +496,9 @@ class DfuKeyboard(Keyboard):
                 self.window = b"nextfile"
             else:
                 assert data[8:] == b"\x02"
+                if getattr(self, "connecting", False):
+                    reply[7] = 1
+                    return reply
                 self.state = State.READY
             return reply
         elif op in (12, 14):
@@ -571,6 +574,12 @@ with patch.object(firmware, "WEB", True), patch.object(firmware, "vialglue", cre
             page.finish_decision(page.dialog.token, 1)
             assert kb.prepares == 1 and kb.state == State.RECEIVING
             old = kb.window
+            if channel:
+                kb.connecting = True
+                page.upload_event(old.hex(), "cancelled")
+                assert page.displayed.window == old and page.ble.isEnabled()
+                assert kb.state == State.RECEIVING and page.timer.isActive()
+                kb.connecting = False
             kb.state = State.RECEIVED
             page.upload_event(old.hex(), "completed")
             assert "locks Vial" not in page.dialog.content["detail"]

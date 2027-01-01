@@ -976,7 +976,11 @@ class FirmwareUpgrade(MiniMiPanel):
                 and state.window.hex() == window and not state.transferring):
             try:
                 self.discard_upload(state)
-            except (OSError, RuntimeError, ValueError) as error:
+            except ValueError:
+                # A different page or a previous chooser can already have
+                # advanced this window. Read once without repeating Discard.
+                self.refresh()
+            except (OSError, RuntimeError) as error:
                 self.disable(error)
             self.paint_status()
             return

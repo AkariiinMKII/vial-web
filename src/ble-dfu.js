@@ -665,6 +665,9 @@ const MiniMiDfu = (() => {
         hold.showModal();
     }
 
+    // Continue reopens the same keyboard window after the BLE picker closes.
+    // Only a never-submitted selection may be discarded on dismissal.
+    let submittedWindow;
     function show(windowId, installed, usb, send, notify, target) {
         requireValid(/^[0-9a-f]{16}$/.test(windowId), "Invalid upload window.");
         const dialog = document.getElementById("ble_dfu");
@@ -694,11 +697,11 @@ const MiniMiDfu = (() => {
         progress.max = 1;
         progress.ariaLabel = "Firmware upload progress";
         start.textContent = "Upload";
-        let controller, submitted = false;
+        let controller;
         function dismiss() {
             if (controller) return controller.abort();
             dialog.close();
-            if (!submitted) notify("cancelled");
+            if (submittedWindow !== windowId) notify("cancelled");
         }
         close.onclick = dismiss;
         dialog.oncancel = event => {
@@ -769,8 +772,8 @@ const MiniMiDfu = (() => {
                 return;
             }
             // A cancelled Bluetooth chooser can be retried in the same window.
-            if (!submitted) {
-                submitted = true;
+            if (submittedWindow !== windowId) {
+                submittedWindow = windowId;
                 notify("started");
             }
             transferring = true;
