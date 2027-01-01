@@ -10,7 +10,27 @@ root = Path(__file__).resolve().parents[1]
 with TemporaryDirectory() as tmp:
     stage = Path(tmp) / "web"
     shutil.copytree(root / "vial-gui/src/main/python", stage)
-    subprocess.run([sys.executable, root / "tools/vial/install.py", "--web", stage], check=True)
+    install = [sys.executable, root / "tools/vial/install.py", "--web", stage]
+    subprocess.run(install, check=True)
+    proxy = stage / "hidproxy.py"
+    current = proxy.read_text()
+    subprocess.run(install, check=True)
+    assert proxy.read_text() == current
+    # The standard-device hook predates route checks. Neither that marker
+    # nor a partial patch should let stale code through a repeated install.
+    editor = stage / "editor/minimi_protocol.py"
+    original = editor.read_bytes()
+    editor.write_text("# staged file must be untouched on failure")
+    for broken in (current.replace("error = route_error(data)", "error = None"),
+                   current.replace("vialglue.close_device()", "pass")):
+        assert broken != current
+        proxy.write_text(broken)
+        result = subprocess.run(install, capture_output=True, text=True)
+        assert result.returncode and "Recreate the web staging directory" in result.stderr
+        assert proxy.read_text() == broken and editor.read_bytes().startswith(b"# staged file")
+    editor.write_bytes(original)
+    proxy.write_text(current)
+
     sys.path.insert(0, str(stage))
     from editor.minimi_protocol import route_error, akt_capabilities
     from protocol.constants import CMD_VIAL_GET_UNLOCK_STATUS

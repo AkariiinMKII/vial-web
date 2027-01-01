@@ -4,11 +4,62 @@ from pathlib import Path
 import shutil
 import sys
 
+
+def prepare_web_proxy(path):
+    """Validate the whole WebHID patch before modifying any staged files."""
+    source = path.read_text()
+    original = """            data = hid_send(dev, struct.pack("BB", CMD_VIA_VIAL_PREFIX, CMD_VIAL_GET_KEYBOARD_ID), retries=20)
+            uid = data[4:12]"""
+    probe = """            from editor.minimi_protocol import akt_capabilities, cancel_interrupted_unlock, route_error
+            try:
+                data = hid_send(dev, struct.pack("BB", CMD_VIA_VIAL_PREFIX, CMD_VIAL_GET_KEYBOARD_ID), retries=20)
+            except RuntimeError:
+                vialglue.fatal_error("Keyboard did not respond. Reload Vial and choose the active connection.")
+                return []
+            error = route_error(data)
+            if error:
+                vialglue.fatal_error(error)
+                return []
+            uid = data[4:12]
+            if akt_capabilities(data):
+                try:
+                    ready = cancel_interrupted_unlock(dev, hid_send)
+                except (RuntimeError, OSError, ValueError):
+                    vialglue.fatal_error("Could not verify the keyboard lock. Check the connection and retry.")
+                    return []
+                if not ready:
+                    vialglue.fatal_error("The keyboard is still waiting for unlock. Disconnect and reconnect the active USB or Bluetooth link, then retry.")
+                    return []
+            else:
+                vialglue.standard_device()"""
+    write = "        def write(self, data):"
+    close = """        # Probes share the browser's connection. Only an explicit reboot ends it.
+        end_session_on_close = False
+
+        def close(self):
+            if self.end_session_on_close:
+                self.end_session_on_close = False
+                vialglue.close_device()
+
+""" + write
+    if source.count(probe) != 1 or source.count(close) != 1:
+        if (source.count(original) != 1 or source.count(write) != 1
+                or "vialglue.standard_device()" in source or "def close(self):" in source):
+            raise SystemExit("Unexpected or outdated WebHID patch in hidproxy.py. "
+                             "Recreate the web staging directory from the pinned Vial GUI.")
+        source = source.replace(original, probe).replace(write, close)
+    compile(source, str(path), "exec")
+    return source
+
+
 parser = argparse.ArgumentParser(description=__doc__)
 parser.add_argument("directory", type=Path)
 parser.add_argument("--web", action="store_true", help="Patch a staged Python tree for WebHID")
 args = parser.parse_args()
 root = args.directory if args.web else args.directory / "src/main/python"
+if args.web:
+    proxy = root / "hidproxy.py"
+    web_proxy = prepare_web_proxy(proxy)
 window = root / "main_window.py"
 text = window.read_text()
 if "from editor.minimi import MiniMi" not in text:
@@ -183,51 +234,7 @@ replace(device, anchor, anchor + """
                 self.desc["manufacturer_string"] = profile.manufacturer""")
 
 if args.web:
-    # Release the temporary browser lock after a standard Vial identity reply.
-    proxy = root / "hidproxy.py"
-    source = proxy.read_text()
-    if "vialglue.standard_device()" not in source:
-        anchor = """            data = hid_send(dev, struct.pack("BB", CMD_VIA_VIAL_PREFIX, CMD_VIAL_GET_KEYBOARD_ID), retries=20)
-            uid = data[4:12]"""
-        if source.count(anchor) != 1:
-            raise SystemExit("Unsupported Vial Web UID probe")
-        source = source.replace(anchor, """            from editor.minimi_protocol import akt_capabilities, cancel_interrupted_unlock, route_error
-            try:
-                data = hid_send(dev, struct.pack("BB", CMD_VIA_VIAL_PREFIX, CMD_VIAL_GET_KEYBOARD_ID), retries=20)
-            except RuntimeError:
-                vialglue.fatal_error("Keyboard did not respond. Reload Vial and choose the active connection.")
-                return []
-            error = route_error(data)
-            if error:
-                vialglue.fatal_error(error)
-                return []
-            uid = data[4:12]
-            if akt_capabilities(data):
-                try:
-                    ready = cancel_interrupted_unlock(dev, hid_send)
-                except (RuntimeError, OSError, ValueError):
-                    vialglue.fatal_error("Could not verify the keyboard lock. Check the connection and retry.")
-                    return []
-                if not ready:
-                    vialglue.fatal_error("The keyboard is still waiting for unlock. Disconnect and reconnect the active USB or Bluetooth link, then retry.")
-                    return []
-            else:
-                vialglue.standard_device()""")
-    if "def close(self):" not in source:
-        anchor = "        def write(self, data):"
-        if source.count(anchor) != 1:
-            raise SystemExit("Unsupported WebHID proxy")
-        source = source.replace(anchor, """        # Probes share the browser's connection. Only an explicit reboot ends it.
-        end_session_on_close = False
-
-        def close(self):
-            if self.end_session_on_close:
-                self.end_session_on_close = False
-                vialglue.close_device()
-
-""" + anchor)
-    compile(source, str(proxy), "exec")
-    proxy.write_text(source)
+    proxy.write_text(web_proxy)
     sys.exit(0)
 
 # Some Bluetooth HID stacks expose an address instead of the DIS serial marker.
