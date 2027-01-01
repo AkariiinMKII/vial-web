@@ -582,6 +582,8 @@ const MiniMiDfu = (() => {
 
     const uploadClosed = "Upload window closed. Close this dialog and refresh the firmware status.";
 
+    const discoveryFailed = "BLE update discovery failed. Close this dialog, refresh and retry.";
+
     function setUploadStatus(output, message, state = "") {
         output.className = state;
         output.textContent = message;
@@ -611,9 +613,10 @@ const MiniMiDfu = (() => {
             if (upload.open && !upload.querySelector("input").disabled) upload.close();
             return;
         }
-        if (stage === "idle") {
+        if (stage === "idle" || stage === "no_service") {
             if (upload.open && !upload.querySelector("input").disabled) {
-                setUploadStatus(upload.querySelector("output"), uploadClosed, "error");
+                const message = stage === "no_service" ? discoveryFailed : uploadClosed;
+                setUploadStatus(upload.querySelector("output"), message, "error");
                 upload.querySelector("input").disabled = true;
                 upload.querySelector(".primary").disabled = true;
             }
@@ -838,7 +841,9 @@ const MiniMiDfu = (() => {
                     if (uploadedPercent === undefined) setUploadStep(slot, "error", failure);
                     else setUploadStep(firmware, "error", failure + " at " + uploadedPercent + "%");
                 }
-                if (stage === "picker" && error.name === "NotFoundError") {
+                if (phase === "no_service") {
+                    setUploadStatus(status, discoveryFailed, "error");
+                } else if (stage === "picker" && error.name === "NotFoundError") {
                     setUploadStatus(status, "No keyboard selected. Retry while the timer is running. If the list stays empty, check that the keyboard is advertising the DFU service.", "error");
                 } else if (stage === "connect") {
                     setUploadStatus(status, "Bluetooth GATT connection failed. No image sent. " + error.message, "error");

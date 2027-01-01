@@ -471,6 +471,12 @@ async function decisions(firmware, target) {
             openWindow("1011121314151620");
             field(".close").onclick();
             assert.equal(notices.at(-1), "cancelled");
+            openWindow("1011121314151621");
+            dialog.open = true;
+            client.prompt({stage: "no_service", seconds: 0});
+            assert(input.disabled && field(".primary").disabled);
+            assert.match(output.textContent, /BLE update discovery failed/);
+            assert.equal(output.className, "error");
         }
         dialog.open = false;
     }

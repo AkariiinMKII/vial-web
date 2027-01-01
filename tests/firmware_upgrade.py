@@ -530,6 +530,12 @@ with patch.object(firmware, "WEB", True), patch.object(firmware, "vialglue", cre
             kb.typing = kb.config = channel
             kb.unlocked = manual
             page.rebuild(device)
+            if channel:
+                kb.state = State.NO_SERVICE
+                page.refresh()
+                assert not page.ble.isEnabled()
+                glue.dfu_prompt.assert_called_with("no_service", kb.seconds)
+                kb.state = State.READY
             page.refresh()
             click = page.start_ble if channel else page.start_usb
             glue.unlock_cancelled.return_value = True
