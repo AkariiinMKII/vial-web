@@ -157,7 +157,47 @@ async function restorePicker() {
     console.log("Backup picker, drop bounds, retries, stale validation and Cancel PASS");
 }
 
+async function backupPicker() {
+    const page = tab(), sent = [], writes = [];
+    page.PThread = {runningWorkers: [{postMessage: msg => sent.push(msg.payload)}]};
+    const layout = '{"profile":"test"}';
+    const save = async token => {
+        page.my_onmessage({data: {cmd: "save_layout", token, layout}});
+        await tick();
+    };
+    page.window.showSaveFilePicker = async () => { throw {name: "AbortError"}; };
+    await save(1);
+    assert(sent.pop().endsWith('save_event(webmain.window, 1, "cancel")'));
+    const handle = {name: "other.txt", async createWritable() {
+        return {async write(text) { writes.push(text); }, async close() { writes.push("closed"); }};
+    }};
+    page.window.showSaveFilePicker = async () => handle;
+    await save(2);
+    assert(sent.pop().endsWith('save_event(webmain.window, 2, "extension")') && !writes.length);
+    handle.name = "layout.VIL";
+    await save(3);
+    assert.deepEqual(writes, [layout, "closed"]);
+    assert(sent.pop().endsWith('save_event(webmain.window, 3, "saved")'));
+    handle.createWritable = async () => ({async write() { throw new Error("private path"); }});
+    await save(4);
+    assert(sent.pop().endsWith('save_event(webmain.window, 4, "error")'));
+    handle.createWritable = async () => ({async write() {}, async close() { throw new Error("private path"); }});
+    await save(5);
+    assert(sent.pop().endsWith('save_event(webmain.window, 5, "error")'));
+    delete page.window.showSaveFilePicker;
+    const link = {setAttribute(key, value) { this[key] = value; }, click() { this.clicked = true; }};
+    page.document.createElement = () => link;
+    await save(6);
+    assert(link.clicked && link.download === "layout.vil" && link.href.endsWith(encodeURIComponent(layout)));
+    assert(sent.pop().endsWith('save_event(webmain.window, 6, "download")'));
+    link.clicked = false;
+    await save(0);
+    assert(link.clicked && !sent.length && !page.device.opens);
+    console.log("AKT save picker, invalid extension, write failure, fallback and native bypass PASS");
+}
+
 async function test() {
+    await backupPicker();
     await restorePicker();
     const first = tab(), second = tab(), other = tab(1);
     const session = first.connect();

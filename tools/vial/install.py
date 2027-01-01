@@ -184,10 +184,10 @@ if "from editor.minimi_keymap import MiniMiKeymap" not in text:
 
 # Only the explicit File actions use extended backups. The native flasher
 # keeps its private layout snapshot and restore flow.
-if "from editor.minimi_backup import load_layout, save_layout" not in text:
+if "from editor.minimi_backup import load_layout, show_backup" not in text:
     for anchor, replacement in [
         ("from editor.minimi import MiniMi, ModCombos",
-         "from editor.minimi import MiniMi, ModCombos\nfrom editor.minimi_backup import load_layout, save_layout"),
+         "from editor.minimi import MiniMi, ModCombos\nfrom editor.minimi_backup import load_layout, show_backup"),
         ("        self.keymap_editor.restore_layout(layout)\n        self.rebuild()",
          "        load_layout(self, layout)"),
         ("    def on_layout_load(self):",
@@ -197,11 +197,14 @@ if "from editor.minimi_backup import load_layout, save_layout" not in text:
             return"""),
         ("                self.keymap_editor.restore_layout(data)\n                self.rebuild()",
          "                self.on_layout_loaded(data)"),
-        ("            layout = self.keymap_editor.save_layout()",
-         "            layout = save_layout(self.keymap_editor)\n            if layout is None:\n                return"),
+        ("    def on_layout_save(self):",
+         """    def on_layout_save(self):
+        if supports_akt(self.keymap_editor.device):
+            show_backup(self)
+            return"""),
         ("""                with open(dialog.selectedFiles()[0], "wb") as outf:
                     outf.write(self.keymap_editor.save_layout())""",
-         """                layout = save_layout(self.keymap_editor)
+         """                layout = self.keymap_editor.save_layout()
                 if layout is None:
                     return
                 with open(dialog.selectedFiles()[0], "wb") as outf:

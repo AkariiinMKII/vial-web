@@ -161,6 +161,26 @@ def encode(data):
     return json.dumps(data).encode()
 
 
+def snapshot(editor):
+    plan = backup.BackupPlan(editor)
+    for _ in plan.groups:
+        raw = plan.read_next()
+    assert raw
+    return raw
+
+
+def collect(window):
+    MainWindow.on_layout_save(window)
+    dialog = window.akt_backup
+    for _ in range(4):
+        if dialog.phase != "reading":
+            break
+        dialog.timer.stop()
+        dialog.advance()
+    assert dialog.phase != "reading"
+    return dialog
+
+
 def report(window):
     dialogs = [d for d in window.findChildren(QDialog, "aktRestoreReport") if d.isVisible()]
     assert len(dialogs) == 1 and not dialogs[0].isModal()
@@ -245,7 +265,7 @@ def message(window):
 def exercise():
     board, kb, window = setup()
     native = kb.save_layout()
-    raw = backup.save_layout(window.keymap_editor)
+    raw = snapshot(window.keymap_editor)
     data = json.loads(raw)
     extra = data["akatech"]
     assert {k: v for k, v in data.items() if k != "akatech"} == json.loads(native)
@@ -256,7 +276,7 @@ def exercise():
     assert len(board.calls) == 6 and not board.writes
     board.host = bytes(3)
     board.revisions = {0: b"new1", 5: b"new2"}
-    assert raw == backup.save_layout(window.keymap_editor)  # No host, pin, GUI state or revisions.
+    assert raw == snapshot(window.keymap_editor)  # No host, pin, GUI state or revisions.
     combos = board.combos
     board.custom, board.combos = DEFAULTS, PROFILE.defaults
     board.rgb = {128: [0], 129: [0], 130: [1], 131: [0, 0]}
@@ -307,7 +327,7 @@ def exercise():
         modules["vialglue"].save_layout.assert_not_called()
     assert dialog.isVisible() and len(board.calls) == 19
     window.unlock_ui.assert_called_once()
-    assert raw == backup.save_layout(window.keymap_editor)
+    assert raw == snapshot(window.keymap_editor)
     board.writes.clear()
     board.calls.clear()
     window.on_layout_loaded(raw)
@@ -373,7 +393,10 @@ def exercise():
     for profile in (None, PROFILE._replace(uid=1), PROFILE):
         b, k, w = setup(profile)
         k.sideload = profile is PROFILE
-        assert backup.save_layout(w.keymap_editor) == k.save_layout() == native
+        with patch.object(sys, "platform", "emscripten"), patch.dict(sys.modules, vialglue=Mock()) as modules:
+            MainWindow.on_layout_save(w)
+            modules["vialglue"].save_layout.assert_called_once_with(native)
+        assert not getattr(w, "akt_backup", None) and k.save_layout() == native
         w.on_layout_loaded(raw)
         assert not b.calls and w.rebuild.called and not w.findChildren(QDialog)
     for profile in (PROFILE._replace(flags=SWAP), PROFILE):
@@ -437,7 +460,7 @@ def exercise():
     assert "independent_vial" not in report(w).report_text and "next_option" not in report(w).report_text
     w.combobox_devices.setCurrentIndex(1)
     assert not any(dialog.isVisible() for dialog in w.findChildren(QDialog))
-    reduced = json.loads(backup.save_layout(w.keymap_editor))["akatech"]
+    reduced = json.loads(snapshot(w.keymap_editor))["akatech"]
     assert "lighting" not in reduced and "battery" not in reduced["mod_combos"]
     assert "independent_vial" not in reduced["custom"] and "layer_3" not in reduced["custom"]
     labels = list(PROFILE.keys)
@@ -520,12 +543,29 @@ def exercise():
 
     # The desktop must not truncate an existing backup when a read fails.
     b, k, w = setup()
-    with TemporaryDirectory() as tmp, patch("main_window.QFileDialog") as picker:
+    with TemporaryDirectory() as tmp:
         target = Path(tmp) / "test.vil"
-        picker.return_value.exec_.return_value = QDialog.Accepted
-        picker.return_value.selectedFiles.return_value = [str(target)]
-        MainWindow.on_layout_save(w)
-        assert target.read_bytes() == raw
+        with patch("editor.minimi_restore.QFileDialog") as picker:
+            picker.return_value.exec_.return_value = QDialog.Rejected
+            picker.return_value.selectedFiles.return_value = [str(target)]
+            save = collect(w)
+            assert save.phase == "ready" and not target.exists()
+            save.primary.click()
+            assert save.phase == "ready" and not target.exists()
+            picker.return_value.exec_.return_value = QDialog.Accepted
+            picker.return_value.selectedFiles.return_value = [str(target) + ".bin"]
+            save.primary.click()
+            assert save.hint.text() == "Vial backups must be .vil files." and not Path(str(target) + ".bin").exists()
+            picker.return_value.selectedFiles.return_value = [str(Path(tmp) / "missing" / "test.vil")]
+            save.primary.click()
+            assert save.hint.text() == "Vial could not save this backup file."
+            picker.return_value.selectedFiles.return_value = [str(target)]
+            save.primary.click()
+            assert w.akt_backup is None and len(b.calls) == 6
+            assert target.read_bytes() == raw
+            assert save.phase == "complete" and save.hint.text() == "Backup saved."
+            assert save.primary.isHidden() and save.cancel.text() == "Close"
+            save.cancel.click()
         MainWindow.on_layout_load(w)
         dialog = w.akt_restore
         assert dialog.phase == "file" and not dialog.primary.isEnabled()
@@ -550,14 +590,21 @@ def exercise():
         assert dialog.details["Tap Dance"].text() == "Skipped"
         w.rebuild.assert_called_once()
         k.usb_send = Mock(side_effect=OSError("unplugged"))
-        MainWindow.on_layout_save(w)
+        save = collect(w)
+        assert save.phase == "failed" and save.payload is None
+        save.cancel.click()
         assert target.read_bytes() == raw
     with patch.object(sys, "platform", "emscripten"), patch.dict(sys.modules, vialglue=Mock()) as modules:
-        MainWindow.on_layout_save(w)
+        save = collect(w)
         modules["vialglue"].save_layout.assert_not_called()
         k.usb_send = b.send
-        MainWindow.on_layout_save(w)
-        modules["vialglue"].save_layout.assert_called_once_with(raw)
+        save.primary.click()
+        assert collect(w) is save and save.phase == "ready"
+        save.primary.click()
+        modules["vialglue"].save_layout.assert_called_once_with(raw, save.token)
+        save.saved("download")
+        assert save.hint.text() == "Backup download started." and save.phase == "complete"
+        save.cancel.click()
 
 
 def restore_reasons():
@@ -567,7 +614,7 @@ def restore_reasons():
     keys = [field for group in backup.CUSTOM_LABELS.values() for field in group]
     assert sorted(keys) == sorted(backup.OPTIONS_BY_NAME)
     _, _, source = setup()
-    raw = backup.save_layout(source.keymap_editor)
+    raw = snapshot(source.keymap_editor)
     data = json.loads(raw)
     data["akatech"]["custom"] = dict(independent_vial=1, layer_3=1, PRIVATE_BACKUP_FIELD=1)
     b, k, w = setup(PROFILE._replace(flags=POWER))
@@ -651,7 +698,7 @@ def feature_changes():
             form = bytearray(CUSTOM)
             form[15] &= ~akt.ANDROID_ONLY
             b.custom = bytes(form)
-        variants.append((profile, backup.save_layout(w.keymap_editor)))
+        variants.append((profile, snapshot(w.keymap_editor)))
     for target, _ in variants:
         b, k, w = setup(target)
         for source, raw in variants:
@@ -680,7 +727,7 @@ def preview_settings():
     b.custom = DEFAULTS
     preview = DEFAULTS[:15] + bytes((3, 60))
     b.preview = preview
-    raw = backup.save_layout(w.keymap_editor)
+    raw = snapshot(w.keymap_editor)
     data = json.loads(raw)
     values = data["akatech"]["custom"]
     assert values["idle_code"] == 30 and values["independent_vial"] == 0
@@ -717,12 +764,127 @@ def preview_settings():
     b, k, w = setup()
     b.reject = 19
     warning.reset_mock()
-    assert backup.save_layout(w.keymap_editor) is None and warning.called
-    assert warning.call_args.args[2] == "The keyboard rejected the request for saved Custom settings."
+    save = collect(w)
+    assert save.phase == "failed" and not warning.called
+    assert save.hint.isHidden() and not save.hint.text()
+    hover_reason(save, "Custom", "The keyboard rejected the request for saved Custom settings.")
+    save.cancel.click()
     warning.reset_mock()
     w.on_layout_loaded(raw)
     assert warning.called and not b.writes and all(cmd[5] == 19 for cmd in b.calls)
     print("AKT saved settings, live pin release and conflicting preview revisions PASS")
+
+
+def backup_dialog():
+    from editor.minimi_restore import save_event
+
+    def check_feedback_position(dialog):
+        app.processEvents()
+        bottom = dialog.body.geometry().bottom()
+        gap = dialog.layout().spacing()
+        if "Custom" in dialog.labels:
+            notice = next(label for label in dialog.findChildren(QLabel) if label.text().startswith("Unsaved Custom"))
+            assert notice.y() - bottom - 1 == gap
+            bottom = notice.geometry().bottom()
+        assert dialog.hint.y() - bottom - 1 == gap
+        assert dialog.progress.isHidden() and dialog.hint.geometry().bottom() < dialog.cancel.y()
+
+    # The keyboard stays locked. Cancel between reads leaves the file picker untouched.
+    b, k, w = setup()
+    b.unlocked = False
+    MainWindow.on_layout_save(w)
+    d = w.akt_backup
+    assert d.isModal() and d.isVisible() and d.steps.accessibleName() == "Step 1 of 2"
+    assert d.heading.text() == "Read"
+    assert d.hint.isHidden() and not d.hint.text()
+    assert not d.primary.isEnabled() and d.cancel.text() == "Cancel" and not b.calls
+    assert d.labels["Keymap"].running and d.labels["Custom"].pending
+    MainWindow.on_layout_save(w)
+    MainWindow.on_layout_load(w)
+    assert w.akt_backup is d and not getattr(w, "akt_restore", None)
+    w.lock_ui.assert_called_once()
+    d.timer.stop()
+    d.advance()
+    assert d.labels["Keymap"].passed and d.details["Custom"].text() == "Reading"
+    assert d.progress.value() == 2 and d.progress.maximum() == 5
+    d.cancel.click()
+    d.advance()
+    assert not b.calls and w.akt_backup is None and d.plan is None
+    w.unlock_ui.assert_called_once()
+
+    # A close delivered from inside a HID read must not release the keyboard
+    # until that call returns, or continue with the next group.
+    def cancel_read(dev, cmd, **kwargs):
+        w.akt_backup.reject()
+        assert w.akt_backup is not None and w.unlock_ui.call_count == 1
+        return b.send(dev, cmd, **kwargs)
+
+    with patch.object(k, "usb_send", side_effect=cancel_read):
+        assert collect(w).phase == "closed"
+    assert w.akt_backup is None and len(b.calls) == 1 and w.unlock_ui.call_count == 2
+    b.calls.clear()
+
+    with patch.object(sys, "platform", "emscripten"), patch.dict(sys.modules, vialglue=Mock()) as modules:
+        bridge = modules["vialglue"].save_layout
+        d = collect(w)
+        assert list(d.labels) == ["Keymap", "Macros", "Custom", "Mod Combos", "Lighting"]
+        assert all(label.passed and d.details[name].text() == "Ready" for name, label in d.labels.items())
+        assert d.steps.accessibleName() == "Step 2 of 2" and d.heading.text() == "Save"
+        assert d.hint.isHidden() and not d.hint.text() and d.primary.text() == "Save"
+        app.processEvents()
+        positions = [label.parentWidget().y() for label in d.labels.values()]
+        assert d.payload and not b.writes and len(b.calls) == 6 and not b.unlocked
+        bridge.assert_not_called()
+        raw = d.payload
+        for count, result in enumerate(("cancel", "extension", "error", "cancel", "saved"), 1):
+            d.primary.click()
+            token = d.token
+            bridge.assert_called_with(raw, token)
+            d.primary.click()
+            save_event(w, token - 1, "saved")
+            assert d.phase == "saving" and not d.cancel.isEnabled() and bridge.call_count == count
+            assert d.hint.isVisible() and d.hint.text() == "Saving the backup…"
+            save_event(w, token, result)
+            if result != "saved":
+                assert d.phase == "ready" and d.cancel.isEnabled() and d.primary.isEnabled()
+                app.processEvents()
+                assert positions == [label.parentWidget().y() for label in d.labels.values()]
+                if result == "cancel":
+                    assert d.hint.isHidden() and not d.hint.text()
+                else:
+                    assert d.hint.isVisible() and d.hint.text()
+                    check_feedback_position(d)
+        assert w.akt_backup is None and d.payload is None and len(b.calls) == 6
+        assert d.isVisible() and d.phase == "complete" and d.hint.text() == "Backup saved."
+        assert d.primary.isHidden() and d.cancel.text() == "Close" and d.cancel.isEnabled()
+        check_feedback_position(d)
+        assert positions == [label.parentWidget().y() for label in d.labels.values()]
+        save_event(w, token, "error")
+        assert d.hint.text() == "Backup saved."
+        d.cancel.click()
+        assert not b.writes and not b.unlocked and w.unlock_ui.call_count == 3
+        d = collect(w)
+        w.autorefresh.current_device = None
+        d.primary.click()
+        assert d.phase == "unavailable" and not d.payload and d.primary.isHidden()
+        assert d.cancel.text() == "Close" and bridge.call_count == 5
+        assert d.hint.text() == "The keyboard disconnected." and d.hint.isVisible()
+        check_feedback_position(d)
+        d.cancel.click()
+
+    # Hidden sections make no requests. A verified AKT device without any
+    # additional backup fields can still save a plain Vial layout.
+    for flags in (SWAP, POWER, PROFILE.flags & ~akt.RGB):
+        b, k, w = setup(PROFILE._replace(flags=flags))
+        d = collect(w)
+        assert "Lighting" not in d.labels and all(c.startswith(AKT_HEADER) for c in b.calls)
+        assert ("Custom" in d.labels) == bool(flags & akt.CUSTOM)
+        if flags == SWAP:
+            assert d.payload == k.save_layout() and not b.calls
+            d.ready("error")
+            check_feedback_position(d)
+        d.cancel.click()
+    print("AKT backup checklist, read-only snapshot, picker retries, capability and device isolation PASS")
 
 
 def backup_errors():
@@ -737,22 +899,32 @@ def backup_errors():
             (OSError("PRIVATE_DRIVER_DATA"), "Vial could not create the backup.")):
         warning.reset_mock()
         with patch.object(k, "usb_send", side_effect=error):
-            assert backup.save_layout(editor) is None
-        warning.assert_called_once_with(None, "Save layout", expected)
+            save = collect(w)
+        assert save.phase == "failed" and save.payload is None
+        assert save.primary.text() == "Retry" and not warning.called
+        assert save.details["Custom"].text() == "Failed" and "PRIVATE" not in save.hint.text()
+        hover_reason(save, "Custom", expected)
+        save.cancel.click()
     with patch.object(editor.device, "keyboard", SimpleNamespace(akt_profile=PROFILE, keyboard_id=UID)):
-        assert backup.save_layout(editor) is None
-        assert warning.call_args.args[2] == "The selected keyboard changed."
+        save = collect(w)
+        assert save.phase == "unavailable" and save.hint.text() == "The selected keyboard changed."
+        save.cancel.click()
     with patch.dict(b.rgb, {129: [42]}):
-        assert backup.save_layout(editor) is None
-        assert warning.call_args.args[2] == "The keyboard reported an invalid lighting effect."
-    assert not b.writes and backup.save_layout(editor)
+        save = collect(w)
+        assert save.phase == "failed" and save.details["Lighting"].text() == "Failed"
+        hover_reason(save, "Lighting", "The keyboard reported an invalid lighting effect.")
+    save.primary.click()
+    assert collect(w) is save and save.phase == "ready"
+    assert all(icon.isHidden() and not icon.toolTip() for icon in save.info_icons.values())
+    save.cancel.click()
+    assert not b.writes and snapshot(editor)
     print("AKT backup errors, device changes, safe messages and retry PASS")
 
 
 def conflicts():
     b, k, w = setup(PROFILE._replace(flags=PROFILE.flags & ~(akt.BATTERY | akt.BLE_DFU)))
     b.combos = bytes([36, 25, 158, 30, 19, 4, 8, 10, 1, 6, 3])
-    raw = backup.save_layout(w.keymap_editor)
+    raw = snapshot(w.keymap_editor)
     b, k, w = setup()
     b.custom, b.combos = DEFAULTS, PROFILE.defaults
     question.return_value = QMessageBox.No
@@ -771,7 +943,7 @@ def conflicts():
     k.custom_keycodes = [{"name": name} for name in names]
     recreate_keyboard_keycodes(k)
     k.layout = {(0, 0, 0): "USER11", (0, 0, 1): "USER12"}
-    data = json.loads(backup.save_layout(w.keymap_editor))
+    data = json.loads(snapshot(w.keymap_editor))
     assert data["akatech"]["user_keys"] == names
     data["macro"] = [[["tap", "USER11"]]]
     data["combo"] = [["KC_A", "KC_B", "KC_NO", "KC_NO", "USER11"]]
@@ -807,7 +979,7 @@ def user_key_metadata():
     missing = object()
     for source in (None, [], names[:1], ["", ""], ["TD_BT_CLR"] * 2, ["A", "UNKNOWN"], missing):
         b, k, w = keyboard(names)
-        data = json.loads(backup.save_layout(w.keymap_editor))
+        data = json.loads(snapshot(w.keymap_editor))
         if source is missing:
             del data["akatech"]["user_keys"]
         else:
@@ -833,14 +1005,14 @@ def user_key_metadata():
     for target, key in ((names, "USER02"), (names, "USER63"), (names, 0x7e02),
                         (names, "0x7e02"), (["A", "A"], "USER01"), (["A", ""], "USER01")):
         b, k, w = keyboard(target)
-        data = json.loads(backup.save_layout(w.keymap_editor))
+        data = json.loads(snapshot(w.keymap_editor))
         data["layout"][0][0][0] = key
         w.on_layout_loaded(encode(data))
         assert rows(w)["Keymap"][0] == backup.PARTIAL and k.layout[0, 0, 0] == "KC_A", key
 
     # Translate by name, even for raw keycodes accepted by Vial. A delay is not a key.
     b, k, w = keyboard(names)
-    data = json.loads(backup.save_layout(w.keymap_editor))
+    data = json.loads(snapshot(w.keymap_editor))
     data["akatech"]["user_keys"] = names[::-1]
     data["layout"][0][0][0] = "USER01"
     data["tap_dance"] = [[0x7e00, "0x7e01", "USER00", "TD_USB_BLE", 0x7e00]]
@@ -865,7 +1037,7 @@ def file_picker():
     from PyQt5.QtCore import QMimeData, QUrl
 
     b, k, w = setup()
-    data = json.loads(backup.save_layout(w.keymap_editor))
+    data = json.loads(snapshot(w.keymap_editor))
     data["layout"][0][0][0] = "QK_BOOT"
     b.unlocked = False
     raw = encode(data)
@@ -1052,7 +1224,7 @@ def macro_boundaries():
     b.unlocked = False
     k.macro_count = 3
     k.macro = original = b"A\0B\0C\0"
-    data = json.loads(backup.save_layout(w.keymap_editor))
+    data = json.loads(snapshot(w.keymap_editor))
     data["layout"][0][0][0] = "KC_B"
     MainWindow.on_layout_load(w)
     d = w.akt_restore
@@ -1106,7 +1278,7 @@ def macro_capacity():
     k.macro_count = 16
     k.macro = original = b"old" + bytes(16)
     b.unlocked = False
-    data = json.loads(backup.save_layout(w.keymap_editor))
+    data = json.loads(snapshot(w.keymap_editor))
     data["layout"][0][0][0] = "KC_B"
     # Include UTF-8 text, a key action, a delay and all sixteen terminators.
     actions = [["text", "é" * 500 + "ab"], ["tap", "KC_A"], ["delay", 300]]
@@ -1172,7 +1344,7 @@ def macro_capacity():
 def restore_flow():
     def protected(profile=PROFILE):
         b, k, w = setup(profile)
-        data = json.loads(backup.save_layout(w.keymap_editor))
+        data = json.loads(snapshot(w.keymap_editor))
         b.unlocked = False
         b.custom, b.combos = DEFAULTS, profile.defaults
         b.rgb[128] = [0]
@@ -1536,7 +1708,7 @@ if __name__ == "__main__":
     with patch.object(QMessageBox, "warning") as warning, patch.object(QMessageBox, "information") as information, \
             patch.object(QMessageBox, "question") as question:
         for scenario in (exercise, restore_reasons, feature_changes, preview_settings, file_picker, macro_capacity,
-                         macro_boundaries, backup_errors, restore_flow, conflicts, user_key_metadata):
+                         macro_boundaries, backup_dialog, backup_errors, restore_flow, conflicts, user_key_metadata):
             question.return_value = QMessageBox.Yes
             scenario()
             for window in windows:

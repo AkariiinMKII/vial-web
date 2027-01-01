@@ -276,32 +276,59 @@ def save_problem(error):
     return "Vial could not create the backup."
 
 
-def save_layout(editor):
-    if not supports_akt(editor.device, FEATURES):
-        return editor.save_layout()
-    kb = editor.keyboard
-    protocol = MiniMiProtocol()
-    try:
-        if kb is not editor.device.keyboard:
+class BackupPlan:
+    """Read the native snapshot once, then one supported AKT section per step."""
+
+    def __init__(self, editor):
+        self.editor = editor
+        self.kb = kb = editor.keyboard
+        self.profile = kb.akt_profile
+        self.protocol = MiniMiProtocol()
+        # The native editor serializes these cached sections together.
+        native = ["Keymap"]
+        for name, count in (("Macros", kb.macro_count), ("Tap Dance", kb.tap_dance_count),
+                            ("Combos", kb.combo_count)):
+            if count:
+                native.append(name)
+        self.groups = [native]
+        for label, feature in (("Custom", CUSTOM), ("Mod Combos", COMBOS), ("Lighting", RGB)):
+            if self.profile.flags & feature:
+                self.groups.append([label])
+        self.index = 0
+        self.extra = {}
+
+    def read_next(self):
+        kb, profile = self.kb, self.profile
+        if kb is not self.editor.device.keyboard or kb is not self.editor.keyboard or kb.akt_profile != profile:
             raise BackupError("The selected keyboard changed.")
-        profile = kb.akt_profile
-        data = json.loads(editor.save_layout())
-        extra = {"protocol": "AKT", "version": VERSION, "model": profile.model}
-        if kb.custom_keycodes:
-            # Vial serializes USER11, etc. The function at that index can
-            # change if a Profile removes or reorders an optional preset.
-            extra["user_keys"] = user_key_names(kb)
-        if profile.flags & CUSTOM:
-            extra["custom"] = export_custom(profile, request(protocol, kb, "ReadSaved")[OPTIONS])
-        if profile.flags & COMBOS:
-            extra["mod_combos"] = export_combos(profile, request(protocol, kb, "ReadCombos")[COMBO_FIELDS])
-        if profile.flags & RGB:
-            extra["lighting"] = read_lighting(kb)
-        data["akatech"] = extra
-        return json.dumps(data).encode("utf-8")
-    except ERRORS as error:
-        QMessageBox.warning(None, "Save layout", save_problem(error))
-        return None
+        name = self.groups[self.index][0]
+        if name == "Keymap":
+            self.raw = self.editor.save_layout()
+            if profile.flags & FEATURES:
+                self.extra = {"protocol": "AKT", "version": VERSION, "model": profile.model}
+                if kb.custom_keycodes:
+                    self.extra["user_keys"] = user_key_names(kb)
+        elif name == "Mod Combos":
+            reply = request(self.protocol, kb, "ReadCombos")
+            self.extra["mod_combos"] = export_combos(profile, reply[COMBO_FIELDS])
+        elif name == "Lighting":
+            self.extra["lighting"] = read_lighting(kb)
+        elif name == "Custom":
+            reply = request(self.protocol, kb, "ReadSaved")
+            self.extra["custom"] = export_custom(profile, reply[OPTIONS])
+        self.index += 1
+        if self.index == len(self.groups):
+            if not self.extra:
+                return self.raw
+            data = json.loads(self.raw)
+            data["akatech"] = self.extra
+            return json.dumps(data).encode("utf-8")
+
+
+def show_backup(window):
+    from editor.minimi_restore import BackupDialog
+    if not getattr(window, "akt_backup", None) and not getattr(window, "akt_restore", None):
+        BackupDialog(window).present()
 
 
 APPLIED = (True, "Applied")
@@ -779,7 +806,7 @@ def load_layout(window, raw=None):
 
     from editor.minimi_restore import RestoreDialog, file_problem
 
-    if getattr(window, "akt_restore", None) is not None:
+    if getattr(window, "akt_restore", None) is not None or getattr(window, "akt_backup", None) is not None:
         return
     for previous in window.findChildren(QDialog, "aktRestoreReport"):
         previous.close()

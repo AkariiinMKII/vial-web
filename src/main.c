@@ -233,13 +233,14 @@ static PyObject * vialglue_load_layout(PyObject *self, PyObject *args) {
 
 static PyObject * vialglue_save_layout(PyObject *self, PyObject *args) {
     const uint8_t *data;
+    int token = 0;
 
-    if (!PyArg_ParseTuple(args, "y", &data))
+    if (!PyArg_ParseTuple(args, "y|i", &data, &token))
         return NULL;
 
     EM_ASM({
-        postMessage({cmd: "save_layout", layout: UTF8ToString($0)});
-    }, data);
+        postMessage({cmd: "save_layout", layout: UTF8ToString($0), token: $1});
+    }, data, token);
 
     return PyLong_FromLong(0);
 }

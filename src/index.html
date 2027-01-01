@@ -791,7 +791,8 @@ body {
             if (e.data.restore) restoreFile(e.data.restore);
             else loadLayout();
         } else if (e.data.cmd == "save_layout") {
-            saveLayout(e.data.layout);
+            if (e.data.token) saveBackup(e.data.layout, e.data.token);
+            else saveLayout(e.data.layout);
         } else if (e.data.cmd == "save_restore_report") {
             const link = document.createElement("a");
             link.href = "data:text/plain;charset=utf-8," + encodeURIComponent(e.data.report);
@@ -943,12 +944,35 @@ body {
         });
     }
 
-    async function saveLayout(layout) {
+    async function saveBackup(layout, token) {
+        if (!Number.isSafeInteger(token)) return;
+        const worker = PThread.runningWorkers[0];
+        let result;
+        try {
+            result = await saveLayout(layout, true);
+        } catch {
+            result = "error";
+        }
+        // The keyboard or dialog may have changed while the system picker was open.
+        if (worker && worker === PThread.runningWorkers[0]) {
+            worker.postMessage({cmd: "py", payload:
+                `from editor.minimi_restore import save_event; save_event(webmain.window, ${token}, "${result}")`});
+        }
+    }
+
+    async function saveLayout(layout, backup = false) {
         if (window.showSaveFilePicker) {
             // This shows a file chooser dialog. It's a nicer experience
             // if available, allowing the user to select a target
             // filename and directory.
-            const handle = await window.showSaveFilePicker(FILE_OPTIONS);
+            let handle;
+            try {
+                handle = await window.showSaveFilePicker(backup ? {...FILE_OPTIONS, suggestedName: "layout.vil"} : FILE_OPTIONS);
+            } catch (error) {
+                if (backup && error?.name === "AbortError") return "cancel";
+                throw error;
+            }
+            if (backup && !handle.name.toLowerCase().endsWith(".vil")) return "extension";
             const stream = await handle.createWritable();
             await stream.write(layout);
             await stream.close();
@@ -966,7 +990,10 @@ body {
             } else {
                 download.click();
             }
+            // A browser download has no file-write confirmation.
+            if (backup) return "download";
         }
+        return "saved";
     }
 
     async function reconnectTrial({id, started, vendorId, productId}) {

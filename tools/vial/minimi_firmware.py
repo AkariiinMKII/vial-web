@@ -80,14 +80,15 @@ def draw_check(painter, circle, passed, dark):
 
 
 class UpgradeSteps(QWidget):
-    """Four linked steps beside the current dialog title, matching Vial Web."""
+    """Linked steps beside the current dialog title, matching Vial Web."""
 
-    def __init__(self, step, parent):
+    def __init__(self, step, parent, count=4):
         super().__init__(parent)
+        self.count = count
         self.step = step
         self.skipped_step = None
-        self.setAccessibleName(f"Step {step} of 4")
-        self.setFixedSize(110, 20)
+        self.setAccessibleName(f"Step {step} of {count}")
+        self.setFixedSize(count * 30 - 10, 20)
 
     def paintEvent(self, event):
         painter = QPainter(self)
@@ -99,10 +100,10 @@ class UpgradeSteps(QWidget):
         dark = self.palette().window().color().lightness() < 128
         done = QColor(check_colors(True, dark)[0])
         pending = QColor("#818992")
-        for number in range(1, 5):
+        for number in range(1, self.count + 1):
             x = (number - 1) * 30
             circle = QRectF(x + .5, .5, 19, 19)
-            if number < 4:
+            if number < self.count:
                 painter.fillRect(x + 20, 9, 10, 2, done if number < self.step else pending)
             if number < self.step:
                 draw_check(painter, circle, None if number == self.skipped_step else True, dark)

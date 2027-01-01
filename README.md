@@ -4,9 +4,9 @@ This build of [Vial](https://github.com/vial-kb/vial-gui) adds Mod Combos, Custo
 
 Choose **Start Vial** in a WebHID browser and select your keyboard. Use one client at a time.
 
-Use **File → Save current layout** and **Load saved layout** for `.vil` backups. AKT backups include saved Custom settings, Mod Combos, available RGB lighting and User key names. Save any Custom preview first. AKT settings require the same model, Vial ID and a compatible AKT interface.
+Use **File → Save current layout** for a `.vil` backup. On AKT keyboards, click **Save** once all items show **Ready**. Backups include saved Custom settings, Mod Combos, available RGB lighting and User key names. Save any Custom preview first.
 
-Choose a backup, unlock or skip protected items if prompted, then select the sections to restore and click **Start**. Hover over an info icon for details. **Skipped** includes matching settings. **Failed** can mean some changes were applied or could not be confirmed. Check the keyboard before retrying. **Download report** saves item totals, numbered reasons and next steps as text. Lock and refresh failures are listed separately.
+Use **File → Load saved layout** to choose a backup. AKT settings require the same model, Vial ID and a compatible AKT interface. Unlock or skip protected items if prompted, select the sections to restore and click **Start**. **Skipped** includes matching settings. **Failed** can mean some changes were applied or could not be confirmed. Hover over an info icon for details or click **Download report** for item totals, reasons and next steps.
 
 Cancelling stops before the next section and keeps completed changes. Keep the keyboard powered on for a few seconds. Pairings and authorization stay on the device.
 

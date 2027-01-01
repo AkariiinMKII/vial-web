@@ -13,10 +13,10 @@ from PyQt5.QtWidgets import (
 from editor.akt_unlock import challenge_reference
 from editor.minimi_backup import (
     APPLIED, DESELECTED, ERRORS, INCOMPLETE, MISSING_USER_KEY, PARTIAL, PENDING, SKIPPED,
-    UNSUPPORTED, BackupError, LightingError, communication_problem, prepare_layout,
+    UNSUPPORTED, BackupError, BackupPlan, LightingError, communication_problem, prepare_layout, save_problem,
 )
-from editor.minimi_firmware import ChecklistLabel, ChecklistTip, UpgradeSteps
-from editor.minimi_panel import note
+from editor.minimi_firmware import ChecklistLabel, ChecklistTip, UpgradeSteps, check_colors
+from editor.minimi_panel import caption, note
 from editor.minimi_protocol import (
     UNLOCK_BLOCKED, UNLOCK_HOLDING, lock_and_verify, unlock_flags, valid_unlock_poll,
 )
@@ -234,40 +234,28 @@ def file_event(window, token, sequence, action, encoded=""):
         dialog.advance()
 
 
-class RestoreDialog(QDialog):
-    """One restore owns the UI and only the Vial unlock it initiated."""
+class LayoutDialog(QDialog):
+    """Shared shell and checklist for AKT backup and restore."""
 
-    steps_by_phase = {"file": 1, "review": 2, "unlock": 2, "select": 3, "running": 3, "report": 4}
-    titles = ("File", "Unlock", "Restore", "Results")
-
-    def __init__(self, window, plan):
+    def __init__(self, window, title, steps, *, hint_below=False):
         super().__init__(window)
         self.main = window
-        self.plan = plan
-        self.kb = plan.kb if plan else window.keymap_editor.keyboard
-        self.token = None
-        self.stop_requested = False
         self.device = window.autorefresh.current_device
-        self.owns_unlock = False
-        self.unlock_completed = False
-        self.denied = set()
-        self.previous_selection = None
-        self.phase = None
         self.info_tip = ChecklistTip(self)
-        self.busy = False
+        self.info_icons = {}
         self.timer = QTimer(self)
         self.timer.setSingleShot(True)
         self.timer.timeout.connect(self.advance)
         self.setAttribute(Qt.WA_DeleteOnClose)
         self.setModal(True)
-        self.setWindowTitle("Restore configuration")
+        self.setWindowTitle(title)
         self.setMinimumWidth(480)
         layout = QVBoxLayout(self)
         layout.setSpacing(12)
         layout.setContentsMargins(20, 20, 20, 20)
         header = QHBoxLayout()
         header.setSpacing(12)
-        self.steps = UpgradeSteps(1, self)
+        self.steps = UpgradeSteps(1, self, steps)
         header.addWidget(self.steps)
         self.heading = note("")
         font = self.heading.font()
@@ -278,14 +266,16 @@ class RestoreDialog(QDialog):
         layout.addLayout(header)
         self.hint = note("")
         self.hint.setTextFormat(Qt.PlainText)
-        instructions = QHBoxLayout()
-        instructions.addWidget(self.hint, 1)
-        self.unlock_items = action("Unlock", lambda: self.advance(unlock=True))
-        instructions.addWidget(self.unlock_items)
-        layout.addLayout(instructions)
+        if not hint_below:
+            self.instructions = QHBoxLayout()
+            self.instructions.addWidget(self.hint, 1)
+            layout.addLayout(self.instructions)
         self.body = QVBoxLayout()
         self.body.setSpacing(7)
         layout.addLayout(self.body)
+        if hint_below:
+            layout.addWidget(self.hint)
+            self.hint.hide()
         layout.addStretch()
         self.progress = QProgressBar()
         self.progress.setTextVisible(False)
@@ -294,7 +284,317 @@ class RestoreDialog(QDialog):
                                     "QProgressBar::chunk {background:#70c7ff; border-radius:4px;}")
         self.progress.hide()
         layout.addWidget(self.progress)
-        footer = QHBoxLayout()
+        self.footer = QHBoxLayout()
+        layout.addLayout(self.footer)
+        self.cancel = action("Cancel", self.reject)
+
+    def primary_button(self, callback):
+        button = action("", callback)
+        button.setStyleSheet(
+            "QPushButton:enabled {color:white; background:#246895; border-radius:4px; padding:0 14px;}"
+            "QPushButton:hover:enabled {background:#2878aa;}"
+            "QPushButton:pressed:enabled {background:#184f75;}")
+        return button
+
+    def set_feedback(self, label, state, message):
+        colors = {"ready": ("#74df9f", "#176833"), "error": ("#ff9090", "#ae1826"),
+                  "partial": ("#ffcd73", "#865000")}
+        color = colors[state][self.palette().window().color().lightness() >= 128]
+        label.setStyleSheet("color:" + color)
+        label.setText(message)
+
+    def current(self):
+        return (self.device is not None and self.device is self.main.autorefresh.current_device and
+                self.device is self.main.keymap_editor.device and self.device.keyboard is self.kb)
+
+    def add_row(self, label, text, explanation="", *, reserve_info=False):
+        row = QWidget()
+        layout = QHBoxLayout(row)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(12)
+        layout.addWidget(label)
+        detail = note(text)
+        detail.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
+        detail.setTextFormat(Qt.PlainText)
+        layout.addWidget(detail, 1)
+        if explanation or reserve_info:
+            icon = self.info_tip.icon()
+            icon.setAccessibleName("About " + label.text())
+            # Keep the right-aligned status column stationary as sections finish.
+            policy = icon.sizePolicy()
+            policy.setRetainSizeWhenHidden(True)
+            icon.setSizePolicy(policy)
+            self.info_icons[label.text()] = icon
+            layout.addWidget(icon)
+            self.set_info(label.text(), explanation)
+        self.details[label.text()] = detail
+        self.body.addWidget(row)
+
+    def set_info(self, name, explanation):
+        icon = self.info_icons[name]
+        icon.setAccessibleDescription(explanation)
+        icon.setToolTip(explanation)
+        icon.setVisible(bool(explanation))
+
+    def add_result(self, name):
+        label = ChecklistLabel()
+        self.labels[name] = label
+        label.setText(name)
+        self.add_row(label, "", reserve_info=True)
+
+    def show_result(self, name, state, text, reason="", running=False, pending=False):
+        label = self.labels[name]
+        if running:
+            label.set_running(name)
+        else:
+            label.set_result(name, state, pending=pending)
+        detail = self.details[name]
+        detail.setText(text)
+        detail.setPalette(label.palette())
+        label.setAccessibleName(f"{name}, {text}")
+        label.setAccessibleDescription(reason)
+        self.set_info(name, reason)
+
+
+def save_event(window, token, result):
+    """A browser picker may finish after its original dialog was closed."""
+    dialog = getattr(window, "akt_backup", None)
+    if dialog and dialog.phase == "saving" and dialog.token == token:
+        dialog.saved(result)
+
+
+class BackupDialog(LayoutDialog):
+    """Collect all supported items. Only offer a complete snapshot for saving."""
+
+    def __init__(self, window):
+        super().__init__(window, "Back up configuration", 2, hint_below=True)
+        self.kb = window.keymap_editor.keyboard
+        self.token = None
+        self.payload = None
+        self.plan = None
+        self.reading_group = False
+        self.cancel_requested = False
+        self.phase = None
+        self.labels, self.details = {}, {}
+        self.footer.addStretch()
+        self.primary = self.primary_button(self.save)
+        self.footer.addWidget(self.primary)
+        self.footer.addWidget(self.cancel)
+        self.finished.connect(self.cleanup)
+        window.combobox_devices.currentIndexChanged.connect(self.device_changed)
+
+    def present(self):
+        self.main.akt_backup = self
+        self.main.lock_ui()
+        self.resize(480, 408)
+        self.start()
+        self.show()
+
+    def start(self):
+        if not self.current():
+            self.device_changed()
+            return
+        self.plan = BackupPlan(self.main.keymap_editor)
+        if not self.labels:
+            for group in self.plan.groups:
+                for name in group:
+                    self.add_result(name)
+            if "Custom" in self.labels:
+                notice = caption("Unsaved Custom changes are not included.")
+                notice.setWordWrap(True)
+                dark = self.palette().window().color().lightness() < 128
+                notice.setStyleSheet("color:" + check_colors(None, dark)[0])
+                layout = self.layout()
+                layout.insertWidget(layout.indexOf(self.hint), notice)
+            self.progress.setRange(0, len(self.labels))
+        self.phase = "reading"
+        self.info_tip.hide()
+        self.heading.setText("Read")
+        self.progress.setValue(0)
+        self.progress.show()
+        self.primary.setText("Save")
+        self.primary.setEnabled(False)
+        for name in self.labels:
+            self.show_result(name, None, "Pending", pending=True)
+        self.queue_group()
+
+    def queue_group(self):
+        for name in self.plan.groups[self.plan.index]:
+            self.show_result(name, None, "Reading", running=True)
+        self.timer.start(0)
+
+    def advance(self):
+        if self.phase != "reading":
+            return
+        if not self.current():
+            self.device_changed()
+            return
+        group = self.plan.groups[self.plan.index]
+        self.reading_group = True
+        try:
+            payload = self.plan.read_next()
+        except ERRORS as error:
+            if self.phase != "reading" or self.cancel_requested:
+                return
+            self.phase = "failed"
+            self.plan = None
+            reason = save_problem(error)
+            for name in group:
+                self.show_result(name, False, "Failed", reason=reason)
+            self.primary.setText("Retry")
+            self.primary.setEnabled(True)
+            return
+        finally:
+            self.reading_group = False
+            if self.cancel_requested:
+                self.reject()
+        if self.phase != "reading":
+            return
+        if not self.current():
+            self.device_changed()
+            return
+        for name in group:
+            self.show_result(name, True, "Ready")
+        self.progress.setValue(self.progress.value() + len(group))
+        if payload is None:
+            self.queue_group()
+            return
+        self.payload = payload
+        self.plan = None
+        self.steps.step = 2
+        self.steps.setAccessibleName("Step 2 of 2")
+        self.steps.update()
+        self.heading.setText("Save")
+        self.progress.hide()
+        self.ready()
+
+    def save(self):
+        if self.phase not in ("ready", "failed"):
+            return
+        if not self.current():
+            self.device_changed()
+            return
+        if self.phase == "failed":
+            self.start()
+            return
+        self.phase = "saving"
+        self.primary.setEnabled(False)
+        self.cancel.setEnabled(False)
+        self.hint.setStyleSheet("")
+        self.hint.setText("Saving the backup…")
+        self.hint.show()
+        try:
+            if sys.platform == "emscripten":
+                import vialglue
+                self.token = next(sessions)
+                vialglue.save_layout(self.payload, self.token)
+            else:
+                self.saved(self.save_desktop())
+        except ERRORS:
+            self.saved("error")
+
+    def save_desktop(self):
+        from PyQt5.QtCore import QIODevice, QSaveFile
+        dialog = QFileDialog(self)
+        dialog.setDefaultSuffix("vil")
+        dialog.setAcceptMode(QFileDialog.AcceptSave)
+        dialog.setNameFilters(["Vial layout (*.vil)"])
+        if dialog.exec_() != QDialog.Accepted or not self.current():
+            return "cancel"
+        path = dialog.selectedFiles()[0]
+        if not path.lower().endswith(".vil"):
+            return "extension"
+        output = QSaveFile(path)
+        if not output.open(QIODevice.WriteOnly) or output.write(self.payload) != len(self.payload):
+            return "error"
+        return "saved" if output.commit() else "error"
+
+    def saved(self, result):
+        self.token = None
+        if result in ("saved", "download"):
+            self.phase = "complete"
+            self.payload = None
+            self.primary.hide()
+            self.cancel.setText("Close")
+            self.cancel.setEnabled(True)
+            message = "Backup saved." if result == "saved" else "Backup download started."
+            self.show_message("ready", message)
+            self.release_ui()
+            return
+        self.ready(result)
+
+    def ready(self, result=None):
+        self.phase = "ready"
+        self.cancel.setEnabled(True)
+        self.primary.setEnabled(True)
+        if not self.current():
+            self.device_changed()
+        elif result in (None, "cancel"):
+            self.hint.clear()
+            self.hint.hide()
+        elif result == "extension":
+            self.show_message("error", "Vial backups must be .vil files.")
+        else:
+            self.show_message("error", "Vial could not save this backup file.")
+
+    def show_message(self, state, message):
+        self.set_feedback(self.hint, state, message)
+        self.hint.show()
+
+    def device_changed(self):
+        if self.phase not in ("saving", "complete", "closed") and not self.current():
+            self.timer.stop()
+            self.info_tip.hide()
+            self.phase = "unavailable"
+            self.payload = self.plan = None
+            self.progress.hide()
+            self.primary.hide()
+            self.cancel.setText("Close")
+            message = ("The keyboard disconnected." if self.main.autorefresh.current_device is None
+                       else "The selected keyboard changed.")
+            self.show_message("error", message)
+
+    def reject(self):
+        if self.reading_group:
+            # Finish the in-flight read before releasing the device to another editor.
+            self.cancel_requested = True
+            self.cancel.setEnabled(False)
+        elif self.phase != "saving":
+            super().reject()
+
+    def cleanup(self):
+        self.timer.stop()
+        self.phase = "closed"
+        self.payload = self.plan = None
+        self.release_ui()
+
+    def release_ui(self):
+        if getattr(self.main, "akt_backup", None) is self:
+            self.main.akt_backup = None
+            self.main.unlock_ui()
+
+
+class RestoreDialog(LayoutDialog):
+    """One restore owns the UI and only the Vial unlock it initiated."""
+
+    steps_by_phase = {"file": 1, "review": 2, "unlock": 2, "select": 3, "running": 3, "report": 4}
+    titles = ("File", "Unlock", "Restore", "Results")
+
+    def __init__(self, window, plan):
+        super().__init__(window, "Restore configuration", 4)
+        self.plan = plan
+        self.kb = plan.kb if plan else window.keymap_editor.keyboard
+        self.token = None
+        self.stop_requested = False
+        self.owns_unlock = False
+        self.unlock_completed = False
+        self.denied = set()
+        self.previous_selection = None
+        self.phase = None
+        self.busy = False
+        self.unlock_items = action("Unlock", lambda: self.advance(unlock=True))
+        self.instructions.addWidget(self.unlock_items)
+        footer = self.footer
         self.select_all = action("Select all", lambda: self.select(True))
         self.select_none = action("Select none", lambda: self.select(False))
         self.skip = action("Skip", self.skip_protected)
@@ -306,16 +606,10 @@ class RestoreDialog(QDialog):
         footer.addWidget(self.download)
         footer.addWidget(self.status)
         footer.addStretch()
-        self.primary = action("", self.advance)
-        self.primary.setStyleSheet(
-            "QPushButton:enabled {color:white; background:#246895; border-radius:4px; padding:0 14px;}"
-            "QPushButton:hover:enabled {background:#2878aa;}"
-            "QPushButton:pressed:enabled {background:#184f75;}")
-        self.cancel = action("Cancel", self.reject)
+        self.primary = self.primary_button(self.advance)
         footer.addWidget(self.primary)
         footer.addWidget(self.skip)
         footer.addWidget(self.cancel)
-        layout.addLayout(footer)
         self.finished.connect(self.cleanup)
         window.combobox_devices.currentIndexChanged.connect(self.device_changed)
 
@@ -357,11 +651,7 @@ class RestoreDialog(QDialog):
         if self.token:
             self.browser("result", state=state, message=message, button=self.primary.text())
         else:
-            colors = {"ready": ("#74df9f", "#176833"), "error": ("#ff9090", "#ae1826"),
-                      "partial": ("#ffcd73", "#865000")}
-            color = colors[state][self.palette().window().color().lightness() >= 128]
-            self.feedback.setStyleSheet("color:" + color)
-            self.feedback.setText(message)
+            self.set_feedback(self.feedback, state, message)
 
     def end_selection(self):
         # A new file cannot restore the original device session.
@@ -472,35 +762,6 @@ class RestoreDialog(QDialog):
         self.cancel.setEnabled(True)
         self.details = {}
 
-    def add_row(self, label, text, explanation=""):
-        row = QWidget()
-        layout = QHBoxLayout(row)
-        layout.setContentsMargins(0, 0, 0, 0)
-        layout.setSpacing(12)
-        layout.addWidget(label)
-        detail = note(text)
-        detail.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
-        detail.setTextFormat(Qt.PlainText)
-        layout.addWidget(detail, 1)
-        if explanation or self.phase in ("running", "report"):
-            icon = self.info_tip.icon()
-            icon.setAccessibleName("About " + label.text())
-            # Keep the right-aligned status column stationary as sections finish.
-            policy = icon.sizePolicy()
-            policy.setRetainSizeWhenHidden(True)
-            icon.setSizePolicy(policy)
-            self.info_icons[label.text()] = icon
-            layout.addWidget(icon)
-            self.set_info(label.text(), explanation)
-        self.details[label.text()] = detail
-        self.body.addWidget(row)
-
-    def set_info(self, name, explanation):
-        icon = self.info_icons[name]
-        icon.setAccessibleDescription(explanation)
-        icon.setToolTip(explanation)
-        icon.setVisible(bool(explanation))
-
     def checked(self):
         return {name for name, box in self.choices.items() if box.isChecked()}
 
@@ -521,10 +782,6 @@ class RestoreDialog(QDialog):
         if self.phase == "review" and not self.busy:
             self.denied = set(self.plan.protected)
             self.selection()
-
-    def current(self):
-        return (self.device is not None and self.device is self.main.autorefresh.current_device and
-                self.device is self.main.keymap_editor.device and self.device.keyboard is self.kb)
 
     def check_device(self):
         if not self.current():
@@ -623,24 +880,9 @@ class RestoreDialog(QDialog):
         self.work = self.plan.restore_steps(self.relock)
         self.advance_section()
 
-    def add_result(self, name):
-        label = ChecklistLabel()
-        self.labels[name] = label
-        label.setText(name)
-        self.add_row(label, "")
-
     def result(self, name, state, text, reason, running=False):
-        label = self.labels[name]
-        if running:
-            label.set_running(name)
-        else:
-            label.set_result(name, state, pending=self.phase == "running" and self.plan.results[name] == PENDING)
-        detail = self.details[name]
-        detail.setText(text)
-        detail.setPalette(label.palette())
-        label.setAccessibleName(f"{name}, {text}")
-        label.setAccessibleDescription(reason)
-        self.set_info(name, reason)
+        pending = self.phase == "running" and self.plan.results[name] == PENDING
+        self.show_result(name, state, text, reason, running, pending)
 
     def advance_section(self):
         if self.stop_requested:
