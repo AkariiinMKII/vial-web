@@ -5,6 +5,7 @@ set -e
 source ../version.sh
 source ../emsdk/emsdk_env.sh
 
+SOURCE_ID=$(python3 ../tools/web_build.py)
 mkdir -p build
 rm -rf build/*
 
@@ -13,7 +14,6 @@ pushd build
 VIAL_VER=$(cd ../../vial-gui/ && git rev-parse HEAD)
 WEB_VER=${VIAL_WEB_REVISION:-$(git -C ../.. rev-parse HEAD)}
 VIA_STACK_VER=$(cd ../../via-keymap-precompiled/ && git rev-parse HEAD)
-SOURCE_ID=$(python3 ../../tools/web_build.py)
 UNIQVER=$(python3 ../../tools/web_build.py --placeholder)
 
 cp ../icon.png .

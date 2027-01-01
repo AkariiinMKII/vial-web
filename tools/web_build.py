@@ -10,15 +10,33 @@ ROOT = Path(__file__).resolve().parents[1]
 PLACEHOLDER = "vialassetid_" * 5 + "stub"
 
 
+def revision(repo):
+    return subprocess.check_output(["git", "-C", repo, "rev-parse", "HEAD"], text=True).strip()
+
+
+def upstream_revisions(root):
+    revisions = {}
+    for repo, pin in (("vial-gui", "revision.txt"), ("via-keymap-precompiled", "via-revision.txt")):
+        expected = (root / "tools/vial" / pin).read_text().strip()
+        if not re.fullmatch("[0-9a-f]{40}", expected):
+            raise SystemExit(f"Expected a full Git commit ID in tools/vial/{pin}")
+        if revision(root / repo) != expected:
+            raise SystemExit(f"Wrong {repo} revision. Check out {expected} from tools/vial/{pin}.")
+        revisions[repo] = expected
+    database = root / "via-keymap-precompiled"
+    name = "via_keyboard_stack.json"
+    if not (database / name).is_file() or subprocess.run(
+            ["git", "-C", database, "diff", "--quiet", "HEAD", "--", name]).returncode:
+        raise SystemExit(f"Missing or modified VIA database. Check via-keymap-precompiled/{name}.")
+    return revisions
+
+
 def inputs(root=ROOT):
     digest = hashlib.sha256()
-    for repo in (".", "vial-gui", "via-keymap-precompiled"):
-        rev = os.environ.get("VIAL_WEB_REVISION") if repo == "." else None
-        if not rev:
-            rev = subprocess.check_output(["git", "-C", root / repo, "rev-parse", "HEAD"],
-                                          text=True).strip()
+    digest.update((os.environ.get("VIAL_WEB_REVISION") or revision(root)).encode())
+    for rev in upstream_revisions(root).values():
         digest.update(rev.encode())
-    for pattern in ("src/*.*", "tools/vial/*.py", "tools/vial/revision.txt", "tools/web_build.py",
+    for pattern in ("src/*.*", "tools/vial/*.py", "tools/vial/*revision.txt", "tools/web_build.py",
                     "patches/**/*", "*.sh", "Dockerfile", "via-keymap-precompiled/via_keyboard_stack.json",
                     "vial-gui/src/main/python/**/*", "vial-gui/src/main/resources/base/qmk_settings.json",
                     "vial-gui/src/build/settings/base.json"):
@@ -69,7 +87,10 @@ def verify(build):
 
 
 if __name__ == "__main__":
-    if sys.argv[1:] == ["--placeholder"]:
+    if sys.argv[1:] == ["--check-upstreams"]:
+        for repo, rev in upstream_revisions(ROOT).items():
+            print(f"{repo} {rev}")
+    elif sys.argv[1:] == ["--placeholder"]:
         print(PLACEHOLDER)
     elif len(sys.argv) == 1:
         print(inputs())

@@ -30,8 +30,7 @@ done
 ln -sfn /emsdk /work/emsdk
 git config --global --add safe.directory /project/vial-gui
 git config --global --add safe.directory /project/via-keymap-precompiled
-test "$(git -C vial-gui rev-parse HEAD)" = "$(cat tools/vial/revision.txt)"
-test -f via-keymap-precompiled/via_keyboard_stack.json
+python3 tools/web_build.py --check-upstreams
 source ./version.sh
 (
     cd sources
@@ -46,7 +45,6 @@ case "$1" in
     check)
         source ./emsdk/emsdk_env.sh
         echo "Vial Web revision: $VIAL_WEB_REVISION"
-        git -C via-keymap-precompiled rev-parse HEAD
         emcc --version | head -1
         embuilder build zlib bzip2 freetype libpng
         echo 'Vial Web toolchain OK'

@@ -38,7 +38,7 @@ REASONS = {
     State.TRIAL_NO_POWER: "Trial pending. Charge to at least 50% or connect power, then refresh to confirm. "
                           + TRIAL_REVERT,
     State.SMALL_MTU: "Reconnect or try another host. BLE DFU requires an ATT MTU of at least 165 bytes.",
-    State.NO_SERVICE: "The BLE update service did not start. Check the installed firmware before retrying.",
+    State.NO_SERVICE: "BLE update discovery is unavailable. Refresh and retry. If this persists, check the installed firmware.",
     State.NO_PEER: "Reconnect to a paired Bluetooth host with encryption enabled.",
     State.UNKNOWN_LOADER: "The installed MCUboot loader does not match this firmware.",
 }
@@ -815,7 +815,8 @@ class FirmwareUpgrade(MiniMiPanel):
             return
         stage = "idle"
         if state and state.typing == state.config and self.supports_channel(state.config):
-            stage = {State.RECEIVING: "upload_select", State.RECEIVED: "uploaded"}.get(state.state, "idle")
+            stage = {State.RECEIVING: "upload_select", State.RECEIVED: "uploaded",
+                     State.NO_SERVICE: "no_service"}.get(state.state, "idle")
         if stage != "idle" or self.prompt_stage != "idle":
             vialglue.dfu_prompt(stage, 0 if stage == "idle" else state.seconds)
         self.prompt_stage = stage
@@ -976,7 +977,11 @@ class FirmwareUpgrade(MiniMiPanel):
                 and state.window.hex() == window and not state.transferring):
             try:
                 self.discard_upload(state)
-            except (OSError, RuntimeError, ValueError) as error:
+            except ValueError:
+                # A different page or a previous chooser can already have
+                # advanced this window. Read once without repeating Discard.
+                self.refresh()
+            except (OSError, RuntimeError) as error:
                 self.disable(error)
             self.paint_status()
             return

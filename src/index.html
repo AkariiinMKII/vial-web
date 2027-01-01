@@ -709,7 +709,7 @@ body {
             const device = g_device;
             if (!device || !/^[0-9a-f]{16}$/.test(windowId)) return;
             MiniMiDfu.show(windowId, version, usb, dfuHidReport, event => {
-                if (device !== g_device || !["cancelled", "started", "completed"].includes(event)) return;
+                if (device !== g_device || !["cancelled", "completed"].includes(event)) return;
                 PThread.runningWorkers[0].postMessage({
                     cmd: "py", payload: `webmain.window.minimi_upgrade.upload_event("${windowId}", "${event}")`
                 });

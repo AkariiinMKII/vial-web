@@ -35,7 +35,7 @@ jobs:
           git clone https://github.com/vial-kb/vial-gui.git
           git -C vial-gui checkout --detach "$(cat tools/vial/revision.txt)"
           git clone https://github.com/vial-kb/via-keymap-precompiled.git
-          git -C via-keymap-precompiled checkout --detach 3bcf423c970300722a04113de1d20c901b177e42
+          git -C via-keymap-precompiled checkout --detach "$(cat tools/vial/via-revision.txt)"
       - name: Prepare Linux toolchain
         run: |
           ./docker-local.sh image

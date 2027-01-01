@@ -1,12 +1,15 @@
 # Build and package Vial Web
 
-Run commands from the repository root. Both build paths use the same pinned Vial GUI revision. Prepare the two source checkouts once.
+Run commands from the repository root. Local builds and GitHub Actions use the same Vial GUI and VIA database revisions. Prepare the two source checkouts once.
 
 ```sh
 git clone https://github.com/vial-kb/vial-gui.git
 git -C vial-gui checkout --detach "$(cat tools/vial/revision.txt)"
 git clone https://github.com/vial-kb/via-keymap-precompiled.git
+git -C via-keymap-precompiled checkout --detach "$(cat tools/vial/via-revision.txt)"
 ```
+
+Run `python3 tools/web_build.py --check-upstreams` to verify both checkouts and the VIA database file. To update the database, change `tools/vial/via-revision.txt` to the full commit ID and repeat the database checkout command.
 
 ## Docker
 
@@ -21,7 +24,7 @@ docker run --rm --platform linux/amd64 -v "$PWD:/work:ro" -v "$PWD/sources:/work
 ./docker-local.sh build
 ```
 
-`check` verifies the GUI revision and six dependency archives. `deps` rebuilds CPython, Qt and PyQt in the Docker volume. Run `./docker-local.sh build` again after editing the application.
+`check` verifies both upstream revisions, the database file and six dependency archives. `deps` rebuilds CPython, Qt and PyQt in the Docker volume. Run `./docker-local.sh build` again after editing the application.
 
 ## Native Linux
 
