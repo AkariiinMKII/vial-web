@@ -46,7 +46,78 @@ function tab(productId = 0x323e, {runWorker = false} = {}) {
     return page;
 }
 
+async function restorePicker() {
+    assert(html.includes('<h3 id="restore_file_title">File</h3>'));
+    const page = tab();
+    const report = "Vial restore report\nKeymap: Applied\nCheck Security → Lock\n# & %";
+    const link = {clicks: 0, click() { this.clicks++; }};
+    page.document.createElement = tag => { assert.equal(tag, "a"); return link; };
+    page.my_onmessage({data: {cmd: "save_restore_report", report}});
+    assert.equal(link.download, "vial-restore-report.txt");
+    assert.equal(link.clicks, 1);
+    assert.equal(link.href, "data:text/plain;charset=utf-8," + encodeURIComponent(report));
+    assert.equal(page.device.opens, 0);
+    const dialog = page.get("restore_file");
+    const sent = [];
+    page.PThread = {runningWorkers: [{postMessage: event => sent.push(event.payload)}]};
+    const fields = {};
+    const field = dialog.querySelector = name => fields[name] ??= {};
+    dialog.showModal = () => { dialog.open = true; };
+    dialog.close = () => { dialog.open = false; };
+    const label = field("label"), next = field(".primary"), input = field("input");
+    label.classList = {toggle() {}, remove() {}};
+    label.contains = target => target === input;
+    const send = (mode, sequence, state, token = 7) => page.my_onmessage({
+        data: {cmd: "load_layout", restore: {mode, sequence, token, state, message: state, button: "Next"}}
+    });
+    Object.defineProperty(input, "value", {set(value) {
+        if (value === "" && this.files) this.files.length = 0;
+    }});
+    const choose = async (...files) => { input.files = files; await input.onchange(); };
+    const file = new File(["{}"], "sample.vil");
+    send("open");
+    assert(dialog.open && next.disabled);
+    const drop = {target: next, dataTransfer: {files: [file]}, preventDefault() { this.prevented = true; }};
+    dialog.ondrop(drop);
+    assert(drop.prevented && !sent.length);
+    drop.target = input;
+    dialog.ondrop(drop);
+    await tick();
+    assert(sent.pop().includes('7, 1, "check", "7b7d"'));
+    send("result", 1, "ready", 8);
+    assert(next.disabled);
+    send("result", 1, "ready");
+    assert(!next.disabled && field(".file-name").textContent === "sample.vil");
+    await choose(new File([], "bad.bin"));
+    assert(next.disabled && !sent.length);
+    await choose(file, file);
+    assert(next.disabled && !sent.length);
+    let settle;
+    const slow = choose({name:"slow.vil", arrayBuffer: () => new Promise(done => { settle = done; })});
+    await choose(file);
+    settle(new Uint8Array([42]));
+    await slow;
+    assert.equal(sent.length, 1);
+    assert(sent.pop().includes('7, 5, "check", "7b7d"'));
+    send("result", 1, "ready");
+    assert(next.disabled);
+    send("result", 5, "error");
+    assert(next.disabled && !input.disabled && field("output").className === "error");
+    await choose(file);
+    send("result", 6, "partial");
+    next.onclick();
+    next.onclick();
+    assert(sent.pop().includes('7, 6, "next"') && sent.length === 1);
+    send("close");
+    assert(!dialog.open);
+    send("open");
+    dialog.oncancel({preventDefault() {}});
+    assert(!dialog.open && sent.pop().includes('7, 0, "cancel"'));
+    console.log("Backup picker, drop bounds, retries, stale validation and Cancel PASS");
+}
+
 async function test() {
+    await restorePicker();
     const first = tab(), second = tab(), other = tab(1);
     const session = first.connect();
     await tick();

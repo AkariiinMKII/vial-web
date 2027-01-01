@@ -10,7 +10,7 @@ from unittest.mock import Mock, patch
 
 from PyQt5.QtCore import QEvent, QTimer, Qt
 from PyQt5.QtGui import QColor
-from PyQt5.QtWidgets import QApplication, QComboBox, QDialog, QDialogButtonBox, QGroupBox, QLabel, QMainWindow, QMessageBox
+from PyQt5.QtWidgets import QApplication, QCheckBox, QComboBox, QDialog, QLabel, QMainWindow, QMessageBox
 from akt_fixture import UID, PROFILE, identity, definition
 from editor.keymap_editor import KeymapEditor
 from editor import minimi_backup as backup
@@ -23,12 +23,15 @@ from editor.minimi_protocol import (
 from keycodes.keycodes import recreate_keyboard_keycodes
 from main_window import MainWindow
 from protocol.keyboard_comm import Keyboard
-from unlocker import Unlocker
+from editor.minimi_firmware import ChecklistLabel, draw_check
 from vial_device import VialKeyboard
 
 
 QApplication.setAttribute(Qt.AA_DontUseNativeDialogs)
 app = QApplication([])
+# Qt may repaint another visible window when a dialog opens. Own each mock
+# main window until its dialogs have closed, as the actual application does.
+windows = []
 DEFAULTS = bytes((2, 1, 5, 0, 1, 5, 9, 9, 13, 15, 0, 0, 1, 1, 15, 1, 30))
 CUSTOM = bytes((4, 3, 8, 16, 7, 1, 8, 4, 142, 30, 1, 1, 0, 0, 188, 15, 251))
 LIGHTING = {128: [127], 129: [36], 130: [240], 131: [107, 178]}
@@ -38,6 +41,9 @@ class Board:
     def __init__(self):
         self.custom = CUSTOM
         self.preview = None
+        self.unlocked = True
+        self.pending = False
+        self.chord = (3, 3, 3, 6)
         self.combos = bytes([36, 25, 30, 133, 19, 4, 8, 10, 1, 6, 3])
         self.rgb = deepcopy(LIGHTING)
         self.host = bytes((128, 128, 0x2e))
@@ -72,6 +78,16 @@ class Board:
             reply[field] = self.preview if op == 0 and self.preview is not None else getattr(self, name)
             reply[REVISION] = self.revisions[read]
             reply[HOST] = self.host
+        elif message[:2] == bytes((254, 5)):
+            return bytes((self.unlocked, self.pending, *self.chord)).ljust(32, bytes([255]))
+        elif message[:2] == bytes((254, 6)):
+            self.pending = True
+        elif message[:2] == bytes((254, 7)):
+            self.pending = False
+            self.unlocked = True
+            return bytes([1]).ljust(32, bytes(1))
+        elif message[:2] == bytes((254, 8)):
+            self.unlocked = self.pending = False
         elif message[0] == 8:
             field = message[1]
             reply[2:2 + len(self.rgb[field])] = self.rgb[field]
@@ -110,13 +126,34 @@ def setup(profile=PROFILE):
     editor = SimpleNamespace(device=device, keyboard=kb, save_layout=kb.save_layout, refresh_layer_display=Mock())
     editor.restore_layout = lambda data: KeymapEditor.restore_layout(editor, data)
     window = QMainWindow()
+    windows.append(window)
     window.keymap_editor = editor
     window.autorefresh = SimpleNamespace(current_device=device)
     window.combobox_devices = QComboBox(window)
     window.combobox_devices.addItems(["Current", "Other"])
     window.lock_ui, window.unlock_ui, window.rebuild, window.minimi = Mock(), Mock(), Mock(), Mock()
-    window.on_layout_loaded = lambda raw: MainWindow.on_layout_loaded(window, raw)
+    def load(raw):
+        MainWindow.on_layout_loaded(window, raw)
+        dialog = getattr(window, "akt_restore", None)
+        if dialog:
+            if dialog.phase == "review":
+                dialog.primary.click()
+            assert dialog.phase == "select"
+            dialog.primary.click()
+            finish(dialog)
+            app.sendPostedEvents(None, QEvent.DeferredDelete)
+    window.on_layout_loaded = load
     return board, kb, window
+
+
+def finish(dialog):
+    for _ in range(10):
+        if dialog.phase == "report":
+            return
+        assert dialog.timer.isActive()
+        dialog.timer.stop()
+        dialog.advance()
+    raise AssertionError(dialog.phase)
 
 
 def encode(data):
@@ -129,9 +166,50 @@ def report(window):
     return dialogs[0]
 
 
+def check_unlock_indicator(dialog, expected):
+    # Record only the marks. Keeping the QPainter alive past grab() can crash Qt.
+    marks = []
+
+    def record(painter, circle, passed, dark):
+        marks.append(passed)
+        draw_check(painter, circle, passed, dark)
+
+    with patch("editor.minimi_firmware.draw_check", record):
+        dialog.steps.grab()
+    assert marks == [True, expected] + ([True] if dialog.steps.step == 4 else []), marks
+
+
 def rows(window):
-    return {label.text().split(" · ", 1)[0]: (label.passed, label.text().split(" · ", 1)[1])
-            for label in report(window).findChildren(backup.ChecklistLabel)}
+    dialog = report(window)
+    assert dialog.cancel.text() == "Close" and dialog.download.isVisible()
+    assert all(status.alignment() & Qt.AlignRight for status in dialog.details.values())
+    assert list(dialog.labels) == list(dialog.plan.results)
+    for name, value in dialog.plan.results.items():
+        if value[0] is False or value == backup.INCOMPLETE:
+            expected = False, "Failed"
+        elif value == backup.APPLIED:
+            expected = True, "Applied"
+        else:
+            expected = None, "Skipped"
+        assert (dialog.labels[name].passed, dialog.details[name].text()) == expected
+        assert not dialog.labels[name].pending and not dialog.labels[name].running
+        assert dialog.info_icons[name].isHidden() == (value == backup.APPLIED)
+        reason = dialog.info_icons[name].toolTip()
+        assert reason in dialog.report_text and bool(reason) == (value != backup.APPLIED)
+        assert f"{name}: {expected[1]}\n" in dialog.report_text
+    return dialog.plan.results
+
+
+def hover_reason(dialog, name, reason):
+    app.processEvents()
+    icon = dialog.info_icons[name]
+    assert icon.isEnabled() and icon.isVisible()
+    QApplication.sendEvent(icon, QEvent(QEvent.Enter))
+    tip = dialog.info_tip
+    assert tip.isVisible() and reason in tip.text() == icon.accessibleDescription()
+    assert dialog.rect().contains(tip.geometry())
+    QApplication.sendEvent(icon, QEvent(QEvent.Leave))
+    assert not tip.isVisible()
 
 
 def message(window):
@@ -173,14 +251,46 @@ def exercise():
     app.processEvents()
     tick.assert_called_once()
     assert report(window).isVisible() and len(board.calls) == 19
+    dialog = report(window)
+    text = dialog.report_text
+    hover_reason(dialog, "Macros", "already match")
+    assert "Macros: Skipped" in text and "Unchanged" not in text
+    assert "Keymap: Applied" in text and "KC_A" not in text and "0x" not in text
+    assert "Tap Dance: Skipped\n  This backup has no data" in text
+    with TemporaryDirectory() as tmp, patch("editor.minimi_restore.QFileDialog.getSaveFileName") as picker:
+        target = Path(tmp) / "report.txt"
+        picker.return_value = ("", "")
+        dialog.download.click()
+        assert not target.exists()
+        with patch.object(QMessageBox, "warning") as save_warning:
+            original = Path(tmp) / "original.vil"
+            original.write_bytes(raw)
+            picker.return_value = (str(original), "")
+            dialog.download.click()
+            assert original.read_bytes() == raw and save_warning.called
+            save_warning.reset_mock()
+            picker.return_value = (str(Path(tmp) / "missing" / "report.txt"), "")
+            dialog.download.click()
+            assert save_warning.called
+        picker.return_value = (str(target), "")
+        dialog.download.click()
+        assert target.read_bytes() == text.encode("utf-8")
+    with patch.object(sys, "platform", "emscripten"), patch.dict(sys.modules, vialglue=Mock()) as modules:
+        dialog.download.click()
+        modules["vialglue"].save_restore_report.assert_called_once_with(text)
+        modules["vialglue"].save_layout.assert_not_called()
+    assert dialog.isVisible() and len(board.calls) == 19
+    window.unlock_ui.assert_called_once()
     assert raw == backup.save_layout(window.keymap_editor)
     board.writes.clear()
     board.calls.clear()
     window.on_layout_loaded(raw)
     assert board.writes == ["custom"]  # Save the requested snapshot, no RGB rewrite.
-    assert report(window).findChild(QGroupBox).title() == "All settings are up to date"
+    assert report(window).heading.text() == "Results"
+    assert "All settings are up to date" in report(window).hint.text()
+    assert report(window).details["Tap Dance"].text() == "Skipped"
     assert rows(window)["Custom"] == backup.UNCHANGED
-    report(window).findChild(QDialogButtonBox).button(QDialogButtonBox.Ok).click()
+    report(window).cancel.click()
     app.sendPostedEvents(None, QEvent.DeferredDelete)
     assert not window.findChildren(QDialog) and len(board.calls) == 8
     assert not warning.called
@@ -201,34 +311,43 @@ def exercise():
     dynamic["tap_dance"] *= 2
     w.on_layout_loaded(encode(dynamic))
     assert rows(w)["Tap Dance"] == backup.INCOMPLETE and rows(w)["Combos"] == backup.UNCHANGED
+    assert "backup has 2 entries" in report(w).report_text
+    hover_reason(report(w), "Tap Dance", "Only part")
+    assert "Tap Dance: Failed" in report(w).report_text
     dynamic["combo"][0][1] = "KC_D"
     def fail_combo(dev, cmd, **kw):
         if cmd[0] == 254:
-            raise OSError("timeout")
+            raise OSError("timeout: PRIVATE_DRIVER_DATA")
         return b.send(dev, cmd, **kw)
 
     k.usb_send = fail_combo
     w.on_layout_loaded(encode(dynamic))
     assert rows(w)["Combos"][0] is False and "timeout" in message(w)
+    assert "Stopped at Combos" in report(w).report_text and "timed out" in report(w).report_text
+    assert "PRIVATE_DRIVER_DATA" not in report(w).report_text
+    hover_reason(report(w), "Combos", "not confirmed")
+    assert "Combos: Failed" in report(w).report_text
     assert rows(w)["Custom"] == backup.PENDING and not k.restoring_akt_layout
     b, k, w = setup()
     w.rebuild.side_effect = OSError("offline")
     w.on_layout_loaded(raw)
     assert rows(w)["Refresh"][0] is False and "offline" in message(w)
+    assert "Reconnect to check" in report(w).report_text
     w.on_layout_loaded(b"{}")
     assert not any(dialog.isVisible() for dialog in w.findChildren(QDialog))
     warning.reset_mock()
 
     # Neither an unverified keyboard nor a file can enable AKT requests.
-    for profile in (None, PROFILE._replace(uid=1), PROFILE._replace(flags=SWAP), PROFILE):
+    for profile in (None, PROFILE._replace(uid=1), PROFILE):
         b, k, w = setup(profile)
         k.sideload = profile is PROFILE
         assert backup.save_layout(w.keymap_editor) == k.save_layout() == native
         w.on_layout_loaded(raw)
         assert not b.calls and w.rebuild.called and not w.findChildren(QDialog)
-    b, k, w = setup()
-    w.on_layout_loaded(native)
-    assert not b.calls and w.rebuild.called and not w.findChildren(QDialog)
+    for profile in (PROFILE._replace(flags=SWAP), PROFILE):
+        b, k, w = setup(profile)
+        w.on_layout_loaded(native)
+        assert not b.calls and w.rebuild.called and rows(w)["Custom"] == backup.ABSENT
     for field, value in (("model", "S46r"), ("version", 2), ("uid", 33)):
         foreign = deepcopy(data)
         (foreign if field == "uid" else foreign["akatech"])[field] = value
@@ -240,8 +359,7 @@ def exercise():
         w.keymap_editor.widget = Mock()
         w.keymap_editor.refresh_layer_display.reset_mock()
         w.on_layout_loaded(encode(foreign))
-        w.keymap_editor.refresh_layer_display.assert_called_once()
-        assert not w.findChildren(QDialog)
+        assert rows(w)["Custom"] == backup.ABSENT
         assert not b.calls  # Opting into the standard layout cannot write AKT fields.
     for field, value in (("version", True), ("version", 0), ("model", None), ("protocol", "other")):
         invalid = deepcopy(data)
@@ -276,6 +394,7 @@ def exercise():
     assert not any(command[1] >= 128 for command in b.calls)
     assert rows(w)["Lighting"] == backup.UNSUPPORTED
     assert rows(w)["Mod Combos"] == rows(w)["Custom"] == backup.INCOMPLETE
+    assert "battery shortcut" in report(w).report_text and "Unavailable settings" in report(w).report_text
     w.combobox_devices.setCurrentIndex(1)
     assert not any(dialog.isVisible() for dialog in w.findChildren(QDialog))
     reduced = json.loads(backup.save_layout(w.keymap_editor))["akatech"]
@@ -291,7 +410,8 @@ def exercise():
     b.combos = PROFILE.defaults
     w.on_layout_loaded(raw)
     assert "combos" not in b.writes and b.combos == PROFILE.defaults
-    assert rows(w)["Mod Combos"][0] == backup.PARTIAL and "physical keys" in message(w)
+    assert rows(w)["Mod Combos"][0] == backup.PARTIAL and "physical keys" in report(w).report_text
+    assert "physical keys" not in message(w)
 
     # Malformed supported data cannot reach even the native keymap writer.
     for section, key, value in (("custom", "left_lock", 3), ("custom", "idle_code", 124),
@@ -343,21 +463,18 @@ def exercise():
     assert not information.called and "Reconnect Vial on Bluetooth CH2" in message(w)
     assert b.calls[-1][5] == OPCODE["Save"]
 
-    # Native unlock cancellation stops the entire AKT import, even when
-    # some native keys have already been restored.
+    # Cancellation must happen before even the first ordinary key write.
     b, k, w = setup()
     k.macro = b"x\0"
-    warning.reset_mock()
-    k.get_unlock_status = lambda: 0
-    with patch("editor.akt_unlock.unlock_dialog", return_value=Unlocker), \
-            patch.object(Unlocker, "global_main_window", w, create=True), \
-            patch.object(Unlocker, "global_layout_editor", None, create=True), \
-            patch.object(Unlocker, "__new__", return_value=Mock()) as create:
-        create.return_value.show.side_effect = lambda: Unlocker.on_dialog_finished(0)
-        w.on_layout_loaded(raw)
-    assert not warning.called and "cancelled" in message(w) and not b.writes
-    assert rows(w)["Macros"][0] is False and rows(w)["Custom"] == backup.PENDING
-    assert not k.restoring_akt_layout
+    k.layout[0, 0, 0] = "KC_B"
+    b.unlocked = False
+    MainWindow.on_layout_loaded(w, raw)
+    dialog = w.akt_restore
+    assert dialog.phase == "review" and not b.writes
+    dialog.primary.click()
+    assert dialog.phase == "unlock" and b.pending
+    dialog.cancel.click()
+    assert not b.writes and not b.pending and not b.unlocked and w.akt_restore is None
 
     # The desktop must not truncate an existing backup when a read fails.
     b, k, w = setup()
@@ -368,6 +485,27 @@ def exercise():
         MainWindow.on_layout_save(w)
         assert target.read_bytes() == raw
         MainWindow.on_layout_load(w)
+        dialog = w.akt_restore
+        assert dialog.phase == "file" and not dialog.primary.isEnabled()
+        assert dialog.steps.step == 1 and dialog.heading.text() == "File"
+        with patch("editor.minimi_restore.QFileDialog.getOpenFileName", return_value=(str(target), "")):
+            dialog.drop.choose.click()
+        assert dialog.feedback.text() == "Ready to restore." and not b.writes
+        dialog.primary.click()
+        assert dialog.phase == "select" and not b.writes
+        assert not dialog.plan.protected
+        check_unlock_indicator(dialog, None)
+        assert not dialog.choices["Tap Dance"].isEnabled() and dialog.details["Tap Dance"].text() == "Skipped"
+        assert not dialog.download.isVisible()
+        hover_reason(dialog, "Tap Dance", "no data")
+        dialog.primary.click()
+        assert not dialog.download.isVisible()
+        assert dialog.details["Tap Dance"].text() == "Skipped"
+        assert not dialog.labels["Tap Dance"].pending and dialog.info_icons["Tap Dance"].toolTip()
+        check_unlock_indicator(dialog, None)
+        finish(dialog)
+        check_unlock_indicator(dialog, None)
+        assert dialog.details["Tap Dance"].text() == "Skipped"
         w.rebuild.assert_called_once()
         k.usb_send = Mock(side_effect=OSError("unplugged"))
         MainWindow.on_layout_save(w)
@@ -403,28 +541,26 @@ def feature_changes():
             form[15] &= ~akt.ANDROID_ONLY
             b.custom = bytes(form)
         variants.append((profile, backup.save_layout(w.keymap_editor)))
-    with patch.object(backup, "show_report") as shown:
-        for target, _ in variants:
-            b, k, w = setup(target)
-            for source, raw in variants:
-                b.custom, b.combos = DEFAULTS, target.defaults
-                b.calls.clear()
-                b.rgb = {128: [0], 129: [0], 130: [1], 131: [0, 0]}
-                shown.reset_mock()
-                w.on_layout_loaded(raw)
-                shown.assert_called_once()
-                _, _, results, reconnect, error = shown.call_args.args
-                assert not error and not reconnect
-                common = target.flags & source.flags
-                expected = bytearray(akt.merge_options(DEFAULTS, CUSTOM, akt.custom_mask(common)))
-                if source.flags & akt.OS_DETECTION and not target.flags & akt.OS_DETECTION:
-                    expected[15] &= ~akt.DISCONNECT_ENABLED  # No Android-only → all hosts.
-                assert b.custom == expected, (source.flags, target.flags)
-                assert (b.rgb == LIGHTING) == bool(common & akt.RGB)
-                assert all(cmd.startswith(AKT_HEADER) for cmd in b.calls) == (not (common & akt.RGB))
-                if not common & akt.BATTERY:
-                    assert b.combos[2] == target.defaults[2]
-                assert not any(result == backup.PENDING for result in results.values())
+    for target, _ in variants:
+        b, k, w = setup(target)
+        for source, raw in variants:
+            b.custom, b.combos = DEFAULTS, target.defaults
+            b.calls.clear()
+            b.rgb = {128: [0], 129: [0], 130: [1], 131: [0, 0]}
+            w.on_layout_loaded(raw)
+            results = rows(w)
+            assert all(state is not False for state, _ in results.values())
+            assert not w.minimi.end_connection.called
+            common = target.flags & source.flags
+            expected = bytearray(akt.merge_options(DEFAULTS, CUSTOM, akt.custom_mask(common)))
+            if source.flags & akt.OS_DETECTION and not target.flags & akt.OS_DETECTION:
+                expected[15] &= ~akt.DISCONNECT_ENABLED  # No Android-only → all hosts.
+            assert b.custom == expected, (source.flags, target.flags)
+            assert (b.rgb == LIGHTING) == bool(common & akt.RGB)
+            assert all(cmd.startswith(AKT_HEADER) for cmd in b.calls) == (not (common & akt.RGB))
+            if not common & akt.BATTERY:
+                assert b.combos[2] == target.defaults[2]
+            assert not any(result == backup.PENDING for result in results.values())
     print("1,024 AKT v1 feature transitions, partial backups and shared flags PASS")
 
 
@@ -488,7 +624,7 @@ def conflicts():
     assert not b.writes and "battery shortcut conflict" in question.call_args.args[2]
     question.return_value = QMessageBox.Yes
     w.on_layout_loaded(raw)
-    assert "battery shortcut conflict" in message(w) and b.combos == PROFILE.defaults and b.custom == CUSTOM
+    assert "battery shortcut conflict" in report(w).report_text and b.combos == PROFILE.defaults and b.custom == CUSTOM
 
     # Removing TD_USB_BLE moves TD_BT_CLR to its old slot. Never silently
     # assign a destructive action to the old transport key.
@@ -584,6 +720,366 @@ def user_key_metadata():
     print("AKT missing, truncated, ambiguous and malformed User key tables PASS")
 
 
+def file_picker():
+    from editor.minimi_restore import file_event, MAX_BACKUP
+    from PyQt5.QtCore import QMimeData, QUrl
+
+    b, k, w = setup()
+    data = json.loads(backup.save_layout(w.keymap_editor))
+    data["layout"][0][0][0] = "QK_BOOT"
+    b.unlocked = False
+    raw = encode(data)
+    MainWindow.on_layout_load(w)
+    d = w.akt_restore
+    assert d.phase == "file" and d.steps.step == 1 and d.cancel.text() == "Cancel"
+    assert not d.primary.isEnabled()
+    with TemporaryDirectory() as tmp:
+        path = Path(tmp) / "backup.vil"
+        path.write_bytes(raw)
+        mime = QMimeData()
+        mime.setUrls([QUrl.fromLocalFile(str(path))])
+        event = Mock()
+        event.mimeData.return_value = mime
+        d.drop.dropEvent(event)
+        event.acceptProposedAction.assert_called_once()
+        assert d.primary.isEnabled() and d.drop.filename.text() == path.name
+        d.drop.load(str(path) + ".bin")
+        assert not d.primary.isEnabled() and d.plan is None
+
+    for bad in (b"", b"{", b"[]", b"x" * (MAX_BACKUP + 1), encode(dict(data, layout=[[]])),
+                encode(dict(data, layout=[[["NOT_A_VALID_KEY"]]])),
+                encode(dict(data, encoder_layout=[[["KC_A", "KC_B"]]])),
+                encode(dict(data, encoder_layout=[[["KC_A"]]])), encode(dict(data, macro=[[["bad"]]])),
+                encode(dict(data, layout_options=True)), encode(dict(data, combo=[["KC_A"]]))):
+        d.validate_file(bad)
+        assert d.feedback.text() and d.plan is None and not d.primary.isEnabled()
+    for field, value in (("model", "Another"), ("version", 2)):
+        foreign = deepcopy(data)
+        foreign["akatech"][field] = value
+        d.validate_file(encode(foreign))
+        assert d.primary.text() == "Use standard layout only"
+        assert "akatech" not in d.plan.data and "skipped" in d.feedback.text()
+    d.validate_file(encode(dict(data, settings={"1": 1})))
+    assert "QMK Settings" in d.feedback.text() and "settings" not in d.plan.data
+    assert d.plan.results["QMK Settings"] == backup.UNSUPPORTED
+    d.validate_file(encode(dict(data, layout_options=-1)))
+    assert d.plan.data["layout_options"] == k.layout_options
+    d.validate_file(encode({key: value for key, value in data.items() if key != "akatech"}))
+    assert d.feedback.text() == "Ready to restore. No AKT settings included."
+    d.validate_file(raw)
+    assert d.primary.text() == "Next"
+    d.primary.click()
+    assert d.phase == "review" and d.steps.step == 2 and not b.pending and not b.writes
+    d.cancel.click()
+    assert w.akt_restore is None and not b.unlocked
+    w.unlock_ui.assert_called_once()
+
+    with patch.object(sys, "platform", "emscripten"), patch.dict(sys.modules, vialglue=Mock()) as modules:
+        bridge = modules["vialglue"].load_layout
+        def latest():
+            return json.loads(bridge.call_args.args[0])
+        MainWindow.on_layout_load(w)
+        token = latest()["token"]
+        assert latest()["mode"] == "open" and not w.akt_restore.isVisible()
+        file_event(w, token, 1, "check", raw.hex())
+        assert latest()["state"] == "ready" and latest()["button"] == "Next"
+        assert latest()["message"] == "Ready to restore."
+        file_event(w, token, 2, "check", "ff")
+        file_event(w, token, 1, "check", raw.hex())
+        file_event(w, token, 1, "next")
+        assert latest()["state"] == "error" and w.akt_restore.phase == "file"
+        file_event(w, token, 2, "cancel")
+        assert w.akt_restore is None and latest()["mode"] == "close"
+        MainWindow.on_layout_load(w)
+        session = latest()["token"]
+        assert session != token
+        file_event(w, token, 3, "cancel")
+        file_event(w, session, 1, "check", raw.hex())
+        file_event(w, session, 1, "next")
+        assert latest()["mode"] == "close" and w.akt_restore.phase == "review"
+        assert not b.writes and not b.unlocked and not b.pending
+        w.akt_restore.skip.click()
+        assert w.akt_restore.phase == "select" and not w.akt_restore.choices["Keymap"].isEnabled()
+        w.akt_restore.cancel.click()
+        assert w.akt_restore is None and not b.writes
+        # Native Vial still requests the unmodified system picker.
+        b, k, w = setup(None)
+        MainWindow.on_layout_load(w)
+        bridge.assert_called_with()
+        assert not b.calls and not getattr(w, "akt_restore", None)
+    print("AKT desktop and browser picker, validation, stale events, cancellation and native bypass PASS")
+
+
+def restore_flow():
+    def protected(profile=PROFILE):
+        b, k, w = setup(profile)
+        data = json.loads(backup.save_layout(w.keymap_editor))
+        b.unlocked = False
+        b.custom, b.combos = DEFAULTS, profile.defaults
+        b.rgb[128] = [0]
+        k.macro = b"x\0"
+        k.tap_dance_count = k.combo_count = 1
+        k.tap_dance_entries = [("KC_A",) * 4 + (300,)]
+        k.combo_entries = [("KC_A",) * 5]
+        data["layout"][0][0][0] = "QK_BOOT"
+        data["tap_dance"] = [["QK_BOOT", "KC_A", "KC_A", "KC_A", 300]]
+        data["combo"] = [["KC_A", "KC_B", "KC_NO", "KC_NO", "QK_BOOT"]]
+        return b, k, w, data
+
+    def open_dialog(w, data):
+        MainWindow.on_layout_loaded(w, encode(data))
+        return w.akt_restore
+
+    def authorize(dialog):
+        assert dialog.phase == "review"
+        assert dialog.steps.step == 2 and dialog.heading.text() == "Unlock"
+        dialog.primary.click()
+        assert dialog.phase == "unlock"
+        assert dialog.steps.step == 2 and dialog.heading.text() == "Unlock"
+        dialog.timer.stop()
+        dialog.advance()
+        assert dialog.phase == "select" and not dialog.timer.isActive()
+        assert dialog.steps.step == 3 and dialog.heading.text() == "Restore"
+        assert all(not dialog.details[name].text() for name in dialog.plan.protected)
+        check_unlock_indicator(dialog, True)
+
+    sections = ["Keymap", "Macros", "Tap Dance", "Combos", "Mod Combos", "Lighting", "Custom"]
+    for index, name in enumerate(sections):
+        b, k, w, data = protected()
+        dialog = open_dialog(w, data)
+        assert list(dialog.details) == sections[:4] and not dialog.findChildren(QCheckBox)
+        assert dialog.primary.text() == "Unlock" and dialog.skip.text() == "Skip"
+        authorize(dialog)
+        assert not b.writes and b.unlocked
+        assert dialog.primary.text() == "Start" and dialog.cancel.text() == "Cancel"
+        assert dialog.primary.isVisible() and dialog.cancel.isVisible()
+        assert dialog.select_all.isEnabled() and dialog.select_none.isEnabled()
+        assert dialog.checked() == set(sections)
+        dialog.select_none.click()
+        assert dialog.select_all.isEnabled() and dialog.select_none.isEnabled()
+        dialog.select_none.click()
+        assert not dialog.primary.isEnabled() and not dialog.checked()
+        assert dialog.primary.isVisible() and dialog.cancel.text() == "Cancel"
+        dialog.select_all.click()
+        assert dialog.primary.isVisible() and dialog.primary.isEnabled()
+        assert dialog.checked() == set(sections) and dialog.select_all.isEnabled()
+        dialog.select_none.click()
+        dialog.choices[name].click()
+        assert dialog.primary.isVisible()
+        dialog.primary.click()
+        assert dialog.phase == "running" and dialog.labels[name].running
+        assert dialog.cancel.text() == "Cancel"
+        assert dialog.steps.step == 3 and dialog.heading.text() == "Restore"
+        assert not b.writes and dialog.progress.maximum() == 1
+        finish(dialog)
+        assert list(rows(w)) == sections and rows(w)[name] == backup.APPLIED
+        assert all(rows(w)[other] == backup.DESELECTED for other in sections if other != name)
+        assert dialog.report_text.count("Not selected for restore.") == 6
+        assert b.writes == (["keymap"], ["macro"], ["dynamic"], ["dynamic"], ["combos"],
+                            [128, "flash"], ["custom"])[index], (name, b.writes)
+        assert not b.unlocked and not b.pending and not k.restoring_akt_layout
+        assert w.akt_restore is None and not dialog.isModal()
+        dialog.cancel.click()
+
+    b, k, w, data = protected()
+    dialog = open_dialog(w, data)
+    dialog.skip.click()
+    assert dialog.phase == "select" and not b.pending and not b.unlocked
+    check_unlock_indicator(dialog, None)
+    dialog.select_none.click()
+    assert dialog.select_all.isEnabled() and dialog.select_none.isEnabled() and not dialog.checked()
+    assert dialog.primary.isVisible() and not dialog.primary.isEnabled() and dialog.cancel.isVisible()
+    dialog.select_all.click()
+    assert dialog.checked() == set(sections[4:]) and dialog.select_all.isEnabled()
+    for name in sections[:4]:
+        assert not dialog.choices[name].isEnabled() and dialog.details[name].text() == "Skipped"
+        assert not dialog.details[name].isEnabled()
+        hover_reason(dialog, name, "Unlock")
+    dialog.primary.click()
+    check_unlock_indicator(dialog, None)
+    finish(dialog)
+    check_unlock_indicator(dialog, None)
+    assert b.writes == ["combos", 128, "flash", "custom"]
+    assert not any(cmd[:2] in (bytes((254, 6)), bytes((254, 8))) for cmd in b.calls)
+    assert all(rows(w)[label] == backup.SKIPPED for label in sections[:4])
+    assert dialog.report_text.count("Unlock the keyboard") == 4
+
+    # All available sections require unlock. Skipping leaves nothing selectable.
+    b, k, w, data = protected()
+    del data["akatech"]
+    dialog = open_dialog(w, data)
+    dialog.skip.click()
+    assert not any(box.isEnabled() for box in dialog.choices.values())
+    assert not dialog.select_all.isEnabled() and not dialog.select_none.isEnabled()
+    assert dialog.primary.isHidden() and not dialog.primary.isEnabled()
+    assert dialog.cancel.text() == "Close" and dialog.cancel.isVisible() and dialog.cancel.isEnabled()
+    dialog.cancel.click()
+    assert w.akt_restore is None and not b.writes and not b.unlocked
+
+    # Unlock can restore a hidden Start or enable a visible Start after Select none.
+    for protected_only in (True, False):
+        b, k, w, data = protected()
+        if protected_only:
+            del data["akatech"]
+        dialog = open_dialog(w, data)
+        dialog.skip.click()
+        if not protected_only:
+            dialog.select_none.click()
+        assert dialog.primary.isHidden() == protected_only
+        assert not dialog.primary.isEnabled() and not dialog.checked()
+        assert dialog.cancel.text() == ("Close" if protected_only else "Cancel")
+        assert dialog.unlock_items.isVisible() and dialog.unlock_items.isEnabled()
+        dialog.unlock_items.click()
+        assert dialog.phase == "unlock" and b.pending and dialog.primary.isHidden()
+        assert dialog.cancel.text() == "Cancel" and dialog.cancel.isVisible() and dialog.cancel.isEnabled()
+        dialog.timer.stop()
+        dialog.advance()
+        assert dialog.phase == "select" and b.unlocked and not b.writes
+        assert dialog.cancel.text() == "Cancel" and dialog.cancel.isVisible() and dialog.cancel.isEnabled()
+        assert dialog.checked() == set(sections[:4])
+        assert dialog.select_all.isEnabled() and dialog.select_none.isEnabled()
+        assert dialog.primary.text() == "Start" and dialog.primary.isVisible() and dialog.primary.isEnabled()
+        dialog.primary.click()
+        assert dialog.phase == "running" and dialog.progress.maximum() == 4
+        assert dialog.cancel.text() == "Cancel"
+        finish(dialog)
+        assert all(rows(w)[name] == backup.APPLIED for name in sections[:4])
+        assert b.writes == ["keymap", "macro", "dynamic", "dynamic"] and not b.unlocked
+        dialog.cancel.click()
+
+    # Revisit the same unlock step without resetting the user's other choices.
+    b, k, w, data = protected()
+    dialog = open_dialog(w, data)
+    dialog.skip.click()
+    assert dialog.unlock_items.isVisible()
+    dialog.select_none.click()
+    dialog.choices["Lighting"].click()
+    dialog.unlock_items.click()
+    assert dialog.phase == "unlock" and dialog.heading.text() == "Unlock" and b.pending
+    dialog.timer.stop()
+    dialog.advance()
+    assert dialog.phase == "select" and not dialog.unlock_items.isVisible()
+    check_unlock_indicator(dialog, True)
+    assert not dialog.info_icons and not dialog.info_tip.isVisible()
+    assert dialog.checked() == set(sections[:4] + ["Lighting"])
+    assert dialog.primary.isVisible() and dialog.primary.isEnabled()
+    assert dialog.cancel.text() == "Cancel"
+    assert not b.writes and b.unlocked
+    dialog.cancel.click()
+    assert not b.writes and not b.unlocked
+
+    b, k, w, data = protected()
+    dialog = open_dialog(w, data)
+    authorize(dialog)
+    dialog.choices["Macros"].click()
+    assert dialog.choices["Macros"].isEnabled()
+    dialog.primary.click()
+    order = []
+    while dialog.phase == "running":
+        order.append(dialog.plan.active)
+        dialog.timer.stop()
+        dialog.advance()
+    assert order == [name for name in sections if name != "Macros"]
+    assert "macro" not in b.writes and rows(w)["Macros"] == backup.DESELECTED
+    assert not b.unlocked and not b.pending
+
+    # Stop on a section boundary. Do not undo a completed write or start the next one.
+    b, k, w, data = protected()
+    dialog = open_dialog(w, data)
+    authorize(dialog)
+    dialog.primary.click()
+    dialog.timer.stop()
+    dialog.advance()
+    assert b.writes == ["keymap"] and dialog.labels["Macros"].running
+    assert dialog.details["Macros"].text() == "Restoring" and dialog.details["Custom"].text() == "Pending"
+    assert dialog.labels["Custom"].pending and not dialog.labels["Macros"].pending
+    assert not dialog.labels["Keymap"].pending and not dialog.labels["Keymap"].running
+    assert dialog.info_icons["Custom"].isHidden() and dialog.info_icons["Macros"].isHidden()
+    dialog.cancel.click()
+    finish(dialog)
+    assert dialog.heading.text() == "Results" and "Restore cancelled" in dialog.hint.text()
+    assert b.writes == ["keymap"] and not b.unlocked
+    assert rows(w)["Keymap"] == backup.APPLIED and rows(w)["Macros"] == backup.PENDING
+    assert "Macros: Skipped\n  Not attempted" in dialog.report_text
+
+    # Cancel before Start, relock during the wait, and an interrupted write.
+    for mode in ("close", "lost", "error", "switched", "pre_unlocked", "release"):
+        b, k, w, data = protected()
+        if mode == "release":
+            b.custom = CUSTOM
+            data["akatech"]["custom"]["independent_vial"] = 0
+        if mode == "pre_unlocked":
+            b.unlocked = True
+        dialog = open_dialog(w, data)
+        if not b.unlocked:
+            authorize(dialog)
+        assert dialog.phase == "select" and not b.writes
+        check_unlock_indicator(dialog, True)
+        if mode == "close":
+            dialog.cancel.click()
+            assert not b.writes and not b.unlocked
+        elif mode == "switched":
+            count = len(b.calls)
+            w.autorefresh.current_device = None
+            dialog.primary.click()
+            assert not b.writes and len(b.calls) == count and "Vial lock" in rows(w)
+            assert "Security → Lock" in dialog.report_text and "Security → Lock" in dialog.hint.text()
+        else:
+            if mode == "lost":
+                b.unlocked = False
+            if mode == "error":
+                b.lost = OPCODE["ApplyCombos"]
+            dialog.primary.click()
+            finish(dialog)
+            if mode == "lost":
+                assert not b.writes and "locked again" in message(w)
+            if mode == "error":
+                assert rows(w)["Mod Combos"][0] is False and rows(w)["Custom"] == backup.PENDING
+            if mode == "release":
+                assert b.calls[-1][5] == OPCODE["Save"] and not w.rebuild.called
+                assert "Reconnect Vial" in message(w)
+            assert b.unlocked == (mode == "pre_unlocked")
+        assert w.akt_restore is None
+        w.unlock_ui.assert_called_once()
+
+    # Relocking before the configuration link is released can fail before Save.
+    b, k, w, data = protected()
+    b.custom = CUSTOM
+    data["akatech"]["custom"]["independent_vial"] = 0
+    dialog = open_dialog(w, data)
+    authorize(dialog)
+    with patch("editor.minimi_restore.lock_and_verify", return_value=False) as lock:
+        dialog.primary.click()
+        finish(dialog)
+        lock.assert_called_once()
+    assert "custom" not in b.writes and rows(w)["Custom"] == backup.PENDING
+    assert "Stopped at Vial lock" in dialog.report_text and "Security → Lock" in dialog.hint.text()
+
+    # A section with fewer slots is still selectable. Its warning is available before Start.
+    b, k, w, data = protected()
+    data["tap_dance"] *= 2
+    dialog = open_dialog(w, data)
+    authorize(dialog)
+    assert dialog.choices["Tap Dance"].isChecked() and not dialog.details["Tap Dance"].text()
+    hover_reason(dialog, "Tap Dance", "Only 1 slot")
+    dialog.cancel.click()
+    assert not b.writes and not b.unlocked
+
+    # Existing Bootloader bindings are not protected changes.
+    b, k, w, data = protected()
+    k.layout[0, 0, 0] = "QK_BOOT"
+    k.tap_dance_entries = [tuple(data["tap_dance"][0])]
+    k.combo_entries = [tuple(data["combo"][0])]
+    k.macro = b"\0"
+    dialog = open_dialog(w, data)
+    assert dialog.phase == "select" and not b.writes
+    dialog.primary.click()
+    finish(dialog)
+    assert b.writes == ["combos", 128, "flash", "custom"]
+    assert not b.pending and not b.unlocked
+    print("AKT staged restore, seven isolated choices, Skip, cancellation and verified relock PASS")
+
+
 def lighting():
     b, k, _ = setup()
     device = VialKeyboard({"vendor_id": 1, "product_id": 2})
@@ -650,11 +1146,13 @@ def lighting():
 if __name__ == "__main__":
     with patch.object(QMessageBox, "warning") as warning, patch.object(QMessageBox, "information") as information, \
             patch.object(QMessageBox, "question") as question:
-        exercise()
-        question.return_value = QMessageBox.Yes
-        feature_changes()
-        preview_settings()
-        conflicts()
-        user_key_metadata()
+        for scenario in (exercise, feature_changes, preview_settings, file_picker, restore_flow, conflicts, user_key_metadata):
+            question.return_value = QMessageBox.Yes
+            scenario()
+            for window in windows:
+                window.close()
+                window.deleteLater()
+            app.sendPostedEvents(None, QEvent.DeferredDelete)
+            windows.clear()
     print("AKT .vil layouts, version/model gates, native isolation and interrupted restores PASS")
     lighting()

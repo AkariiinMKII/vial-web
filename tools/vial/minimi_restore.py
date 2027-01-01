@@ -1,0 +1,679 @@
+# SPDX-License-Identifier: GPL-2.0-or-later
+"""A single File → Load dialog for verified AKT keyboards."""
+from itertools import count
+import json
+import os
+import sys
+
+from PyQt5.QtCore import Qt, QTimer
+from PyQt5.QtWidgets import (
+    QCheckBox, QDialog, QFileDialog, QHBoxLayout, QLabel, QProgressBar, QPushButton, QVBoxLayout, QWidget,
+)
+from editor.akt_unlock import challenge_reference
+from editor.minimi_backup import (
+    APPLIED, DESELECTED, ERRORS, INCOMPLETE, PARTIAL, PENDING, SKIPPED,
+    UNSUPPORTED, prepare_layout,
+)
+from editor.minimi_firmware import ChecklistLabel, ChecklistTip, UpgradeSteps
+from editor.minimi_panel import note
+from editor.minimi_protocol import (
+    UNLOCK_BLOCKED, UNLOCK_HOLDING, lock_and_verify, unlock_flags, valid_unlock_poll,
+)
+
+
+def display_result(plan, name, finished):
+    """Return the checklist state, short label and the reason shared with the report."""
+    result = plan.results[name]
+    if result == PENDING:
+        if finished:
+            return None, "Skipped", "Not attempted before the restore stopped."
+        return None, "Pending", ""
+    if result == APPLIED:
+        return True, "Applied", ""
+    if result == INCOMPLETE:
+        return False, "Failed", "Only part of this item could be restored. " + plan.explanation(name, result)
+    if result[0] is False:
+        return False, "Failed", result[1]
+    return None, "Skipped", plan.explanation(name, result)
+
+
+def failure_note(error):
+    # Driver exceptions may include paths or data. Only export known explanations.
+    message = str(error).lower()
+    for phrase, note in (
+        ("timeout", "The keyboard response timed out."),
+        ("timed out", "The keyboard response timed out."),
+        ("no reply", "No reply from the keyboard."),
+        ("lost reply", "The keyboard reply was lost."),
+        ("flash write", "Writing to flash failed. Settings were not saved."),
+        ("changed elsewhere", "Settings changed elsewhere. Read them again before retrying."),
+        ("locked again", "The keyboard locked again. Reopen the backup to unlock it."),
+        ("keyboard changed", "The selected keyboard changed."),
+        ("lighting", "The lighting update could not be verified."),
+        ("keyboard rejected", "The keyboard rejected the request."),
+        ("did not confirm", "The keyboard did not confirm the new settings."),
+        ("unlock", "Could not complete the unlock. Release the keys before retrying."),
+    ):
+        if phrase in message:
+            return note
+    return "Check the active connection and read the keyboard again."
+
+
+def action(text, callback):
+    button = QPushButton(text)
+    button.setAutoDefault(False)
+    button.clicked.connect(callback)
+    button.setMinimumHeight(30)
+    return button
+
+
+class BackupDrop(QWidget):
+    def __init__(self, dialog):
+        super().__init__(dialog)
+        self.dialog = dialog
+        self.setAcceptDrops(True)
+        self.setObjectName("backupDrop")
+        self.setAttribute(Qt.WA_StyledBackground)
+        self.setStyleSheet("#backupDrop {border:2px solid #8a9099; border-radius:6px;}")
+        layout = QHBoxLayout(self)
+        layout.setContentsMargins(14, 16, 14, 16)
+        self.choose = action("Choose File", self.browse)
+        layout.addWidget(self.choose)
+        self.filename = note("or drag & drop here")
+        self.filename.setTextFormat(Qt.PlainText)
+        layout.addWidget(self.filename, 1)
+
+    def browse(self):
+        path, _ = QFileDialog.getOpenFileName(self, "Choose a backup", "", "Vial layout (*.vil)")
+        if path:
+            self.load(path)
+
+    def dragEnterEvent(self, event):
+        urls = event.mimeData().urls()
+        if len(urls) == 1 and urls[0].isLocalFile():
+            event.acceptProposedAction()
+
+    def dropEvent(self, event):
+        urls = event.mimeData().urls()
+        if len(urls) == 1 and urls[0].isLocalFile():
+            event.acceptProposedAction()
+            self.load(urls[0].toLocalFile())
+
+    def load(self, path):
+        self.filename.setText(self.fontMetrics().elidedText(os.path.basename(path), Qt.ElideMiddle, 265))
+        try:
+            if not path.lower().endswith(".vil"):
+                raise ValueError("Choose a .vil backup.")
+            with open(path, "rb") as stream:
+                raw = stream.read(MAX_BACKUP + 1)
+        except ERRORS as error:
+            self.dialog.file_error(str(error))
+        else:
+            self.dialog.validate_file(raw)
+
+
+# One monotonically increasing session id distinguishes late browser replies
+# from a new File → Load on the same device.
+sessions = count(1)
+MAX_BACKUP = 1024 * 1024
+
+
+def file_event(window, token, sequence, action, encoded=""):
+    dialog = getattr(window, "akt_restore", None)
+    if not dialog or dialog.phase != "file" or dialog.token != token:
+        return
+    if action == "cancel":
+        dialog.reject()
+    elif action == "check" and sequence > dialog.sequence:
+        dialog.sequence = sequence
+        dialog.validate_file(bytes.fromhex(encoded))
+    elif action == "next" and sequence == dialog.sequence and dialog.plan:
+        dialog.advance()
+
+
+class RestoreDialog(QDialog):
+    """One restore owns the UI and only the Vial unlock it initiated."""
+
+    steps_by_phase = {"file": 1, "review": 2, "unlock": 2, "select": 3, "running": 3, "report": 4}
+    titles = ("File", "Unlock", "Restore", "Results")
+
+    def __init__(self, window, plan):
+        super().__init__(window)
+        self.main = window
+        self.plan = plan
+        self.kb = plan.kb if plan else window.keymap_editor.keyboard
+        self.token = None
+        self.stop_requested = False
+        self.device = window.autorefresh.current_device
+        self.owns_unlock = False
+        self.unlock_completed = False
+        self.denied = set()
+        self.previous_selection = None
+        self.phase = None
+        self.info_tip = ChecklistTip(self)
+        self.busy = False
+        self.timer = QTimer(self)
+        self.timer.setSingleShot(True)
+        self.timer.timeout.connect(self.advance)
+        self.setAttribute(Qt.WA_DeleteOnClose)
+        self.setModal(True)
+        self.setWindowTitle("Restore configuration")
+        self.setMinimumWidth(480)
+        layout = QVBoxLayout(self)
+        layout.setSpacing(12)
+        layout.setContentsMargins(20, 20, 20, 20)
+        header = QHBoxLayout()
+        header.setSpacing(12)
+        self.steps = UpgradeSteps(1, self)
+        header.addWidget(self.steps)
+        self.heading = note("")
+        font = self.heading.font()
+        font.setBold(True)
+        font.setPointSize(max(11, font.pointSize() + 1))
+        self.heading.setFont(font)
+        header.addWidget(self.heading, 1)
+        layout.addLayout(header)
+        self.hint = note("")
+        self.hint.setTextFormat(Qt.PlainText)
+        instructions = QHBoxLayout()
+        instructions.addWidget(self.hint, 1)
+        self.unlock_items = action("Unlock", lambda: self.advance(unlock=True))
+        instructions.addWidget(self.unlock_items)
+        layout.addLayout(instructions)
+        self.body = QVBoxLayout()
+        self.body.setSpacing(7)
+        layout.addLayout(self.body)
+        layout.addStretch()
+        self.progress = QProgressBar()
+        self.progress.setTextVisible(False)
+        self.progress.setFixedHeight(8)
+        self.progress.setStyleSheet("QProgressBar {background:#222529; border:0; border-radius:4px;}"
+                                    "QProgressBar::chunk {background:#70c7ff; border-radius:4px;}")
+        self.progress.hide()
+        layout.addWidget(self.progress)
+        footer = QHBoxLayout()
+        self.select_all = action("Select all", lambda: self.select(True))
+        self.select_none = action("Select none", lambda: self.select(False))
+        self.skip = action("Skip", self.skip_protected)
+        self.download = action("Download report", self.download_report)
+        self.status = QLabel()
+        self.status.hide()
+        footer.addWidget(self.select_all)
+        footer.addWidget(self.select_none)
+        footer.addWidget(self.download)
+        footer.addWidget(self.status)
+        footer.addStretch()
+        self.primary = action("", self.advance)
+        self.primary.setStyleSheet(
+            "QPushButton:enabled {color:white; background:#246895; border-radius:4px; padding:0 14px;}"
+            "QPushButton:hover:enabled {background:#2878aa;}"
+            "QPushButton:pressed:enabled {background:#184f75;}")
+        self.cancel = action("Cancel", self.reject)
+        footer.addWidget(self.primary)
+        footer.addWidget(self.skip)
+        footer.addWidget(self.cancel)
+        layout.addLayout(footer)
+        self.finished.connect(self.cleanup)
+        window.combobox_devices.currentIndexChanged.connect(self.device_changed)
+
+    def present(self):
+        self.check_device()
+        self.main.akt_restore = self
+        self.main.lock_ui()
+        self.resize(480, 408)
+        if self.plan:
+            self.review()
+            return
+        self.page("file", "Choose a Vial backup to check it against this keyboard.")
+        self.primary.setText("Next")
+        self.primary.setEnabled(False)
+        if sys.platform == "emscripten":
+            self.token = next(sessions)
+            self.sequence = 0
+            self.browser("open")
+        else:
+            self.drop = BackupDrop(self)
+            self.body.addWidget(self.drop)
+            self.feedback = note("")
+            self.feedback.setTextFormat(Qt.PlainText)
+            self.body.addWidget(self.feedback)
+            self.show()
+
+    def browser(self, mode, **message):
+        import vialglue
+        vialglue.load_layout(json.dumps(dict(mode=mode, token=self.token, sequence=self.sequence, **message)))
+
+    def file_feedback(self, state, message):
+        self.primary.setEnabled(bool(self.plan))
+        self.primary.setText("Use standard layout only" if self.plan and self.plan.standard_only else "Next")
+        if self.token:
+            self.browser("result", state=state, message=message, button=self.primary.text())
+        else:
+            colors = {"ready": ("#74df9f", "#176833"), "error": ("#ff9090", "#ae1826"),
+                      "partial": ("#ffcd73", "#865000")}
+            color = colors[state][self.palette().window().color().lightness() >= 128]
+            self.feedback.setStyleSheet("color:" + color)
+            self.feedback.setText(message)
+
+    def file_error(self, message):
+        self.plan = None
+        self.file_feedback("error", message)
+
+    def validate_file(self, raw):
+        self.plan = None
+        self.primary.setEnabled(False)
+        try:
+            self.check_device()
+            if len(raw) > MAX_BACKUP:
+                raise ValueError("Choose a backup no larger than 1 MB.")
+            plan = prepare_layout(self.kb, raw)
+            self.check_device()
+        except ERRORS as error:
+            self.file_error(str(error) or "Invalid backup.")
+            return
+        self.plan = plan
+        if plan.standard_only:
+            self.file_feedback("partial", plan.standard_only + " AKT settings will be skipped.")
+        elif plan.skipped or plan.partial or UNSUPPORTED in plan.results.values():
+            missing = plan.skipped or plan.partial or {name for name, value in plan.results.items()
+                                                       if value == UNSUPPORTED}
+            self.file_feedback("partial", "Backup partially available. Some settings will be skipped (" +
+                               ", ".join(sorted(missing)) + ").")
+        else:
+            message = "Ready to restore."
+            if "akatech" not in plan.data:
+                message += " No AKT settings included."
+            self.file_feedback("ready", message)
+
+    def close_picker(self):
+        if self.token:
+            self.browser("close")
+            self.token = None
+
+    def review(self):
+        review = self.plan.protected and not self.unlocked()
+        self.close_picker()
+        self.primary.setEnabled(True)
+        if review:
+            self.page("review", "These items need Vial unlock. Choose Skip to restore only unprotected items.")
+            for name, reason in self.plan.protected.items():
+                self.add_row(QLabel(name), reason)
+            self.primary.setText("Unlock")
+        else:
+            self.selection()
+        self.show()
+
+    def page(self, phase, description):
+        self.phase = phase
+        step = self.steps_by_phase[phase]
+        self.steps.step = step
+        self.steps.skipped_step = 2 if step > 2 and not self.unlock_completed else None
+        self.steps.setAccessibleName(f"Step {step} of 4")
+        description_text = ""
+        if self.steps.skipped_step:
+            description_text = ("Unlock not required" if not self.plan.protected else
+                                "Unlock skipped" if self.denied else "Unlock not completed")
+        self.steps.setAccessibleDescription(description_text)
+        self.steps.update()
+        self.heading.setText(self.titles[step - 1])
+        self.hint.setText(description)
+        self.info_tip.hide()
+        self.info_icons = {}
+        while self.body.count():
+            widget = self.body.takeAt(0).widget()
+            widget.hide()
+            widget.deleteLater()
+        self.select_all.setVisible(phase == "select")
+        self.select_none.setVisible(phase == "select")
+        self.skip.setVisible(phase == "review")
+        self.download.setVisible(phase == "report")
+        self.unlock_items.setVisible(phase == "select" and bool(self.denied))
+        self.primary.setVisible(phase in ("file", "review"))
+        self.progress.setVisible(phase in ("unlock", "running"))
+        self.status.setVisible(phase == "running")
+        self.cancel.setText("Close" if phase == "report" else "Cancel")
+        self.cancel.setEnabled(True)
+        self.details = {}
+
+    def add_row(self, label, text, explanation=""):
+        row = QWidget()
+        layout = QHBoxLayout(row)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(12)
+        layout.addWidget(label)
+        detail = note(text)
+        detail.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
+        detail.setTextFormat(Qt.PlainText)
+        layout.addWidget(detail, 1)
+        if explanation or self.phase in ("running", "report"):
+            icon = self.info_tip.icon()
+            icon.setAccessibleName("About " + label.text())
+            # Keep the right-aligned status column stationary as sections finish.
+            policy = icon.sizePolicy()
+            policy.setRetainSizeWhenHidden(True)
+            icon.setSizePolicy(policy)
+            self.info_icons[label.text()] = icon
+            layout.addWidget(icon)
+            self.set_info(label.text(), explanation)
+        self.details[label.text()] = detail
+        self.body.addWidget(row)
+
+    def set_info(self, name, explanation):
+        icon = self.info_icons[name]
+        icon.setAccessibleDescription(explanation)
+        icon.setToolTip(explanation)
+        icon.setVisible(bool(explanation))
+
+    def checked(self):
+        return {name for name, box in self.choices.items() if box.isChecked()}
+
+    def update_options(self):
+        has_options = any(box.isEnabled() for box in self.choices.values())
+        self.select_all.setEnabled(has_options)
+        self.select_none.setEnabled(has_options)
+        self.primary.setVisible(has_options)
+        self.primary.setEnabled(bool(self.checked()))
+        self.cancel.setText("Cancel" if has_options else "Close")
+
+    def select(self, checked):
+        for box in self.choices.values():
+            if box.isEnabled():
+                box.setChecked(checked)
+
+    def skip_protected(self):
+        if self.phase == "review" and not self.busy:
+            self.denied = set(self.plan.protected)
+            self.selection()
+
+    def current(self):
+        return (self.device is self.main.autorefresh.current_device and
+                self.device is self.main.keymap_editor.device and self.device.keyboard is self.kb)
+
+    def check_device(self):
+        if not self.current():
+            raise ValueError("Keyboard changed. Reconnect and try again.")
+
+    def unlocked(self):
+        unlocked, pending = unlock_flags(self.kb.dev, self.kb.usb_send)
+        if pending:
+            raise ValueError("Another unlock is in progress. Close it and try again.")
+        return bool(unlocked)
+
+    def authorize(self):
+        if self.unlocked():
+            self.selection()
+            return
+        positions = self.kb.get_unlock_keys()
+        if len(positions) != 2 or len(set(positions)) != 2:
+            raise ValueError("Could not read the unlock keys.")
+        reference = challenge_reference(self.kb, positions)
+        self.page("unlock", "Press and hold both blue keys beside the space bar." if reference is None else
+                  "Press and hold both highlighted keys.")
+        if reference is None:
+            reference = QWidget()
+            chord = QHBoxLayout(reference)
+            chord.setSpacing(6)
+            for width, color in ((52, "#246895"), (156, "#666e78"), (52, "#246895")):
+                cap = QLabel()
+                cap.setFixedSize(width, 48)
+                cap.setStyleSheet(f"background:{color}; border-radius:6px; border-bottom:4px solid #24282d;")
+                chord.addWidget(cap)
+        self.body.addWidget(reference, alignment=Qt.AlignHCenter)
+        self.cue = QLabel("Press")
+        self.cue.setAlignment(Qt.AlignCenter)
+        self.cue.setStyleSheet("font-size:26px; font-weight:bold; color:" +
+                               ("#80cbff" if self.palette().window().color().lightness() < 128 else "#165c95"))
+        self.body.addWidget(self.cue)
+        self.progress.setRange(0, 50)
+        self.progress.setValue(0)
+        self.owns_unlock = True
+        self.kb.unlock_start()
+        self.timer.start(150)
+
+    def poll(self):
+        data = self.kb.unlock_poll()
+        if not valid_unlock_poll(data) or not any(data[:2]):
+            raise ValueError("Unlock interrupted. Release the keys and try again.")
+        unlocked, _, remaining, phase = data[:4]
+        self.progress.setValue(50 - remaining)
+        self.cue.setText({UNLOCK_BLOCKED: "Release", UNLOCK_HOLDING: "Keep holding"}.get(phase, "Press"))
+        if unlocked:
+            self.selection()
+        else:
+            self.timer.start(150)
+
+    def selection(self):
+        # Protected items reach selection only after a verified unlock or an explicit Skip.
+        self.unlock_completed = bool(self.plan.protected) and not self.denied
+        hint = "Select the items to restore."
+        if self.denied:
+            hint += " Unlock to include protected items."
+        elif self.owns_unlock:
+            hint += " Vial will lock again when you finish or cancel."
+        self.page("select", hint)
+        self.choices = {}
+        for name, result in self.plan.results.items():
+            enabled = result == PENDING and name not in self.denied
+            if name in self.denied:
+                result = SKIPPED
+            elif enabled and name in self.plan.partial:
+                result = INCOMPLETE
+            box = QCheckBox(name)
+            box.setEnabled(enabled)
+            box.setChecked(enabled and (self.previous_selection is None or name in self.previous_selection))
+            box.toggled.connect(self.update_options)
+            self.add_row(box, "" if enabled else "Skipped", self.plan.explanation(name, result))
+            self.details[name].setEnabled(enabled)
+            self.choices[name] = box
+        self.primary.setText("Start")
+        self.update_options()
+
+    def start(self):
+        selected = self.checked()
+        if not selected:
+            return
+        if self.plan.protected.keys() & selected and not self.unlocked():
+            raise ValueError("The keyboard has locked again. Reopen the file to authorize the restore.")
+        self.check_device()
+        self.plan.select(selected, self.denied)
+        self.page("running", "Do not close Vial or disconnect the keyboard.")
+        self.labels = {}
+        for name in self.plan.results:
+            self.add_result(name)
+        self.progress.setRange(0, len(selected))
+        self.progress.setValue(0)
+        self.kb.restoring_akt_layout = True
+        self.work = self.plan.restore_steps(self.relock)
+        self.advance_section()
+
+    def add_result(self, name):
+        label = ChecklistLabel()
+        self.labels[name] = label
+        label.setText(name)
+        self.add_row(label, "")
+
+    def result(self, name, state, text, reason, running=False):
+        label = self.labels[name]
+        if running:
+            label.set_running(name)
+        else:
+            label.set_result(name, state, pending=self.phase == "running" and self.plan.results[name] == PENDING)
+        detail = self.details[name]
+        detail.setText(text)
+        detail.setPalette(label.palette())
+        label.setAccessibleName(f"{name}, {text}")
+        label.setAccessibleDescription(reason)
+        self.set_info(name, reason)
+
+    def advance_section(self):
+        if self.stop_requested:
+            self.work.close()
+            self.finish_restore(cancelled=True)
+            return
+        try:
+            active = next(self.work)
+        except StopIteration as finished:
+            self.finish_restore(finished.value)
+            return
+        remaining = list(self.plan.results.values()).count(PENDING)
+        done = self.progress.maximum() - remaining
+        self.status.setText(f"{done + 1} of {self.progress.maximum()}")
+        self.progress.setValue(done)
+        for name in self.plan.results:
+            if name == active:
+                self.result(name, None, "Restoring", "", running=True)
+            else:
+                self.result(name, *display_result(self.plan, name, finished=False))
+        self.timer.start(16)  # Let Qt paint the status and accept Cancel between sections.
+
+    def advance(self, *, unlock=False):
+        # Single-shot timers never fire inside the preceding HID transaction.
+        if self.phase in ("report", "closed") or self.busy:
+            return
+        self.busy = True
+        try:
+            self.check_device()
+            if self.phase == "file" and self.plan:
+                self.review()
+            elif self.phase == "review":
+                self.authorize()
+            elif self.phase == "unlock":
+                self.poll()
+            elif self.phase == "select" and unlock and self.denied:
+                # Preserve edits to unprotected items when returning from step 2.
+                self.previous_selection = self.checked() | self.denied
+                self.denied.clear()
+                self.authorize()
+            elif self.phase == "select":
+                self.start()
+            elif self.phase == "running":
+                self.advance_section()
+        except ERRORS as error:
+            if self.phase == "file":
+                self.file_error(str(error))
+            else:
+                self.finish_restore(error=error)
+        finally:
+            self.busy = False
+
+    def relock(self):
+        if not self.owns_unlock:
+            return
+        self.check_device()
+        self.owns_unlock = False
+        if not lock_and_verify(self.kb.dev, self.kb.usb_send):
+            raise ValueError("Check Security → Lock before leaving Vial.")
+
+    def finish_restore(self, reconnect=None, error=None, cancelled=False):
+        self.timer.stop()
+        started = self.phase == "running"
+        stage = self.plan.active or self.titles[self.steps_by_phase[self.phase] - 1]
+        self.kb.restoring_akt_layout = False
+        results = self.plan.results
+        if error and self.plan.active == "Vial lock":
+            results["Vial lock"] = (False, "Check Security → Lock")
+        elif error and self.plan.active:
+            results[self.plan.active] = (False, failure_note(error) + " The result was not confirmed. "
+                                         "Check the keyboard before retrying. Some changes may already be saved.")
+        try:
+            self.relock()
+        except ERRORS as failure:
+            results["Vial lock"] = (False, "Check Security → Lock")
+            if not error:
+                stage = "Vial lock"
+            error = error or failure
+        self.release_ui()
+        if not error:
+            try:
+                if reconnect:
+                    self.main.minimi.end_connection("Layout restored.")
+                else:
+                    self.main.rebuild()
+            except ERRORS as failure:
+                results["Refresh"] = (False, "Reconnect to check the keyboard")
+                stage = "Refresh"
+                error = failure
+        if error:
+            title = "Restore interrupted" if started else "Could not start restore"
+            detail = str(error) + (" Check the keyboard before trying again." if started else " No changes were sent.")
+            if "Vial lock" in results and "Security → Lock" not in detail:
+                detail += " Check Security → Lock before leaving Vial."
+            if "Refresh" in results:
+                detail += " Reconnect to check the keyboard."
+        elif cancelled:
+            title = "Restore cancelled"
+            detail = "Completed changes remain on the keyboard. Remaining items were not restored."
+        else:
+            skipped = any(value[0] == PARTIAL or value in (UNSUPPORTED, DESELECTED) for value in results.values())
+            title = ("Some items could not be fully restored" if INCOMPLETE in results.values() else
+                     "Some settings were skipped" if skipped else "Layout restored" if APPLIED in results.values()
+                     else "All settings are up to date")
+            detail = (f"Reconnect Vial on {reconnect}. " if reconnect else "") + "Keep the keyboard powered on for a few seconds to finish saving."
+        summary = f"Stopped at {stage}. " + failure_note(error) if error else detail
+        lines = ["Vial restore report", title, summary, ""]
+        self.setObjectName("aktRestoreReport")
+        self.page("report", f"{title}. {detail}")
+        self.labels = {}
+        for name in results:
+            self.add_result(name)
+            state, text, reason = display_result(self.plan, name, finished=True)
+            self.result(name, state, text, reason)
+            lines.append(f"{name}: {text}")
+            if reason:
+                lines.append("  " + reason)
+        self.report_text = "\n".join(lines) + "\n"
+        self.hide()
+        self.setModal(False)
+        self.show()
+
+    def download_report(self):
+        if self.phase != "report":
+            return
+        if sys.platform == "emscripten":
+            import vialglue
+            vialglue.save_restore_report(self.report_text)
+            return
+
+        from PyQt5.QtCore import QIODevice, QSaveFile
+        from PyQt5.QtWidgets import QMessageBox
+
+        path, _ = QFileDialog.getSaveFileName(self, "Save restore report", "vial-restore-report.txt",
+                                              "Text files (*.txt)")
+        if not path:
+            return
+        if not path.lower().endswith(".txt"):
+            QMessageBox.warning(self, "Restore report", "Choose a .txt file for the report.")
+            return
+        output = QSaveFile(path)
+        data = self.report_text.encode("utf-8")
+        if not output.open(QIODevice.WriteOnly) or output.write(data) != len(data) or not output.commit():
+            QMessageBox.warning(self, "Could not save report", output.errorString())
+
+    def release_ui(self):
+        if getattr(self.main, "akt_restore", None) is self:
+            self.main.akt_restore = None
+            self.main.unlock_ui()
+
+    def device_changed(self):
+        if self.phase != "running":
+            self.reject()
+
+    def reject(self):
+        if self.phase == "running":
+            # Never abort a HID command or split a multi-packet section.
+            self.stop_requested = True
+            self.cancel.setEnabled(False)
+            return
+        if not self.busy:
+            super().reject()
+
+    def cleanup(self):
+        self.timer.stop()
+        self.close_picker()
+        self.phase = "closed"
+        if self.owns_unlock:
+            try:
+                self.relock()
+            except ERRORS:
+                self.main.statusBar().showMessage("Check Security → Lock before leaving Vial.")
+        self.release_ui()

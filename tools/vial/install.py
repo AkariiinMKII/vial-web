@@ -190,6 +190,11 @@ if "from editor.minimi_backup import load_layout, save_layout" not in text:
          "from editor.minimi import MiniMi, ModCombos\nfrom editor.minimi_backup import load_layout, save_layout"),
         ("        self.keymap_editor.restore_layout(layout)\n        self.rebuild()",
          "        load_layout(self, layout)"),
+        ("    def on_layout_load(self):",
+         """    def on_layout_load(self):
+        if supports_akt(self.keymap_editor.device):
+            load_layout(self)
+            return"""),
         ("                self.keymap_editor.restore_layout(data)\n                self.rebuild()",
          "                self.on_layout_loaded(data)"),
         ("            layout = self.keymap_editor.save_layout()",
@@ -220,7 +225,7 @@ if "from editor.minimi_legend import draw_legend" not in source:
     widget.write_text(source)
 compile(text, str(window), "exec")
 for name in ("akt_unlock", "minimi", "minimi_protocol", "minimi_panel", "minimi_custom", "minimi_combos", "minimi_firmware",
-             "minimi_keymap", "minimi_legend", "minimi_backup"):
+             "minimi_keymap", "minimi_legend", "minimi_backup", "minimi_restore"):
     module = Path(__file__).with_name(name + ".py")
     compile(module.read_text(), str(module), "exec")
     shutil.copyfile(module, root / "editor" / module.name)
@@ -240,10 +245,14 @@ install_unlock_cancellation(root)
 # A file override or stale metadata from an earlier reload cannot grant access.
 from web_unlock import replace
 comm = root / "protocol" / "keyboard_comm.py"
-# Observe section boundaries without duplicating Vial's codec or adding device
-# traffic. Only File imports with a compatible AKT extension pass an observer.
+# Native callers run the same codec synchronously. The restore dialog yields
+# to Qt between sections so a repaint never has to run a nested event loop.
 replace(comm, "    def restore_layout(self, data):",
-        "    def restore_layout(self, data, on_section=None):")
+        """    def restore_layout(self, data):
+        for _ in self.restore_layout_steps(data):
+            pass
+
+    def restore_layout_steps(self, data):""")
 for marker, section in (
         ("# restore keymap", "Keymap"),
         ('self.restore_macros(data.get("macro"))', "Macros"),
@@ -251,7 +260,32 @@ for marker, section in (
         ('self.restore_combo(data.get("combo", []))', "Combos"),
         ('self.restore_key_override(data.get("key_override", []))', None)):
     line = "        " + marker
-    replace(comm, line, f"        if on_section:\n            on_section({section!r})\n" + line)
+    replace(comm, line, f"        yield {section!r}\n" + line)
+
+# Compare exactly what Vial would write, including macro padding and clipping.
+macro = root / "protocol" / "macro.py"
+replace(macro, "        full_macro = []", """        data = self.layout_macro_bytes(macros)
+        if data != self.macro:
+            if not Unlocker.unlock(self):
+                return
+            self.set_macro(data)
+
+    def layout_macro_bytes(self, macros):
+        full_macro = []""")
+replace(macro, """        data = self.macros_serialize(full_macro)[0:self.macro_memory]
+        if data != self.macro:
+            if not Unlocker.unlock(self):
+                return
+            self.set_macro(data)""", """        return self.macros_serialize(full_macro)[0:self.macro_memory]""")
+
+# JSON arrays and entries read from the device are lists and tuples respectively.
+# Do not re-send identical protected entries when restoring an AKT layout.
+for table in ("tap_dance", "combo"):
+    condition = f"        if self.{table}_entries[idx] == entry:"
+    replace(root / "protocol" / (table + ".py"), condition,
+            f"""        if getattr(self, "restoring_akt_layout", False) and tuple(self.{table}_entries[idx]) == tuple(entry):
+            return
+{condition}""")
 
 # Let the AKT Lighting tab specialize only the QMK underglow picker.
 rgb = root / "editor" / "rgb_configurator.py"

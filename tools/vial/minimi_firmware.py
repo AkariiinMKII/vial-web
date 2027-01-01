@@ -85,6 +85,7 @@ class UpgradeSteps(QWidget):
     def __init__(self, step, parent):
         super().__init__(parent)
         self.step = step
+        self.skipped_step = None
         self.setAccessibleName(f"Step {step} of 4")
         self.setFixedSize(110, 20)
 
@@ -104,7 +105,7 @@ class UpgradeSteps(QWidget):
             if number < 4:
                 painter.fillRect(x + 20, 9, 10, 2, done if number < self.step else pending)
             if number < self.step:
-                draw_check(painter, circle, True, dark)
+                draw_check(painter, circle, None if number == self.skipped_step else True, dark)
             elif number == self.step:
                 painter.setPen(Qt.NoPen)
                 painter.setBrush(QColor("#80cbff"))
@@ -569,16 +570,27 @@ class ChecklistLabel(QLabel):
 
     def __init__(self):
         super().__init__()
+        self.running = False
+        self.pending = False
         self.setWordWrap(True)
         self.setMinimumHeight(self.diameter)
         self.setContentsMargins(self.diameter + 8, 0, 0, 0)
         self.passed = None
 
-    def set_result(self, label, passed):
+    def set_result(self, label, passed, *, pending=False):
+        self.running = False
+        self.pending = pending
         self.passed = passed
         self.setText(label)
         result = {True: "Passed", False: "Failed", None: "Not evaluated", PARTIAL: "Partial"}[passed]
-        self.setAccessibleName(f"{label}, {result}")
+        self.setAccessibleName(f"{label}, Pending" if pending else f"{label}, {result}")
+        self.update_color()
+
+    def set_running(self, label):
+        self.pending = False
+        self.running = True
+        self.setText(label)
+        self.setAccessibleName(label)
         self.update_color()
 
     def paintEvent(self, event):
@@ -587,7 +599,14 @@ class ChecklistLabel(QLabel):
         painter.setRenderHint(QPainter.Antialiasing)
         y = (self.height() - self.diameter) // 2
         circle = QRectF(.5, y + .5, self.diameter - 1, self.diameter - 1)
-        draw_check(painter, circle, self.passed, self.palette().window().color().lightness() < 128)
+        if self.running or self.pending:
+            painter.setPen(self.palette().windowText().color())
+            painter.drawEllipse(circle)
+            if self.running:
+                painter.setBrush(self.palette().windowText())
+                painter.drawEllipse(circle.adjusted(5, 5, -5, -5))
+        else:
+            draw_check(painter, circle, self.passed, self.palette().window().color().lightness() < 128)
 
     def changeEvent(self, event):
         super().changeEvent(event)
@@ -597,7 +616,7 @@ class ChecklistLabel(QLabel):
     def update_color(self):
         palette = self.palette()
         dark = palette.window().color().lightness() < 128
-        color = QColor(check_colors(self.passed, dark)[0])
+        color = QColor(("#80cbff" if dark else "#165c95") if self.running else check_colors(self.passed, dark)[0])
         if palette.windowText().color() != color:
             palette.setColor(QPalette.WindowText, color)
             self.setPalette(palette)
@@ -621,6 +640,17 @@ class ChecklistTip(QLabel):
         self.setAttribute(Qt.WA_TransparentForMouseEvents)
         self.setWordWrap(True)
         self.hide()
+
+    def icon(self):
+        icon = QLabel("i")
+        icon.setAlignment(Qt.AlignCenter)
+        icon.setFixedSize(16, 16)
+        icon.setStyleSheet("QLabel { border: 1px solid palette(mid); border-radius: 8px; "
+                           "font-size: 12px; font-weight: bold; }")
+        icon.setCursor(Qt.WhatsThisCursor)
+        icon.setMouseTracking(True)
+        icon.installEventFilter(self)
+        return icon
 
     def place(self, icon):
         viewport = self.parentWidget()
@@ -727,14 +757,7 @@ class FirmwareUpgrade(MiniMiPanel):
             row = QHBoxLayout()
             row.setSpacing(6)
             row.addWidget(check)
-            icon = QLabel("i")
-            icon.setAlignment(Qt.AlignCenter)
-            icon.setFixedSize(16, 16)
-            icon.setStyleSheet("QLabel { border: 1px solid palette(mid); border-radius: 8px; "
-                               "font-size: 12px; font-weight: bold; }")
-            icon.setCursor(Qt.WhatsThisCursor)
-            icon.setMouseTracking(True)
-            icon.installEventFilter(self.check_tip)
+            icon = self.check_tip.icon()
             row.addWidget(icon)
             row.addStretch()
             checklist.addLayout(row)

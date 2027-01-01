@@ -3,16 +3,15 @@
 import json
 import struct
 
-from PyQt5.QtCore import Qt
-from PyQt5.QtWidgets import QDialog, QDialogButtonBox, QGroupBox, QLabel, QMessageBox, QVBoxLayout
-from editor.minimi_firmware import ChecklistLabel, PARTIAL
+from PyQt5.QtWidgets import QDialog, QMessageBox
+from editor.minimi_firmware import PARTIAL
 from editor.minimi_protocol import (
     AKT_HEADER, ANDROID_ONLY, AUTO_USB, BATTERY, COMBOS, COMBO_DISABLED, COMBO_FIELDS,
     COMBO_MAX_SECONDS, CONNECTION_FLAGS, CUSTOM, DISCONNECT_ENABLED, HOST, INDEPENDENT_VIAL,
     LAYER3_COLOR, LAYER3_OUTPUT, OPTIONS, REVISION, RGB, TIMEOUT_DISABLED, MiniMiProtocol,
     custom_mask, decode_mapping, lighting_write, supports_akt, write_payload,
 )
-from keycodes.keycodes import Keycode
+from keycodes.keycodes import Keycode, RESET_KEYCODE
 from protocol.constants import (
     CMD_VIA_LIGHTING_GET_VALUE, CMD_VIA_LIGHTING_SAVE, CMD_VIA_LIGHTING_SET_VALUE,
     QMK_RGBLIGHT_BRIGHTNESS, QMK_RGBLIGHT_COLOR, QMK_RGBLIGHT_EFFECT, QMK_RGBLIGHT_EFFECT_SPEED,
@@ -224,54 +223,17 @@ def save_layout(editor):
 
 APPLIED = (True, "Applied")
 UNCHANGED = (None, "Unchanged")
-ABSENT = (None, "Not included")
+ABSENT = (None, "Skipped")
 UNSUPPORTED = (None, "Not supported")
 PENDING = (None, "Not attempted")
 INCOMPLETE = (PARTIAL, "Some settings skipped")
 
 
-def show_report(window, model, results, reconnect=None, error=None):
-    """Display a detached result. Never wait for dismissal or access the keyboard."""
-    dialog = QDialog(window)
-    dialog.setObjectName("aktRestoreReport")
-    dialog.setAttribute(Qt.WA_DeleteOnClose)
-    dialog.setWindowTitle(f"Restore report · {model}")
-    layout = QVBoxLayout(dialog)
-    if "Refresh" in results:
-        title = "Could not refresh Vial"
-    elif error:
-        title = "Restore interrupted"
-    elif any(result[0] == PARTIAL or result == UNSUPPORTED for result in results.values()):
-        title = "Some settings were skipped"
-    elif APPLIED in results.values():
-        title = "Layout restored"
-    else:
-        title = "All settings are up to date"
-    group = QGroupBox(title)
-    checks = QVBoxLayout(group)
-    for name, (state, text) in results.items():
-        label = ChecklistLabel()
-        label.set_result(f"{name} · {text}", state)
-        label.setAccessibleName(label.text())
-        checks.addWidget(label)
-    layout.addWidget(group)
-    notes = []
-    if error:
-        notes.append(error)
-    if reconnect:
-        notes.append(f"Reconnect Vial on {reconnect}.")
-    notes.append("Keep the keyboard powered on for a few seconds to finish saving.")
-    note = QLabel()
-    note.setTextFormat(Qt.PlainText)
-    note.setWordWrap(True)
-    note.setMinimumWidth(320)
-    note.setText("\n".join(notes))
-    layout.addWidget(note)
-    buttons = QDialogButtonBox(QDialogButtonBox.Ok)
-    buttons.accepted.connect(dialog.accept)
-    layout.addWidget(buttons)
-    window.combobox_devices.currentIndexChanged.connect(dialog.close)
-    dialog.show()
+SKIPPED = (PARTIAL, "Skipped · not authorized")
+DESELECTED = (None, "Skipped · not selected")
+MISSING_USER_KEY = (PARTIAL, "Skipped · missing User key")
+ERRORS = (ValueError, TypeError, KeyError, IndexError, AttributeError, OverflowError,
+          struct.error, RuntimeError, OSError)
 
 
 class RestorePlan:
@@ -285,7 +247,7 @@ class RestorePlan:
         self.active = None
         self.results = dict.fromkeys(("Keymap", "Macros", "Tap Dance", "Combos",
                                      "Mod Combos", "Lighting", "Custom"), PENDING)
-        self.partial = set()
+        self.partial = {}
         self.releasing = False
         profile = kb.akt_profile
 
@@ -302,8 +264,10 @@ class RestorePlan:
 
         values = section("custom", "Custom", CUSTOM)
         available = {key for key, *_ in custom_fields(profile)}
-        if (values.keys() & OPTIONS_BY_NAME.keys()) - available:
+        unavailable = (values.keys() & OPTIONS_BY_NAME.keys()) - available
+        if unavailable:
             self.skipped.add("some Custom settings")
+            self.mark_partial("Custom", "Unavailable settings: " + ", ".join(sorted(unavailable)) + ".")
         if available.intersection(values):
             # Merge missing fields into the saved profile. Only the live
             # connection determines whether Save will release the Vial pin.
@@ -316,22 +280,22 @@ class RestorePlan:
             self.custom_changed = updated != saved[OPTIONS] or updated != live[OPTIONS]
             self.releasing = (live[OPTIONS][CONNECTION_FLAGS] & INDEPENDENT_VIAL and
                               not updated[CONNECTION_FLAGS] & INDEPENDENT_VIAL)
-            if self.skipped:
-                self.partial.add("Custom")
+            if "Android-only disconnect" in self.skipped:
+                self.mark_partial("Custom", "The disconnect policy stays unchanged without Android detection.")
         elif values:
             self.results["Custom"] = UNSUPPORTED
 
         values = section("mod_combos", "Mod Combos", COMBOS)
         if "battery" in values and not profile.flags & BATTERY:
             self.skipped.add("battery shortcut")
-            self.partial.add("Mod Combos")
+            self.mark_partial("Mod Combos", "The battery shortcut is unavailable on this firmware.")
         if any(COMBO_NAMES[i] in values for i in combo_indices(profile)):
             reply = request(self.protocol, kb, "ReadCombos")
             current = reply[COMBO_FIELDS]
             updated, conflict = import_combos(profile, values, current)
             if conflict:
                 self.skipped.add(f"Mod Combos ({conflict})")
-                self.results["Mod Combos"] = (PARTIAL, f"Skipped · {conflict}")
+                self.results["Mod Combos"] = (PARTIAL, f"Mod Combos skipped due to {conflict}.")
             elif current != updated:  # ApplyCombos also cancels active holds.
                 self.combos = updated, reply[REVISION]
             else:
@@ -344,6 +308,9 @@ class RestorePlan:
             self.lighting = prepare_lighting(kb, values)
             if not self.lighting[0]:
                 self.complete("Lighting", False)
+
+    def mark_partial(self, name, reason):
+        self.partial.setdefault(name, set()).add(reason)
 
     def complete(self, name, changed):
         self.results[name] = INCOMPLETE if name in self.partial else (APPLIED if changed else UNCHANGED)
@@ -382,7 +349,7 @@ class RestorePlan:
                     for col, key in enumerate(keys):
                         replacement = remap(key)
                         if replacement is None:
-                            self.partial.add("Keymap")
+                            self.mark_partial("Keymap", "Unmatched User keys keep their existing bindings.")
                             self.skipped.add("unavailable User keys")
                             replacement = current.get((layer, row, col), -1)
                         keys[col] = replacement
@@ -400,10 +367,9 @@ class RestorePlan:
                 row[keys] = [remap(key) for key in row[keys]]
                 if None in row[keys]:
                     self.skipped.add(label + " (unavailable User keys)")
-                    self.results[label] = (PARTIAL, "Skipped · missing User key")
+                    self.results[label] = MISSING_USER_KEY
                     del data[field]
                     break
-        return json.dumps(data).encode("utf-8")
 
     def native_section(self, name):
         # Compare the local Vial cache only after each section returned.
@@ -411,7 +377,7 @@ class RestorePlan:
         kb = self.kb
         if self.active:
             if self.active == "Macros" and kb.macro.count(b"\0") < kb.macro_count:
-                self.partial.add("Macros")  # Native Vial clips at the macro buffer limit.
+                self.mark_partial("Macros", f"Macro data exceeded the {kb.macro_memory}-byte limit.")
             self.complete(self.active, self.snapshot() != self.before)
         if name is None or self.results[name] != PENDING:
             return
@@ -424,7 +390,7 @@ class RestorePlan:
         }[name]
         self.before = self.snapshot()
 
-    def restore_native(self, raw, data):
+    def prepare_native(self, data):
         for name, field, count in (("Macros", "macro", self.kb.macro_count),
                                    ("Tap Dance", "tap_dance", self.kb.tap_dance_count),
                                    ("Combos", "combo", self.kb.combo_count)):
@@ -433,11 +399,110 @@ class RestorePlan:
             items = data.get(field)
             if items is None or (field != "macro" and not items):
                 self.results[name] = ABSENT
+                data.pop(field, None)
             elif not count:
                 self.results[name] = UNSUPPORTED
+                data.pop(field, None)
             elif len(items) > count:
-                self.partial.add(name)
-        self.kb.restore_layout(raw, on_section=self.native_section)
+                capacity = "1 slot is" if count == 1 else f"{count} slots are"
+                self.mark_partial(name, f"The backup has {len(items)} entries. Only {capacity} available.")
+        # AKT restore only writes sections the user can inspect and select.
+        for field, name in (("key_override", "Key Overrides"), ("alt_repeat_key", "Alt Repeat"),
+                            ("settings", "QMK Settings")):
+            if data.pop(field, None):
+                self.skipped.add(name)
+                self.results[name] = UNSUPPORTED
+        kb = self.kb
+        self.data = data
+        self.protected = {}
+
+        def checked_key(code):
+            # Vial normally maps unknown names to KC_NO. A malformed backup
+            # must not silently erase working bindings before an error appears.
+            try:
+                value = Keycode.deserialize(code, reraise=True)
+            except Exception as error:
+                raise ValueError("Unrecognized keycode in the backup.") from error
+            if type(value) is not int or not 0 <= value <= 65535:
+                raise ValueError("Invalid keycode in the backup.")
+            return Keycode.serialize(value)
+
+        for field, current in (("layout", kb.layout), ("encoder_layout", kb.encoder_layout)):
+            for layer, rows in enumerate(data[field]):
+                for row, keys in enumerate(rows):
+                    for col, code in enumerate(keys):
+                        pos = layer, row, col
+                        if pos not in current:
+                            if field == "encoder_layout":
+                                raise ValueError("The backup does not match this keyboard’s encoders.")
+                            if code != -1:
+                                self.mark_partial("Keymap", "Some key positions do not exist on this keyboard.")
+                            continue
+                        if code == -1:
+                            keys[col] = current[pos]
+                            continue
+                        if checked_key(code) == RESET_KEYCODE and current[pos] != RESET_KEYCODE:
+                            self.protected["Keymap"] = "Bootloader binding"
+        for macro in data.get("macro", [])[:kb.macro_count]:
+            for action in macro:
+                if action[0] in ("down", "up", "tap"):
+                    for code in action[1:]:
+                        checked_key(code)
+        if self.results["Macros"] == PENDING and kb.layout_macro_bytes(data["macro"]) != kb.macro:
+            self.protected["Macros"] = "Macro contents will change"
+
+        # Inspect only entries that the target can accept. Decode aliases
+        # before Vial compares them with its canonical Bootloader keycode.
+        for field, label, entries, outputs in (
+                ("tap_dance", "Tap Dance", kb.tap_dance_entries, range(4)),
+                ("combo", "Combos", kb.combo_entries, (4,))):
+            for row, current in zip(data.get(field, []), entries):
+                for index in range(4 if field == "tap_dance" else 5):
+                    if checked_key(row[index]) == RESET_KEYCODE and index in outputs:
+                        row[index] = RESET_KEYCODE
+                        if tuple(row) != tuple(current):
+                            self.protected[label] = "Bootloader binding"
+
+    def explanation(self, name, result):
+        """Use the same reasons before and after restore. Never include backup contents."""
+        if result == ABSENT:
+            if self.standard_only and name in ("Custom", "Mod Combos", "Lighting"):
+                return self.standard_only + " Only the standard layout was allowed."
+            return "This backup has no data for this item."
+        if result == UNSUPPORTED:
+            if name in ("Key Overrides", "Alt Repeat", "QMK Settings"):
+                return "Vial does not restore this item on AKT keyboards."
+            return "This firmware does not support the settings in this item."
+        if result == UNCHANGED:
+            return "The settings already match."
+        if result == DESELECTED:
+            return "Not selected for restore."
+        if result == SKIPPED:
+            return self.protected[name] + ". Unlock the keyboard to include this item."
+        if result == MISSING_USER_KEY:
+            return "A User key could not be matched. Skipping the group keeps the sequence intact."
+        if result == INCOMPLETE:
+            return " ".join(sorted(self.partial[name]))
+        if result[0] == PARTIAL:
+            return result[1]
+        return ""
+
+    def select(self, selected, denied):
+        for name, status in self.results.items():
+            if status != PENDING or name in selected:
+                continue
+            if name == "Keymap":
+                self.data.update(layout=[], encoder_layout=[], layout_options=self.kb.layout_options,
+                                 key_override=[], alt_repeat_key=[], settings={})
+            elif name == "Mod Combos":
+                self.combos = None
+            elif name == "Lighting":
+                self.lighting = None
+            elif name == "Custom":
+                self.custom = None
+            else:
+                del self.data[{"Macros": "macro", "Tap Dance": "tap_dance", "Combos": "combo"}[name]]
+            self.results[name] = SKIPPED if name in denied else DESELECTED
 
     def write(self, action, form, fields):
         values, revision = form
@@ -447,19 +512,32 @@ class RestorePlan:
             raise ValueError(f"Keyboard did not confirm {action}.")
         return reply
 
-    def apply(self):
+    def restore_steps(self, before_release):
+        # Each yield precedes a section. The next Qt tick executes it.
+        raw = json.dumps(self.data).encode("utf-8")
+        for name in self.kb.restore_layout_steps(raw):
+            self.native_section(name)
+            if self.active:
+                yield self.active
         if self.combos:
             self.active = "Mod Combos"
+            yield self.active
             self.write("ApplyCombos", self.combos, COMBO_FIELDS)
             self.complete("Mod Combos", True)
         if self.lighting and self.lighting[0]:
             self.active = "Lighting"
+            yield self.active
             apply_lighting(self.kb, *self.lighting)
             self.complete("Lighting", True)
         if self.custom:
             # Changing the independent link can invalidate this session as
             # soon as the acknowledgement is delivered. Do not probe it again.
             self.active = "Custom"
+            yield self.active
+            if self.releasing:
+                self.active = "Vial lock"
+                before_release()
+                self.active = "Custom"
             reply = self.write("Save", self.custom, OPTIONS)
             self.complete("Custom", self.custom_changed)
             channel, _, pin, _, _ = decode_mapping(reply[HOST])
@@ -481,72 +559,99 @@ def incompatibility(profile, data):
     return None
 
 
-def load_layout(window, raw):
+def validate_native(data):
+    """Check the structure before allowing writes to any section."""
+    def key(value):
+        return (type(value) is int and -1 <= value <= 65535 or
+                isinstance(value, str) and bool(value.strip()))
+
+    if not (isinstance(data, dict) and type(data.get("version")) is int and data["version"] == 1 and
+            type(data.get("uid")) is int and type(data.get("layout_options")) is int and
+            -1 <= data["layout_options"] <= 0xffffffff and data.get("layout")):
+        raise ValueError("Invalid Vial layout. Choose a .vil backup.")
+    for field in ("layout", "encoder_layout"):
+        layers = data.get(field)
+        if not isinstance(layers, list):
+            raise ValueError("Missing Vial layout data.")
+        for layer in layers:
+            if not isinstance(layer, list) or (field == "layout" and not layer):
+                raise ValueError("Invalid layer in the backup.")
+            for row in layer:
+                if not (isinstance(row, list) and row and all(map(key, row)) and
+                        (field == "layout" or len(row) == 2)):
+                    raise ValueError("Invalid key or encoder in the backup.")
+    for field in ("macro", "tap_dance", "combo", "key_override", "alt_repeat_key"):
+        if not isinstance(data.get(field, []), list):
+            raise ValueError("Invalid Vial entries in the backup.")
+    for field in ("tap_dance", "combo"):
+        for row in data.get(field, []):
+            if not (isinstance(row, list) and len(row) == 5 and all(map(key, row[:4])) and
+                    (key(row[4]) if field == "combo" else type(row[4]) is int and 0 <= row[4] <= 65535)):
+                raise ValueError("Invalid Tap Dance or Combo entry.")
+    for macro in data.get("macro", []):
+        if not isinstance(macro, list):
+            raise ValueError("Invalid macro in the backup.")
+        for act in macro:
+            if not (isinstance(act, list) and len(act) >= 2 and (
+                    act[0] == "text" and len(act) == 2 and isinstance(act[1], str) or
+                    act[0] == "delay" and len(act) == 2 and type(act[1]) is int or
+                    act[0] in ("tap", "down", "up") and all(map(key, act[1:])))):
+                raise ValueError("Invalid macro action in the backup.")
+    settings = data.get("settings", {})
+    if not isinstance(settings, dict) or not all(key.isdecimal() for key in settings):
+        raise ValueError("Invalid settings in the backup.")
+
+
+def prepare_layout(kb, raw):
+    try:
+        data = json.loads(raw)
+    except (ValueError, RecursionError):
+        raise ValueError("Cannot read this backup. Choose a valid .vil file.") from None
+    validate_native(data)
+    if data["layout_options"] == -1:  # Vial uses -1 when layout options are absent.
+        data["layout_options"] = kb.layout_options
+    reason = incompatibility(kb.akt_profile, data) if "akatech" in data else None
+    if data["uid"] != kb.keyboard_id:
+        reason = "This backup belongs to a different keyboard."
+    if reason:
+        data.pop("akatech", None)
+    plan = RestorePlan(kb, data.get("akatech", {}))
+    plan.standard_only = reason
+    if "akatech" in data:
+        plan.prepare_user_keys(data)
+    plan.prepare_native(data)
+    return plan
+
+
+def load_layout(window, raw=None):
     editor = window.keymap_editor
-    if not supports_akt(editor.device, FEATURES):
+    if not supports_akt(editor.device):
         editor.restore_layout(raw)
         window.rebuild()
         return
 
-    kb = editor.keyboard
+    from editor.minimi_restore import RestoreDialog
+
+    if getattr(window, "akt_restore", None) is not None:
+        return
     for previous in window.findChildren(QDialog, "aktRestoreReport"):
         previous.close()
-    started = False
-    plan = None
-    reconnect = failure = None
     try:
-        data = json.loads(raw)
-        if not isinstance(data, dict) or not isinstance(data.get("layout"), list):
-            raise ValueError("Invalid Vial layout.")
-        reason = incompatibility(kb.akt_profile, data) if "akatech" in data else None
-        if reason:
-            message = reason + " No AKT settings will be applied. Load only the standard Vial layout?"
-            if QMessageBox.question(window, "Load layout", message, QMessageBox.Yes | QMessageBox.No,
-                                    QMessageBox.No) != QMessageBox.Yes:
-                return
-        if reason or "akatech" not in data:
-            # Preserve Vial's UID check for the standard layout.
-            started = True
-            editor.restore_layout(raw)
-            window.rebuild()
-            return
-
-        check(isinstance(data.get("encoder_layout"), list) and
-              type(data.get("layout_options")) is int, "Vial layout")
-
-        plan = RestorePlan(kb, data["akatech"])
-        raw = plan.prepare_user_keys(data)
-        if plan.skipped:
-            message = "Cannot restore " + ", ".join(sorted(plan.skipped)) + ". Continue with the other settings?"
-            if QMessageBox.question(window, "Load layout", message, QMessageBox.Yes | QMessageBox.No,
-                                    QMessageBox.No) != QMessageBox.Yes:
-                return
-        if editor.device is not window.autorefresh.current_device or editor.device.keyboard is not kb:
-            raise ValueError("Keyboard changed. Reconnect and try again.")
-        window.lock_ui()
+        plan = None
+        if raw is not None:
+            plan = prepare_layout(editor.keyboard, raw)
+            if plan.standard_only or plan.skipped:
+                message = ((plan.standard_only + " Load only the standard Vial layout?") if plan.standard_only
+                           else "Cannot restore " + ", ".join(sorted(plan.skipped)) +
+                           ". Continue with the other settings?")
+                if QMessageBox.question(window, "Load layout", message, QMessageBox.Yes | QMessageBox.No,
+                                        QMessageBox.No) != QMessageBox.Yes:
+                    return
+        dialog = RestoreDialog(window, plan)
         try:
-            started = True
-            kb.restoring_akt_layout = True
-            plan.restore_native(raw, data)
-            reconnect = plan.apply()
-        finally:
-            kb.restoring_akt_layout = False
-            window.unlock_ui()
-        if reconnect:
-            window.minimi.end_connection("Layout restored.")
-        else:
-            window.rebuild()
-    except (ValueError, TypeError, KeyError, IndexError, AttributeError, OverflowError,
-            struct.error, RuntimeError, OSError) as error:
-        warning = ("Some settings may already have changed. Reconnect and check the keyboard."
-                   if started else "No changes were sent.")
-        failure = f"{error}\n{warning}"
-        if not started or plan is None:
-            QMessageBox.warning(window, "Could not restore layout", failure)
-            return
-        if plan.active:
-            plan.results[plan.active] = (False, "Not confirmed")
-        elif PENDING not in plan.results.values():
-            plan.results["Refresh"] = (False, "Reconnect to check the keyboard")
-            failure = str(error)
-    show_report(window, data["akatech"]["model"], plan.results, reconnect, failure)
+            dialog.present()
+        except ERRORS:
+            dialog.reject()
+            raise
+    except ERRORS as error:
+        QMessageBox.warning(window, "Could not restore layout", f"{error}\nNo changes were sent.")

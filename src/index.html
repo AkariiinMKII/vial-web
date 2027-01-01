@@ -178,7 +178,7 @@ body {
     background: #80cbff;
     box-shadow: none;
 }
-.dfu-steps span:has(~ [aria-current]), #ble_dfu .ready { color: #74df9f; }
+.dfu-steps span:has(~ [aria-current]), :is(#ble_dfu, #restore_file) .ready { color: #74df9f; }
 .dfu-steps span:has(~ [aria-current]), .upload-checklist .ready::before {
     background: #203d34;
     box-shadow: inset 0 0 0 1px currentColor;
@@ -198,7 +198,7 @@ body {
     justify-content: flex-end;
     flex-wrap: wrap;
 }
-.dfu-dialog button, #ble_dfu .file-button {
+.dfu-dialog button, :is(#ble_dfu, #restore_file) .file-button {
     background: #44494f;
     color: white;
     box-sizing: border-box;
@@ -210,7 +210,7 @@ body {
     border-radius: 5px;
     cursor: pointer;
 }
-.dfu-dialog button:enabled:hover, #ble_dfu label:has(input:enabled):hover .file-button { background: #51575e; }
+.dfu-dialog button:enabled:hover, :is(#ble_dfu, #restore_file) label:has(input:enabled):hover .file-button { background: #51575e; }
 .dfu-dialog button:disabled { cursor: default; color: #adb3ba; border-color: #555d64; }
 .dfu-dialog :focus-visible { outline: 2px solid #80cbff; outline-offset: 2px; }
 .dfu-dialog .primary:enabled { background: #185985; border-color: #67b6ec; }
@@ -314,8 +314,8 @@ body {
     padding: 7px;
     overflow-wrap: anywhere;
 }
-#ble_dfu output { min-height: 20px; overflow-wrap: anywhere; }
-#ble_dfu .error { color: #ff9090; }
+:is(#ble_dfu, #restore_file) output { min-height: 20px; overflow-wrap: anywhere; }
+:is(#ble_dfu, #restore_file) .error { color: #ff9090; }
 .upload-checklist {
     list-style: none;
     margin: 0;
@@ -336,7 +336,7 @@ body {
     background: #492d32;
     box-shadow: inset 0 0 0 1px currentColor;
 }
-#ble_dfu label {
+:is(#ble_dfu, #restore_file) label {
     /* Give the drop target the space left by short status messages. */
     flex-grow: 1;
     box-sizing: border-box;
@@ -352,13 +352,15 @@ body {
     text-align: left;
     cursor: pointer;
 }
+#restore_file .partial { color: #ffcd73; }
+#restore_file .dfu-actions { margin-top: auto; }
 #ble_dfu label:has(input:disabled) { display: none; }
-#ble_dfu label.dragging, #ble_dfu label:focus-within {
+:is(#ble_dfu, #restore_file) label.dragging, :is(#ble_dfu, #restore_file) label:focus-within {
     border-color: #80cbff;
     background-color: #80cbff18;
 }
 /* Keep the native picker focusable across the whole drop target. */
-#ble_dfu input {
+:is(#ble_dfu, #restore_file) input {
     position: absolute;
     inset: 0;
     width: 100%;
@@ -367,8 +369,8 @@ body {
     opacity: 0;
     cursor: inherit;
 }
-#ble_dfu .file-button { display: grid; place-items: center; height: 30px; }
-#ble_dfu .file-name { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+:is(#ble_dfu, #restore_file) .file-button { display: grid; place-items: center; height: 30px; }
+:is(#ble_dfu, #restore_file) .file-name { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
 @media (max-width: 511px) {
     .dfu-header { gap: 8px; }
     .dfu-steps { --link: 4px; }
@@ -466,6 +468,25 @@ body {
     <p id="rollback_countdown" role="timer"></p>
 </dialog>
 
+<dialog class="dfu-dialog" id="restore_file" aria-labelledby="restore_file_title">
+    <header class="dfu-header">
+        <div class="dfu-steps" role="img" aria-label="Step 1 of 4">
+            <span aria-current="step"></span><span></span><span></span><span></span>
+        </div>
+        <h3 id="restore_file_title">File</h3>
+    </header>
+    <p>Choose a Vial backup to check it against this keyboard.</p>
+    <label>
+        <input type="file" accept=".vil" aria-label="Choose a .vil backup">
+        <span class="file-button" aria-hidden="true">Choose File</span>
+        <span class="file-name" dir="auto" aria-hidden="true"></span>
+    </label>
+    <output aria-live="polite"></output>
+    <div class="dfu-actions">
+        <button class="primary" disabled>Next</button>
+        <button class="cancel">Cancel</button>
+    </div>
+</dialog>
 <dialog class="dfu-dialog" id="ble_dfu" aria-labelledby="ble_dfu_title">
     <header class="dfu-header">
         <div class="dfu-steps" role="img" aria-label="Step 2 of 4">
@@ -642,6 +663,8 @@ body {
             }
         }
         // BLE upload uses a separate GATT connection. HID can disappear first.
+        const restore = document.getElementById("restore_file");
+        if (restore.open) restore.close();
         const dfu = document.getElementById("ble_dfu");
         if (candidate) MiniMiDfu.prompt({stage: "idle"});
         if (candidate && dfu.open)
@@ -751,9 +774,15 @@ body {
                 window.open(url, "_blank", "noopener,noreferrer");
             }
         } else if (e.data.cmd == "load_layout") {
-            loadLayout();
+            if (e.data.restore) restoreFile(e.data.restore);
+            else loadLayout();
         } else if (e.data.cmd == "save_layout") {
             saveLayout(e.data.layout);
+        } else if (e.data.cmd == "save_restore_report") {
+            const link = document.createElement("a");
+            link.href = "data:text/plain;charset=utf-8," + encodeURIComponent(e.data.report);
+            link.download = "vial-restore-report.txt";
+            link.click();
         } else if (e.data.cmd == "fatal_error") {
             finishSession?.(false);
             connectionError(e.data.msg, true);
@@ -770,6 +799,103 @@ body {
         excludeAcceptAllOption: false,
         multiple: false,
     };
+
+    // The worker validates each candidate against the current device. Only
+    // that exact plan may advance, even if another file is dropped later.
+    function restoreFile({mode, token, sequence, state, message, button}) {
+        if (!Number.isSafeInteger(token)) return;
+        const dialog = document.getElementById("restore_file");
+        const find = selector => dialog.querySelector(selector);
+        const input = find("input"), label = find("label"), output = find("output");
+        const next = find(".primary"), cancel = find(".cancel"), name = find(".file-name");
+        if (mode !== "open") {
+            if (!dialog.open || dialog.token !== token) return;
+            if (mode === "close") {
+                dialog.close();
+            } else if (dialog.sequence === sequence) {
+                output.className = state;
+                output.textContent = message;
+                next.textContent = button;
+                next.disabled = state === "error";
+                input.disabled = cancel.disabled = false;
+            }
+            return;
+        }
+        dialog.token = token;
+        dialog.sequence = 0;
+        const current = () => dialog.open && dialog.token === token;
+        function send(event, hex = "") {
+            // Only integers, a fixed event name and hex bytes cross the Python bridge.
+            PThread.runningWorkers[0].postMessage({cmd: "py", payload:
+                `from editor.minimi_restore import file_event; file_event(webmain.window, ${token}, ${dialog.sequence}, "${event}", "${hex}")`});
+        }
+        async function choose(files) {
+            if (!current() || input.disabled || !files.length) return;
+            const id = ++dialog.sequence;
+            const file = files[0];
+            name.textContent = files.length === 1 ? file.name : "or drag & drop here";
+            input.value = "";
+            next.textContent = "Next";
+            next.disabled = true;
+            output.className = "error";
+            if (files.length !== 1 || !/\.vil$/i.test(file.name)) {
+                output.textContent = "Choose one .vil backup.";
+                return;
+            }
+            if (file.size > 1024 * 1024) {
+                output.textContent = "Choose a backup no larger than 1 MB.";
+                return;
+            }
+            output.className = "";
+            output.textContent = "Checking backup…";
+            try {
+                const bytes = new Uint8Array(await file.arrayBuffer());
+                if (!current() || dialog.sequence !== id) return;
+                const hex = Array.from(bytes, value => value.toString(16).padStart(2, "0")).join("");
+                input.disabled = cancel.disabled = true;
+                send("check", hex);
+            } catch {
+                if (!current() || dialog.sequence !== id) return;
+                input.disabled = cancel.disabled = false;
+                output.className = "error";
+                output.textContent = "Could not read this file. Choose another backup.";
+            }
+        }
+        input.value = output.textContent = output.className = "";
+        input.disabled = cancel.disabled = false;
+        name.textContent = "or drag & drop here";
+        next.textContent = "Next";
+        next.disabled = true;
+        // FileList is live. Snapshot it before clearing the input for a same-file retry.
+        input.onchange = () => choose(Array.from(input.files));
+        const inside = event => !input.disabled && label.contains(event.target);
+        const clear = () => label.classList.remove("dragging");
+        clear();
+        dialog.ondragover = event => {
+            event.preventDefault();
+            const allowed = inside(event) && Array.from(event.dataTransfer.types).includes("Files");
+            event.dataTransfer.dropEffect = allowed ? "copy" : "none";
+            label.classList.toggle("dragging", allowed);
+        };
+        dialog.ondragleave = event => { if (!label.contains(event.relatedTarget)) clear(); };
+        dialog.ondrop = event => {
+            event.preventDefault();
+            clear();
+            if (inside(event)) choose(event.dataTransfer.files);
+        };
+        next.onclick = () => {
+            if (!current() || next.disabled) return;
+            next.disabled = input.disabled = cancel.disabled = true;
+            send("next");
+        };
+        cancel.onclick = dialog.oncancel = event => {
+            event.preventDefault();
+            if (!current() || cancel.disabled) return;
+            dialog.close();
+            send("cancel");
+        };
+        dialog.showModal();
+    }
 
     async function loadLayout() {
         if (!window.showOpenFilePicker) {
