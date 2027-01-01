@@ -19,6 +19,14 @@ def install_unlock_cancellation(root):
         cls = unlock_dialog(cls, keyboard)
         cls.dlg_retval = None""")
 
+    # During a multi-section import, cancellation must stop subsequent
+    # sections too. Ordinary editor actions still receive the native result.
+    replace(root / "unlocker.py", "        cls.global_main_window.unlock_ui()\n        return ret",
+            """        cls.global_main_window.unlock_ui()
+        if not ret and getattr(keyboard, "restoring_akt_layout", False):
+            raise RuntimeError("Unlock cancelled.")
+        return ret""")
+
     # Upstream assumes the modal dialog can only succeed. Never commit the
     # pending change to either the keyboard or the local cache on rejection.
     for module in ("keyboard_comm", "tap_dance", "key_override", "alt_repeat_key", "combo", "macro"):

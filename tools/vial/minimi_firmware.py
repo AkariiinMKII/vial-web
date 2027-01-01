@@ -53,10 +53,13 @@ STEPS = {
 
 
 # Keep icons distinguishable without color, including pending or inapplicable checks.
-CHECK_MARKS = {True: "✓", False: "×", None: "—"}
+PARTIAL = "partial"
+CHECK_MARKS = {True: "✓", False: "×", None: "—", PARTIAL: "!"}
 
 
 def check_colors(passed, dark):
+    if passed == PARTIAL:
+        return ("#ffd082", "#483b25") if dark else ("#895100", "#fff1d5")
     if passed is None:
         return ("#b4bac3", "#393e44") if dark else ("#5d626b", "#edf0f3")
     if passed:
@@ -574,7 +577,7 @@ class ChecklistLabel(QLabel):
     def set_result(self, label, passed):
         self.passed = passed
         self.setText(label)
-        result = "Not evaluated" if passed is None else ("Passed" if passed else "Failed")
+        result = {True: "Passed", False: "Failed", None: "Not evaluated", PARTIAL: "Partial"}[passed]
         self.setAccessibleName(f"{label}, {result}")
         self.update_color()
 

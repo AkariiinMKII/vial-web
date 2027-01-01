@@ -79,6 +79,7 @@ Run the following checks with Qt installed in the desktop Python environment and
 
 ```sh
 PYTHONPATH="$PWD/build-test/desktop/src/main/python" QT_QPA_PLATFORM=offscreen python3 tests/firmware_upgrade.py
+PYTHONPATH="$PWD/build-test/desktop/src/main/python" QT_QPA_PLATFORM=offscreen python3 tests/layout_backup.py
 node tests/ble-dfu.cjs
 node tests/web-locks.cjs
 ```

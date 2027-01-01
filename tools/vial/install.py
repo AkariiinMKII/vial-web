@@ -182,6 +182,30 @@ if "from editor.minimi_keymap import MiniMiKeymap" not in text:
             raise SystemExit("Unsupported Vial keymap editor: " + before)
         text = text.replace(before, after)
 
+# Only the explicit File actions use extended backups. The native flasher
+# keeps its private layout snapshot and restore flow.
+if "from editor.minimi_backup import load_layout, save_layout" not in text:
+    for anchor, replacement in [
+        ("from editor.minimi import MiniMi, ModCombos",
+         "from editor.minimi import MiniMi, ModCombos\nfrom editor.minimi_backup import load_layout, save_layout"),
+        ("        self.keymap_editor.restore_layout(layout)\n        self.rebuild()",
+         "        load_layout(self, layout)"),
+        ("                self.keymap_editor.restore_layout(data)\n                self.rebuild()",
+         "                self.on_layout_loaded(data)"),
+        ("            layout = self.keymap_editor.save_layout()",
+         "            layout = save_layout(self.keymap_editor)\n            if layout is None:\n                return"),
+        ("""                with open(dialog.selectedFiles()[0], "wb") as outf:
+                    outf.write(self.keymap_editor.save_layout())""",
+         """                layout = save_layout(self.keymap_editor)
+                if layout is None:
+                    return
+                with open(dialog.selectedFiles()[0], "wb") as outf:
+                    outf.write(layout)"""),
+    ]:
+        if text.count(anchor) != 1:
+            raise SystemExit("Unsupported Vial layout action: " + anchor)
+        text = text.replace(anchor, replacement)
+
 widget = root / "widgets/keyboard_widget.py"
 source = widget.read_text()
 if "from editor.minimi_legend import draw_legend" not in source:
@@ -196,7 +220,7 @@ if "from editor.minimi_legend import draw_legend" not in source:
     widget.write_text(source)
 compile(text, str(window), "exec")
 for name in ("akt_unlock", "minimi", "minimi_protocol", "minimi_panel", "minimi_custom", "minimi_combos", "minimi_firmware",
-             "minimi_keymap", "minimi_legend"):
+             "minimi_keymap", "minimi_legend", "minimi_backup"):
     module = Path(__file__).with_name(name + ".py")
     compile(module.read_text(), str(module), "exec")
     shutil.copyfile(module, root / "editor" / module.name)
@@ -216,6 +240,25 @@ install_unlock_cancellation(root)
 # A file override or stale metadata from an earlier reload cannot grant access.
 from web_unlock import replace
 comm = root / "protocol" / "keyboard_comm.py"
+# Observe section boundaries without duplicating Vial's codec or adding device
+# traffic. Only File imports with a compatible AKT extension pass an observer.
+replace(comm, "    def restore_layout(self, data):",
+        "    def restore_layout(self, data, on_section=None):")
+for marker, section in (
+        ("# restore keymap", "Keymap"),
+        ('self.restore_macros(data.get("macro"))', "Macros"),
+        ('self.restore_tap_dance(data.get("tap_dance", []))', "Tap Dance"),
+        ('self.restore_combo(data.get("combo", []))', "Combos"),
+        ('self.restore_key_override(data.get("key_override", []))', None)):
+    line = "        " + marker
+    replace(comm, line, f"        if on_section:\n            on_section({section!r})\n" + line)
+
+# Let the AKT Lighting tab specialize only the QMK underglow picker.
+rgb = root / "editor" / "rgb_configurator.py"
+replace(rgb, "class RGBConfigurator(BasicEditor):",
+        "class RGBConfigurator(BasicEditor):\n    rgblight_handler = QmkRgblightHandler")
+replace(rgb, "        self.handler_rgblight = QmkRgblightHandler(self.container)",
+        "        self.handler_rgblight = self.rgblight_handler(self.container)")
 replace(comm, "        self.sideload = False\n        if sideload_json is not None:", """        self.sideload = False
         self.akt_profile = None
         if sideload_json is not None:""")
