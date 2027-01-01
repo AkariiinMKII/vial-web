@@ -208,7 +208,7 @@ def save_layout(editor):
             # change if a Profile removes or reorders an optional preset.
             extra["user_keys"] = user_key_names(kb)
         if profile.flags & CUSTOM:
-            extra["custom"] = export_custom(profile, request(protocol, kb, "Read")[OPTIONS])
+            extra["custom"] = export_custom(profile, request(protocol, kb, "ReadSaved")[OPTIONS])
         if profile.flags & COMBOS:
             extra["mod_combos"] = export_combos(profile, request(protocol, kb, "ReadCombos")[COMBO_FIELDS])
         if profile.flags & RGB:
@@ -303,14 +303,16 @@ class RestorePlan:
         if (values.keys() & OPTIONS_BY_NAME.keys()) - available:
             self.skipped.add("some Custom settings")
         if available.intersection(values):
-            reply = request(self.protocol, kb, "Read")
-            current = reply[OPTIONS]
-            updated = import_custom(profile, values, current, self.skipped)
-            # Read includes temporary Preview values. Explicitly save even
-            # an identical snapshot so it survives the next power cycle.
-            self.custom = updated, reply[REVISION]
-            self.custom_changed = current != updated
-            self.releasing = (current[CONNECTION_FLAGS] & INDEPENDENT_VIAL and
+            # Merge missing fields into the saved profile. Only the live
+            # connection determines whether Save will release the Vial pin.
+            saved = request(self.protocol, kb, "ReadSaved")
+            live = request(self.protocol, kb, "Read")
+            if saved[REVISION] != live[REVISION]:
+                raise ValueError("Custom settings changed during restore. Try again.")
+            updated = import_custom(profile, values, saved[OPTIONS], self.skipped)
+            self.custom = updated, saved[REVISION]
+            self.custom_changed = updated != saved[OPTIONS] or updated != live[OPTIONS]
+            self.releasing = (live[OPTIONS][CONNECTION_FLAGS] & INDEPENDENT_VIAL and
                               not updated[CONNECTION_FLAGS] & INDEPENDENT_VIAL)
             if self.skipped:
                 self.partial.add("Custom")

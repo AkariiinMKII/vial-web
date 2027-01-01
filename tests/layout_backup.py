@@ -37,6 +37,7 @@ LIGHTING = {128: [127], 129: [36], 130: [240], 131: [107, 178]}
 class Board:
     def __init__(self):
         self.custom = CUSTOM
+        self.preview = None
         self.combos = bytes([36, 25, 30, 133, 19, 4, 8, 10, 1, 6, 3])
         self.rgb = deepcopy(LIGHTING)
         self.host = bytes((128, 128, 0x2e))
@@ -51,10 +52,10 @@ class Board:
         if message.startswith(AKT_HEADER):
             op = message[5]
             reply[7] = 0
-            assert op in (0, 3, 5, 6)
+            assert op in (0, 3, 5, 6, 19)
             read = 5 if op in (5, 6) else 0
             field, name = (COMBO_FIELDS, "combos") if read else (OPTIONS, "custom")
-            if op != read:
+            if op in (3, 6):
                 assert retries == 1 and len(message) == 32
                 assert message[REVISION] == self.revisions[read]
                 self.writes.append(name)
@@ -62,9 +63,13 @@ class Board:
                     reply[7] = 2
                 else:
                     setattr(self, name, bytes(message[field]))
+                    if op == 3:
+                        self.preview = None
                 if op == self.lost:
                     raise OSError("Lost reply")
-            reply[field] = getattr(self, name)
+            elif op == self.reject:
+                reply[7] = 1
+            reply[field] = self.preview if op == 0 and self.preview is not None else getattr(self, name)
             reply[REVISION] = self.revisions[read]
             reply[HOST] = self.host
         elif message[0] == 8:
@@ -160,24 +165,24 @@ def exercise():
     assert rows(window) == {"Keymap": backup.APPLIED, "Macros": backup.UNCHANGED,
                             "Tap Dance": backup.ABSENT, "Combos": backup.ABSENT,
                             "Mod Combos": backup.APPLIED, "Custom": backup.APPLIED, "Lighting": backup.APPLIED}
-    assert len(board.calls) == 6 + len(board.writes) + 4  # preflight, writes, existing RGB verification
+    assert len(board.calls) == 7 + len(board.writes) + 4  # preflight, writes, existing RGB verification
     window.unlock_ui.assert_called_once()
     assert not kb.restoring_akt_layout
     tick = Mock()
     QTimer.singleShot(0, tick)
     app.processEvents()
     tick.assert_called_once()
-    assert report(window).isVisible() and len(board.calls) == 18
+    assert report(window).isVisible() and len(board.calls) == 19
     assert raw == backup.save_layout(window.keymap_editor)
     board.writes.clear()
     board.calls.clear()
     window.on_layout_loaded(raw)
-    assert board.writes == ["custom"]  # Persist an active Preview, no timer cancellation or RGB rewrite.
+    assert board.writes == ["custom"]  # Save the requested snapshot, no RGB rewrite.
     assert report(window).findChild(QGroupBox).title() == "All settings are up to date"
     assert rows(window)["Custom"] == backup.UNCHANGED
     report(window).findChild(QDialogButtonBox).button(QDialogButtonBox.Ok).click()
     app.sendPostedEvents(None, QEvent.DeferredDelete)
-    assert not window.findChildren(QDialog) and len(board.calls) == 7
+    assert not window.findChildren(QDialog) and len(board.calls) == 8
     assert not warning.called
 
     # A native section may update its cache before send fails. Never
@@ -423,6 +428,55 @@ def feature_changes():
     print("1,024 AKT v1 feature transitions, partial backups and shared flags PASS")
 
 
+def preview_settings():
+    b, k, w = setup()
+    b.custom = DEFAULTS
+    preview = DEFAULTS[:15] + bytes((3, 60))
+    b.preview = preview
+    raw = backup.save_layout(w.keymap_editor)
+    data = json.loads(raw)
+    values = data["akatech"]["custom"]
+    assert values["idle_code"] == 30 and values["independent_vial"] == 0
+    assert b.preview == preview and not b.writes
+    assert [cmd[5] for cmd in b.calls if cmd.startswith(AKT_HEADER)] == [19, 5]
+
+    # Preserve omitted saved settings, but detect a pin release from live state.
+    data["akatech"]["custom"] = {"auto_usb": 0}
+    w.on_layout_loaded(encode(data))
+    assert b.custom == DEFAULTS[:15] + bytes((0, 30)) and b.preview is None
+    assert b.writes == ["custom"] and b.calls[-1][5] == OPCODE["Save"]
+    assert "Reconnect Vial on Bluetooth CH2" in message(w) and not w.rebuild.called
+
+    # Saving the same value as a preview still changes the stored profile.
+    b, k, w = setup()
+    b.preview = DEFAULTS
+    w.on_layout_loaded(raw)
+    assert b.custom == DEFAULTS and rows(w)["Custom"] == backup.APPLIED
+
+    b, k, w = setup()
+    k.layout[0, 0, 0] = "KC_B"
+    def changed(dev, cmd, **kwargs):
+        reply = b.send(dev, cmd, **kwargs)
+        if cmd.startswith(AKT_HEADER) and cmd[5] == 19:
+            b.revisions[0] = b"opt2"
+        return reply
+
+    k.usb_send = changed
+    warning.reset_mock()
+    w.on_layout_loaded(raw)
+    assert warning.called and not b.writes and not w.lock_ui.called
+    assert "changed during restore" in warning.call_args.args[2]
+
+    b, k, w = setup()
+    b.reject = 19
+    warning.reset_mock()
+    assert backup.save_layout(w.keymap_editor) is None and warning.called
+    warning.reset_mock()
+    w.on_layout_loaded(raw)
+    assert warning.called and not b.writes and all(cmd[5] == 19 for cmd in b.calls)
+    print("AKT saved settings, live pin release and conflicting preview revisions PASS")
+
+
 def conflicts():
     b, k, w = setup(PROFILE._replace(flags=PROFILE.flags & ~(akt.BATTERY | akt.BLE_DFU)))
     b.combos = bytes([36, 25, 158, 30, 19, 4, 8, 10, 1, 6, 3])
@@ -532,6 +586,7 @@ if __name__ == "__main__":
         exercise()
         question.return_value = QMessageBox.Yes
         feature_changes()
+        preview_settings()
         conflicts()
     print("AKT .vil layouts, version/model gates, native isolation and interrupted restores PASS")
     lighting()
