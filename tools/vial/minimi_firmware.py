@@ -46,9 +46,9 @@ REASONS = {
 
 UPLOAD_WARNING = "I know the update could fail and leave my keyboard unusable."
 STEPS = {
-    State.READY: (1, "Authorize firmware upload", "Open upload window"),
-    State.RECEIVED: (3, "Restart to test the update", "Restart"),
-    State.TESTING: (4, "Keep this firmware version?", "Keep firmware"),
+    State.READY: (1, "Authorize", "Open upload window"),
+    State.RECEIVED: (3, "Restart", "Restart"),
+    State.TESTING: (4, "Confirm", "Keep firmware"),
 }
 
 
@@ -164,7 +164,7 @@ class DfuUnlock(QDialog):
         self.request = request
         self.operation = "Uf2" if recovery else "DfuAuth"
         self.stage = "uf2_unlock" if recovery else "dfu_unlock"
-        self.title = "Authorize USB bootloader access" if recovery else "Authorize this firmware update"
+        self.title = "Authorize USB bootloader access" if recovery else "Unlock"
         self.reference = challenge_reference(keyboard)
         self.inline_uf2 = recovery and is_akatech_model(keyboard.akt_profile)
         self.decision = None

@@ -25,7 +25,7 @@ app.processEvents()
 
 def check_step(dialog, step):
     heading = dialog.findChild(QLabel, "dfuHeading")
-    assert heading.text() == dialog.windowTitle()
+    assert heading.text() == dialog.windowTitle() == {1: "Authorize", 3: "Restart", 4: "Confirm"}[step]
     assert dialog.steps.accessibleName() == f"Step {step} of 4"
     assert dialog.steps.step == step
     assert dialog.steps.geometry().right() < heading.x()
@@ -661,6 +661,7 @@ kb.config = kb.typing = 1
 page.rebuild(device)
 page.refresh()
 page.start_ble()
+assert page.dialog.windowTitle() == "Unlock"
 page.dialog.poll()
 assert isinstance(page.dialog, firmware.UpgradeDialog)
 check_step(page.dialog, 1)

@@ -189,6 +189,7 @@ async function decisions(firmware, target) {
     assert.equal(answers.at(-1), "cancel");
     assert(!hold.open);
     prompt({stage: "dfu_unlock", seconds: 5});
+    assert.equal(field("h3").textContent, "Unlock");
     assert(field(".primary").hidden && field(".close").textContent === "Close");
     assert.equal(field("progress").ariaLabel, "Unlock progress");
     assert.equal(field("progress").max, 5000);
@@ -355,12 +356,44 @@ async function decisions(firmware, target) {
     now += 10000;
     tick();
     assert.equal(outcomes.length, 4);
+    const primary = field(".primary"), close = field(".close"), input = field("input");
+    function assertEnded() {
+        assert(dialog.open && primary.hidden && primary.disabled && input.disabled);
+        assert.equal(close.textContent, "Close");
+        assert(!close.disabled && output.className === "error");
+        assert.equal(field("time").textContent, "");
+    }
+    for (const reason of ["timeout", "idle", "no_service"]) {
+        const events = [];
+        prompt({stage: "upload_select", seconds: 1});
+        context.module.exports.show(id, "0.1.0+34", false, null, event => events.push(event));
+        assert(!primary.hidden && primary.disabled && close.textContent === "Cancel");
+        let settle;
+        input.files = [{name: "late.bin", size: 1024, arrayBuffer: () => new Promise(done => { settle = done; })}];
+        const pending = input.onchange();
+        if (reason === "timeout") {
+            now += 1000;
+            tick();
+        } else prompt({stage: reason, seconds: 0});
+        assertEnded();
+        settle(new Uint8Array(1024).buffer);
+        await pending;
+        prompt({stage: "upload_select", seconds: 10});
+        assertEnded();
+        assert.match(output.textContent, reason === "no_service" ? /unavailable/ : /window is closed/);
+        close.onclick();
+        assert.deepEqual(events, ["cancelled"]);
+    }
+    show(3, true, 0);
+    assert(!primary.hidden && primary.textContent === "Restart");
+    closeDecision();
     for (const usb of [true, false]) {
         const events = [];
         context.module.exports.show("1011121314151618", "0.1.0+34", usb, null, event => events.push(event));
         assert.equal(field(".file-name").textContent, "or drag & drop here");
-        assert.equal(field("h3").textContent, "Upload firmware");
+        assert.equal(field("h3").textContent, "Upload");
         assert.equal(field(".primary").textContent, "Upload");
+        assert(!primary.hidden && close.textContent === "Cancel");
         assert(field(".replace").hidden && !field(".replace").onclick);
         assert(field(".discard").hidden && !field(".discard").onclick);
         assert.equal(field("progress").max, 1);
@@ -417,11 +450,22 @@ async function decisions(firmware, target) {
         const openWindow = key => client.show(key, "0.0.0+0", usb, send, event => notices.push(event), target);
         openWindow(windowId);
         dialog.open = true;
-        const input = field("input");
+        for (const [files, reason] of [
+            [[new File([], "wrong.uf2")], "Firmware updates require a signed .bin file."],
+            [[new File([], "a.bin"), new File([], "b.bin")], "Vial can check only one firmware file at a time."],
+            [[new File([], "empty.bin")], "The file is too small to contain signed firmware."],
+        ]) {
+            input.files = files;
+            await input.onchange();
+            assert.equal(output.textContent, reason);
+            assert.equal(output.className, "error");
+            assert(field(".primary").disabled && !input.disabled && !field(".close").disabled);
+            assert(!primary.hidden && close.textContent === "Cancel");
+        }
         input.files = [new File([firmware], "update.signed.bin")];
         await input.onchange();
         assert.equal(output.className, "ready");
-        assert.match(output.textContent, /ready to upload/i);
+        assert.equal(output.textContent, "Ready to upload.");
         assert(!field(".primary").disabled);
         const previous = input.files;
         const drag = {dataTransfer: {types: ["Files"], files: []}, target: field(".file-name"),
@@ -441,6 +485,7 @@ async function decisions(firmware, target) {
         assert(drag.prevented && input.files === previous && !field(".primary").disabled);
         const pending = field(".primary").onclick();
         assert(input.disabled && field(".primary").disabled);
+        assert(!primary.hidden && close.textContent === "Stop");
         drag.target = input;
         dialog.ondrop(drag);
         assert.equal(input.files, previous);
@@ -452,6 +497,7 @@ async function decisions(firmware, target) {
         assert.deepEqual(notices, []);
         assert.equal(output.className, "error");
         assert(!input.disabled && !field(".primary").disabled);
+        assert(!primary.hidden && close.textContent === "Cancel" && timer.textContent);
         assert(checklist.hidden);
         if (usb) {
             authorize = true;
@@ -462,6 +508,7 @@ async function decisions(firmware, target) {
             assert.equal(upload.className, "pending");
             assert.equal(restart.className, "pending");
             assert.equal(output.textContent, "No first reply");
+            assertEnded();
         } else {
             assert.match(output.textContent, /No keyboard selected/);
             field(".close").onclick();
@@ -476,10 +523,121 @@ async function decisions(firmware, target) {
             dialog.open = true;
             client.prompt({stage: "no_service", seconds: 0});
             assert(input.disabled && field(".primary").disabled);
-            assert.match(output.textContent, /BLE update discovery failed/);
+            assert.match(output.textContent, /BLE update service is unavailable/);
             assert.equal(output.className, "error");
+            assertEnded();
         }
-        dialog.open = false;
+        close.onclick();
+
+        const choose = async callback => {
+            client.prompt({stage: "upload_select", seconds: 1});
+            client.show(windowId, "0.0.0+0", usb, callback, event => notices.push(event), target);
+            input.files = [new File([firmware], "update.signed.bin")];
+            await input.onchange();
+            assert(!primary.hidden && !primary.disabled && close.textContent === "Cancel");
+        };
+        // A suspended tab can miss the last tick. Do not send BeginUpload.
+        await choose(() => assert.fail("Expired upload"));
+        now += 1001;
+        await primary.onclick();
+        assertEnded();
+        close.onclick();
+        // A mismatched reply is inconclusive. A matching rejection ends this
+        // attempt, even if the Bluetooth chooser was cancelled first.
+        let wrongSequence = true;
+        await choose(async request => {
+            await Promise.resolve();
+            const reply = request.slice();
+            if (wrongSequence) reply[6]++;
+            reply[7] = 1;
+            return reply;
+        });
+        await primary.onclick();
+        assert(!primary.hidden && !primary.disabled && close.textContent === "Cancel");
+        assert.match(output.textContent, /could not verify/);
+        wrongSequence = false;
+        await primary.onclick();
+        assertEnded();
+        assert.match(output.textContent, /denied upload authorization/);
+        close.onclick();
+
+        if (usb) {
+            await choose(async request => {
+                if (request[5] === 10) {
+                    now += 181000;
+                    client.prompt({stage: "upload_select", seconds: 0});
+                    assert(!primary.hidden && close.textContent === "Stop");
+                    close.onclick();
+                    throw new Error("Stopped");
+                }
+                const reply = request.slice();
+                reply[7] = 0;
+                return reply;
+            });
+            await primary.onclick();
+            assertEnded();
+            assert.equal(slot.lastElementChild.textContent, "Stopped");
+        } else {
+            const edgeId = "1011121314151622";
+            client.prompt({stage: "upload_select", seconds: 1});
+            client.show(edgeId, "0.0.0+0", false, send, event => notices.push(event), target);
+            input.files = [new File([firmware], "update.signed.bin")];
+            await input.onchange();
+            const edgeClick = primary.onclick();
+            now += 1200; // Chooser cancelled after the old timer but before the new status.
+            await edgeClick;
+            assert(!primary.hidden && !primary.disabled && close.textContent === "Cancel");
+            assert.equal(timer.textContent, "");
+            client.prompt({stage: "upload_select", seconds: 57});
+            assert.match(timer.textContent, /^0:57 /);
+            await primary.onclick();
+            assert.match(timer.textContent, /^0:57 /); // Retrying must not extend the grace period.
+            now += 57000;
+            tick();
+            assertEnded();
+            close.onclick();
+
+            // A browser discovery miss can occur while the firmware still
+            // accepts this window. Retry only on click and check the peer again.
+            let attempts = 0;
+            const missing = async () => { throw new DOMException("missing", "NotFoundError"); };
+            const server = {getPrimaryService: missing};
+            context.navigator.bluetooth.requestDevice = async () => ({gatt: {connect: async () => server}});
+            await choose(request => {
+                assert.equal(request[5], 13);
+                assert.equal(Buffer.from(request.subarray(8, 16)).toString("hex"), windowId);
+                attempts++;
+                return send(request);
+            });
+            const selected = input.files[0];
+            await primary.onclick();
+            assert.match(output.textContent, /service not found.*No image sent/);
+            assert(!primary.hidden && !primary.disabled && !input.disabled && close.textContent === "Cancel");
+            assert.equal(input.files[0], selected);
+            assert.equal(attempts, 1);
+
+            server.getPrimaryService = async () => ({
+                async getCharacteristic(uuid) {
+                    assert(uuid.startsWith("64ea")); // Only the window ID, never SMP.
+                    return {readValue: async () => new DataView(new ArrayBuffer(8))};
+                }
+            });
+            client.prompt({stage: "upload_select", seconds: 35});
+            await primary.onclick();
+            assert.match(output.textContent, /Wrong keyboard/);
+            assert.match(timer.textContent, /^0:35 /);
+            assert(!primary.disabled && checklist.hidden);
+
+            server.getPrimaryService = async () => {
+                client.prompt({stage: "no_service", seconds: 0});
+                return missing();
+            };
+            await primary.onclick();
+            assert.equal(attempts, 3);
+            assertEnded();
+            assert.match(output.textContent, /BLE update service is unavailable/);
+        }
+        close.onclick();
     }
 }
 
@@ -553,11 +711,11 @@ async function test() {
     const header = new Uint8Array(28);
     header.set([0, 1, 0, 0, 17, 0, 0, 0], 20);
     assert.equal(client.checkVersion(header, "0.1.0+16"), "0.1.0+17");
-    assert.throws(() => client.checkVersion(header, "0.1.0+17"), /newer/);
+    assert.throws(() => client.checkVersion(header, "0.1.0+17"), /already installed/);
     let displayed;
-    assert.throws(() => client.checkVersion(header, "0.1.0+18", label => { displayed = label; }), /newer/);
+    assert.throws(() => client.checkVersion(header, "0.1.0+18", label => { displayed = label; }), /older/);
     assert.equal(displayed, "0.1.0+17");
-    assert.throws(() => client.checkVersion(header, "0.2.0+1"), /newer/);
+    assert.throws(() => client.checkVersion(header, "0.2.0+1"), /older/);
     assert.throws(() => client.checkVersion(header, "Not reported"), /installed/);
     header.set([1, 0, 1, 2, 1, 0, 0, 1], 20);
     assert.equal(client.checkVersion(header, "0.9.0+99"), "1.0.513+16777217");
@@ -565,15 +723,18 @@ async function test() {
 
     if (firmware) {
         assert.deepEqual(await client.readImage(file(bytes), target), bytes);
-        await assert.rejects(client.readImage(file(bytes), "aa".repeat(16)), /different bootloader/);
-        await assert.rejects(client.readImage(file(bytes)), /Missing keyboard update target/);
+        await assert.rejects(client.readImage(file(bytes), "aa".repeat(16)), /does not match the keyboard’s bootloader/);
+        await assert.rejects(client.readImage(file(bytes)), /valid update target/);
         const corrupt = bytes.slice();
         corrupt[515] ^= 1;
-        await assert.rejects(client.readImage(file(corrupt)), /digest mismatch/);
-        await assert.rejects(client.readImage(file(bytes.slice(0, -1))));
+        await assert.rejects(client.readImage(file(corrupt)), /do not match the stored checksum/);
+        await assert.rejects(client.readImage(file(bytes.slice(0, -1))), /incomplete or damaged/);
     }
-    await assert.rejects(client.readImage(file(new Uint8Array(1024))));
-    await assert.rejects(client.readImage(file(new Uint8Array(0x5f001))));
+    await assert.rejects(client.readImage(file(new Uint8Array(1024))), /supported MCUboot format/);
+    await assert.rejects(client.readImage(file(new Uint8Array(0x5f001))), /380 KiB limit/);
+    await assert.rejects(client.readImage(file(new Uint8Array(516))), /too small/);
+    await assert.rejects(client.readImage({size: 1024, async arrayBuffer() { throw new Error("private path"); }}),
+        /Vial could not open this firmware file/);
 
     let offset = 0, count = 0, notifications = false;
     const smp = new EventTarget();

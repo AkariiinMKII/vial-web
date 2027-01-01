@@ -33,15 +33,22 @@ const MiniMiDfu = (() => {
     // Check the signed package structure and payload digest. MCUboot verifies
     // the actual signing key and signature before running a trial.
     async function readImage(file, target) {
-        const invalid = "Choose a signed MCUboot .bin file for this keyboard.";
-        requireValid(file && file.size > 516 && file.size <= MAX_SIZE, invalid);
-        const bytes = new Uint8Array(await file.arrayBuffer());
+        const invalid = "The firmware file is incomplete or damaged.";
+        requireValid(file && file.size > 516, "The file is too small to contain signed firmware.");
+        requireValid(file.size <= MAX_SIZE, `The firmware exceeds the ${MAX_SIZE / 1024} KiB limit.`);
+        let bytes;
+        try {
+            bytes = new Uint8Array(await file.arrayBuffer());
+        } catch {
+            throw new Error("Vial could not open this firmware file.");
+        }
         const view = new DataView(bytes.buffer);
         const u16 = offset => view.getUint16(offset, true);
         const u32 = offset => view.getUint32(offset, true);
         const end = 512 + u32(12);
-        requireValid(u32(0) === 0x96f3b83d && u16(8) === 512 && !u16(10) && !u32(16)
-            && end + 4 <= bytes.length && u16(end) === 0x6907 && end + u16(end + 2) === bytes.length, invalid);
+        requireValid(u32(0) === 0x96f3b83d && u16(8) === 512 && !u16(10) && !u32(16),
+            "This file does not use a supported MCUboot format.");
+        requireValid(end + 4 <= bytes.length && u16(end) === 0x6907 && end + u16(end + 2) === bytes.length, invalid);
         const fields = new Map();
         for (let i = end + 4; i < bytes.length;) {
             requireValid(i + 4 <= bytes.length, invalid);
@@ -52,18 +59,25 @@ const MiniMiDfu = (() => {
             i += length;
         }
         requireValid(fields.get(1)?.length === 32 && fields.get(0x10)?.length === 32
-            && fields.get(0x22)?.length > 0, invalid);
-        const hash = new Uint8Array(await crypto.subtle.digest("SHA-256", bytes.subarray(0, end)));
-        requireValid(hash.every((v, i) => fields.get(0x10)[i] === v), "Image digest mismatch.");
+            && fields.get(0x22)?.length > 0, "The firmware is missing required signing information.");
+        let hash;
+        try {
+            hash = new Uint8Array(await crypto.subtle.digest("SHA-256", bytes.subarray(0, end)));
+        } catch {
+            throw new Error("The browser could not calculate the firmware checksum.");
+        }
+        requireValid(hash.every((v, i) => fields.get(0x10)[i] === v),
+            "The firmware contents do not match the stored checksum.");
         // A matching loader fingerprint catches wrong-board files before slot erase.
         // MCUboot still verifies the signature independently on the keyboard.
-        requireValid(/^[0-9a-f]{32}$/.test(target) && !/^0+$/.test(target), "Missing keyboard update target.");
+        requireValid(/^[0-9a-f]{32}$/.test(target) && !/^0+$/.test(target),
+            "The keyboard did not report a valid update target.");
         const prefix = Uint8Array.from(target.match(/../g), pair => parseInt(pair, 16));
         const body = bytes.subarray(512, end);
         let offset = body.indexOf(prefix[0]);
         while (offset >= 0 && !prefix.every((byte, i) => body[offset + i] === byte))
             offset = body.indexOf(prefix[0], offset + 1);
-        requireValid(offset >= 0, "This firmware targets a different bootloader. Choose a matching image.");
+        requireValid(offset >= 0, "This firmware does not match the keyboard’s bootloader.");
         return bytes;
     }
 
@@ -120,13 +134,18 @@ const MiniMiDfu = (() => {
         });
     }
 
+    // Only definitive failures end selection. Transport errors before the
+    // first write can be retried while the keyboard still accepts uploads.
+    class UploadUnavailable extends Error {}
+
     async function upload(server, windowId, bytes, progress, signal, onStart = () => {}) {
         let service;
         try {
             service = await server.getPrimaryService(SERVICE);
         } catch (error) {
             if (error.name !== "NotFoundError") throw error;
-            throw new Error("BLE update service not found. No image sent. Check the installed firmware and reconnect.");
+            // A browser lookup can fail while the keyboard still accepts uploads.
+            throw new Error("BLE update service not found. No image sent. Try again or reconnect the keyboard.");
         }
         const id = await (await service.getCharacteristic(WINDOW)).readValue();
         let hex = "";
@@ -165,9 +184,10 @@ const MiniMiDfu = (() => {
         const id = windowId.match(/../g).map(pair => parseInt(pair, 16));
         request.set([...AKT_HEADER, 13, hidSequence++, 255, ...id]);
         const reply = await send(request);
-        requireValid(reply.length === 32 && reply[7] === 0 &&
+        requireValid(reply.length === 32 && reply[7] !== 255 &&
             request.subarray(0, 7).every((b, i) => reply[i] === b),
-            "Upload authorization expired. Check the keyboard and start again.");
+            "Vial could not verify upload authorization.");
+        if (reply[7] !== 0) throw new UploadUnavailable("The keyboard denied upload authorization.");
     }
 
     // AKT 10 transports the same SMP packet through the existing 32-byte Vial HID endpoint.
@@ -211,14 +231,14 @@ const MiniMiDfu = (() => {
     // Match img_mgmt_vercmp, including the MCUboot build number.
     function checkVersion(bytes, installed, onVersion = () => {}) {
         const current = versionPattern.exec(installed);
-        requireValid(current, "Cannot read the installed firmware version. Reconnect and try again.");
+        requireValid(current, "Vial could not read the installed firmware version.");
         const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
         const next = [bytes[20], bytes[21], view.getUint16(22, true), view.getUint32(24, true)];
         const label = next.slice(0, 3).join(".") + "+" + next[3];
         onVersion(label);
         const diff = next.findIndex((value, i) => value !== Number(current[i + 1]));
-        requireValid(diff >= 0 && next[diff] > Number(current[diff + 1]),
-            "Choose a newer firmware image.");
+        requireValid(diff >= 0, "This firmware version is already installed.");
+        requireValid(next[diff] > Number(current[diff + 1]), "This firmware is older than the installed version.");
         return label;
     }
 
@@ -335,14 +355,15 @@ const MiniMiDfu = (() => {
 
     const titles = {
         unlock: "Unlock the keyboard",
-        dfu_unlock: "Authorize this firmware update",
+        dfu_unlock: "Unlock",
         uf2_unlock: "Authorize USB bootloader access"
     };
     let phase = "idle";
     let transferring = false;
     let clock;
-    let deadline;
+    let deadline = 0;
     const uploadPhase = () => phase === "upload_select";
+    const uploadExpired = () => !uploadPhase() || (deadline !== null && performance.now() >= deadline);
 
     let currentDecision;
     function closeDecision(token) {
@@ -489,6 +510,7 @@ const MiniMiDfu = (() => {
             revert.onclick = revert.hidden ? null : () => finish("rollback");
         }
         proceed.textContent = action;
+        if (restart) proceed.hidden = false;
         proceed.disabled = !!warning;
         cancel.textContent = "Cancel";
         cancel.onclick = () => finish("cancel");
@@ -580,9 +602,9 @@ const MiniMiDfu = (() => {
         return true;
     }
 
-    const uploadClosed = "Upload window closed. Close this dialog and refresh the firmware status.";
+    const uploadClosed = "The upload window is closed.";
 
-    const discoveryFailed = "BLE update discovery failed. Close this dialog, refresh and retry.";
+    const discoveryFailed = "The keyboard’s BLE update service is unavailable.";
 
     function setUploadStatus(output, message, state = "") {
         output.className = state;
@@ -592,6 +614,34 @@ const MiniMiDfu = (() => {
     function setUploadStep(row, state, detail) {
         row.className = state;
         row.lastElementChild.textContent = detail;
+    }
+
+    function endUpload(dialog, message) {
+        clearInterval(clock);
+        dialog.querySelector("time").textContent = "";
+        dialog.querySelector("input").disabled = true;
+        const start = dialog.querySelector(".primary");
+        start.disabled = start.hidden = true;
+        dialog.querySelector(".close").textContent = "Close";
+        setUploadStatus(dialog.querySelector("output"), message, "error");
+    }
+
+    function showUploadTime(dialog) {
+        clearInterval(clock);
+        const time = dialog.querySelector("time");
+        const tick = () => {
+            const left = Math.max(0, Math.ceil((deadline - performance.now()) / 1000));
+            if (!left) {
+                clearInterval(clock);
+                time.textContent = "";
+                if (dialog.open && !dialog.querySelector("input").disabled) endUpload(dialog, uploadClosed);
+                return;
+            }
+            const remaining = Math.floor(left / 60) + ":" + String(left % 60).padStart(2, "0");
+            time.textContent = remaining + " left to choose file and upload";
+        };
+        clock = setInterval(tick, 250);
+        tick();
     }
 
     function prompt({stage, seconds, reference}) {
@@ -615,28 +665,18 @@ const MiniMiDfu = (() => {
         }
         if (stage === "idle" || stage === "no_service") {
             if (upload.open && !upload.querySelector("input").disabled) {
-                const message = stage === "no_service" ? discoveryFailed : uploadClosed;
-                setUploadStatus(upload.querySelector("output"), message, "error");
-                upload.querySelector("input").disabled = true;
-                upload.querySelector(".primary").disabled = true;
+                endUpload(upload, stage === "no_service" ? discoveryFailed : uploadClosed);
             }
             return;
         }
         if (uploading) {
-            const time = upload.querySelector("time");
             deadline = performance.now() + seconds * 1000;
-            if (transferring || !seconds) {
-                time.textContent = "";
+            // Zero means a transfer is in progress, not an expired selection.
+            if (transferring || !seconds || (upload.open && upload.querySelector(".primary").hidden)) {
+                upload.querySelector("time").textContent = "";
                 return;
             }
-            const tick = () => {
-                const left = Math.max(0, Math.ceil((deadline - performance.now()) / 1000));
-                if (!left) clearInterval(clock);
-                const remaining = Math.floor(left / 60) + ":" + String(left % 60).padStart(2, "0");
-                time.textContent = left ? remaining + " left to choose file and upload" : "";
-            };
-            clock = setInterval(tick, 250);
-            tick();
+            showUploadTime(upload);
             return;
         }
         if (!changed || !Object.hasOwn(titles, stage)) return;
@@ -696,10 +736,11 @@ const MiniMiDfu = (() => {
         const showSelection = (version = "pending") => showVersions(dialog, installed, version);
         showSelection();
         const progress = dialog.querySelector("progress");
-        setStep(dialog, 2, "Upload firmware");
+        setStep(dialog, 2, "Upload");
         progress.max = 1;
         progress.ariaLabel = "Firmware upload progress";
         start.textContent = "Upload";
+        start.hidden = false;
         let controller;
         function dismiss() {
             if (controller) return controller.abort();
@@ -711,7 +752,7 @@ const MiniMiDfu = (() => {
             event.preventDefault();
             dismiss();
         };
-        close.textContent = "Close";
+        close.textContent = "Cancel";
         file.value = "";
         showFileName();
         file.disabled = false;
@@ -740,25 +781,28 @@ const MiniMiDfu = (() => {
             file.dispatchEvent(new Event("change"));
         };
         file.onchange = async () => {
+            if (!dialog.open || file.disabled) return;
             const selected = file.files[0];
             image = undefined;
             showSelection();
             start.disabled = true;
             progress.value = 0;
             if (file.files.length !== 1 || !/\.bin$/i.test(selected.name)) {
+                const reason = file.files.length !== 1 ? "Vial can check only one firmware file at a time."
+                    : "Firmware updates require a signed .bin file.";
                 file.value = "";
                 showFileName();
-                setUploadStatus(status, "Choose one signed .bin file.", "error");
+                setUploadStatus(status, reason, "error");
                 return;
             }
             showFileName(selected.name);
-            setUploadStatus(status, "Checking firmware image…");
+            setUploadStatus(status, "Checking firmware…");
             try {
                 const bytes = await readImage(selected, target);
                 if (!dialog.open || file.disabled || file.files[0] !== selected) return;
                 selectedVersion = checkVersion(bytes, installed, showSelection);
                 image = bytes;
-                setUploadStatus(status, "Firmware package ready to upload.", "ready");
+                setUploadStatus(status, "Ready to upload.", "ready");
                 start.disabled = false;
             } catch (error) {
                 if (dialog.open && !file.disabled && file.files[0] === selected) {
@@ -769,12 +813,13 @@ const MiniMiDfu = (() => {
         progress.value = 0;
         setUploadStatus(status, "");
         start.onclick = async () => {
-            if (!image || controller) return;
-            if (!uploadPhase() || performance.now() >= deadline) {
-                setUploadStatus(status, uploadClosed, "error");
+            if (!dialog.open || start.disabled || !image || controller) return;
+            if (uploadExpired()) {
+                endUpload(dialog, uploadClosed);
                 return;
             }
             // A cancelled Bluetooth chooser can be retried in the same window.
+            const firstAttempt = submittedWindow !== windowId;
             submittedWindow = windowId;
             transferring = true;
             clearInterval(clock);
@@ -802,7 +847,12 @@ const MiniMiDfu = (() => {
                     uploadedPercent = percent;
                     setUploadStep(firmware, percent === 100 ? "ready" : "active", percent + "%");
                 };
-                const started = beginUpload(send, windowId);
+                const selectionDeadline = deadline;
+                const started = beginUpload(send, windowId).then(() => {
+                    // The keyboard replaces the selection timer on first acceptance.
+                    // Wait for its next status instead of reusing or extending that timer.
+                    if (!usb && firstAttempt && deadline === selectionDeadline) deadline = null;
+                });
                 if (usb) {
                     await started;
                     controller.signal.throwIfAborted();
@@ -810,11 +860,16 @@ const MiniMiDfu = (() => {
                     await uploadUsb(send, windowId, image, update, controller.signal);
                 } else {
                     // requestDevice needs a direct user gesture on the browser main thread.
-                    const [device] = await Promise.all([navigator.bluetooth.requestDevice({
+                    const choice = navigator.bluetooth.requestDevice({
                         // A paired HID entry alone may have no usable GATT connection.
                         // Check the HID window ID over GATT before writing the first chunk.
                         filters: [{services: [SERVICE]}]
-                    }), started]);
+                    }).catch(async error => {
+                        // An early chooser cancellation must not mask a refusal.
+                        await started;
+                        throw error;
+                    });
+                    const [device] = await Promise.all([choice, started]);
                     controller.signal.throwIfAborted();
                     stage = "connect";
                     setUploadStatus(status, "Connecting to the Bluetooth GATT service…");
@@ -824,37 +879,38 @@ const MiniMiDfu = (() => {
                     setUploadStatus(status, "Checking the BLE update service and upload window…");
                     await upload(server, windowId, image, update, controller.signal, beginTransfer);
                 }
+                controller.signal.throwIfAborted();
                 setUploadStatus(status, "Waiting for the keyboard to confirm receipt…");
-                if (!controller.signal.aborted) {
-                    try {
-                        sessionStorage.setItem(versionsKey, JSON.stringify({windowId, installed, selected: selectedVersion}));
-                    } catch { /* A missing display label must not interrupt DFU. */ }
-                    dialog.dataset.completedWindow = windowId;
-                    notify("completed");
-                }
+                close.textContent = "Close";
+                try {
+                    sessionStorage.setItem(versionsKey, JSON.stringify({windowId, installed, selected: selectedVersion}));
+                } catch { /* A missing display label must not interrupt DFU. */ }
+                dialog.dataset.completedWindow = windowId;
+                notify("completed");
             } catch (error) {
                 if (stage === "transfer" && uploadedPercent !== 100) {
                     const failure = controller.signal.aborted ? "Stopped" : "Failed";
                     if (uploadedPercent === undefined) setUploadStep(slot, "error", failure);
                     else setUploadStep(firmware, "error", failure + " at " + uploadedPercent + "%");
                 }
-                if (phase === "no_service") {
-                    setUploadStatus(status, discoveryFailed, "error");
-                } else if (stage === "picker" && error.name === "NotFoundError") {
+                const message = error.message || "Transfer stopped. Check the keyboard before retrying.";
+                if (phase === "no_service") return endUpload(dialog, discoveryFailed);
+                if (stage === "transfer" || error instanceof UploadUnavailable) return endUpload(dialog, message);
+                if (uploadExpired()) return endUpload(dialog, uploadClosed);
+                if (stage === "picker" && error.name === "NotFoundError") {
                     setUploadStatus(status, "No keyboard selected. Retry while the timer is running. If the list stays empty, check that the keyboard is advertising the DFU service.", "error");
                 } else if (stage === "connect") {
                     setUploadStatus(status, "Bluetooth GATT connection failed. No image sent. " + error.message, "error");
                 } else {
-                    setUploadStatus(status, error.message || "Transfer stopped. Check the keyboard before retrying.", "error");
+                    setUploadStatus(status, message, "error");
                 }
-                if (stage !== "transfer" && uploadPhase() && performance.now() < deadline) {
-                    file.disabled = start.disabled = false;
-                }
+                file.disabled = start.disabled = false;
+                close.textContent = "Cancel";
+                if (deadline !== null) showUploadTime(dialog);
             } finally {
                 // Leave the OS-owned HID connection intact.
                 transferring = false;
                 controller = null;
-                close.textContent = "Close";
             }
         };
         dialog.showModal();

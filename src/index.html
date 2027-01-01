@@ -173,7 +173,7 @@ body {
     height: 2px;
     background: #818992;
 }
-.dfu-steps [aria-current], .upload-checklist .active::before {
+.dfu-steps [aria-current] {
     color: #142535;
     background: #80cbff;
     box-shadow: none;
@@ -331,6 +331,12 @@ body {
 .upload-checklist li + li { margin-top: 6px; }
 .upload-checklist .pending { color: #b4bac3; }
 .upload-checklist .pending::before, .upload-checklist .active::before { content: ""; }
+/* Match the active ring and center dot in the Qt restore checklist. */
+.upload-checklist .active::before {
+    color: #80cbff;
+    box-shadow: inset 0 0 0 1px currentColor;
+    background: radial-gradient(circle closest-side, currentColor 45%, transparent 55%);
+}
 .upload-checklist .error::before {
     content: "×";
     background: #492d32;
@@ -401,7 +407,7 @@ body {
             <div class="dfu-steps" role="img" aria-label="Step 3 of 4">
                 <span></span><span></span><span aria-current="step"></span><span></span>
             </div>
-            <h3>Reconnecting to keyboard…</h3>
+            <h3>Reconnecting…</h3>
         </header>
         <p class="dfu-notice">Do not close this tab or disconnect the keyboard.</p>
         <p id="connection_error" role="alert" hidden></p>
@@ -463,7 +469,7 @@ body {
     </div>
 </dialog>
 <dialog class="dfu-dialog" id="dfu_rollback" aria-labelledby="rollback_title" closedby="none">
-    <h3 id="rollback_title">The keyboard is restarting...</h3>
+    <h3 id="rollback_title">Rolling back…</h3>
     <p>The previous firmware will be restored after the restart. Please keep the keyboard powered on.</p>
     <p id="rollback_countdown" role="timer"></p>
 </dialog>
@@ -492,7 +498,7 @@ body {
         <div class="dfu-steps" role="img" aria-label="Step 2 of 4">
             <span></span><span aria-current="step"></span><span></span><span></span>
         </div>
-        <h3 id="ble_dfu_title">Upload firmware</h3>
+        <h3 id="ble_dfu_title">Upload</h3>
     </header>
     <div class="dfu-versions" aria-live="polite" hidden></div>
     <label>
@@ -513,7 +519,7 @@ body {
         <button class="discard" hidden>Discard</button>
         <button class="replace" hidden>Replace</button>
         <button class="primary" disabled>Upload</button>
-        <button class="close">Close</button>
+        <button class="close">Cancel</button>
     </div>
 </dialog>
 <script src="ble-dfu-@UNIQVER@.js"></script>
