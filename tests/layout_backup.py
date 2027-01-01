@@ -517,6 +517,73 @@ def conflicts():
     print("AKT battery shortcut conflict, User key remapping and missing presets PASS")
 
 
+def user_key_metadata():
+    def keyboard(names):
+        b, k, w = setup()
+        k.custom_keycodes = [{"name": name} for name in names]
+        recreate_keyboard_keycodes(k)
+        k.encoder_count = 1
+        k.encoder_layout = {(0, 0, 0): "KC_B", (0, 0, 1): "KC_C"}
+        return b, k, w
+
+    # The same slot can be harmless on one build and destructive on another.
+    names = ["TD_USB_BLE", "TD_BT_CLR"]
+    missing = object()
+    for source in (None, [], names[:1], ["", ""], ["TD_BT_CLR"] * 2, ["A", "UNKNOWN"], missing):
+        b, k, w = keyboard(names)
+        data = json.loads(backup.save_layout(w.keymap_editor))
+        if source is missing:
+            del data["akatech"]["user_keys"]
+        else:
+            data["akatech"]["user_keys"] = source
+        data["layout"][0][0][0] = "USER01"
+        data["encoder_layout"][0][0][0] = "USER01"
+        data["macro"] = [[["down", "KC_A", "USER01"], ["up", "USER01", "KC_A"]]]
+        data["tap_dance"] = [["USER01", "KC_NO", "KC_NO", "KC_NO", 300]]
+        data["combo"] = [["KC_A", "KC_B", "KC_NO", "KC_NO", "USER01"]]
+        b.custom = DEFAULTS
+        question.reset_mock()
+        question.return_value = QMessageBox.No
+        w.on_layout_loaded(encode(data))
+        assert question.called and not b.writes and not w.lock_ui.called, source
+        assert question.call_args.args[-1] == QMessageBox.No
+        question.return_value = QMessageBox.Yes
+        w.on_layout_loaded(encode(data))
+        assert k.layout[0, 0, 0] == "KC_A" and k.encoder_layout[0, 0, 0] == "KC_B"
+        assert b.writes == ["custom"] and b.custom == CUSTOM
+        assert all(rows(w)[name][0] == backup.PARTIAL for name in ("Keymap", "Macros", "Tap Dance", "Combos"))
+
+    # Equal name lists do not prove that all referenced slots exist or are unique.
+    for target, key in ((names, "USER02"), (names, "USER63"), (names, 0x7e02),
+                        (names, "0x7e02"), (["A", "A"], "USER01"), (["A", ""], "USER01")):
+        b, k, w = keyboard(target)
+        data = json.loads(backup.save_layout(w.keymap_editor))
+        data["layout"][0][0][0] = key
+        w.on_layout_loaded(encode(data))
+        assert rows(w)["Keymap"][0] == backup.PARTIAL and k.layout[0, 0, 0] == "KC_A", key
+
+    # Translate by name, even for raw keycodes accepted by Vial. A delay is not a key.
+    b, k, w = keyboard(names)
+    data = json.loads(backup.save_layout(w.keymap_editor))
+    data["akatech"]["user_keys"] = names[::-1]
+    data["layout"][0][0][0] = "USER01"
+    data["tap_dance"] = [[0x7e00, "0x7e01", "USER00", "TD_USB_BLE", 0x7e00]]
+    k.tap_dance_count = 1
+    k.tap_dance_entries = [("KC_A",) * 4 + (300,)]
+    question.reset_mock()
+    w.on_layout_loaded(encode(data))
+    assert not question.called and k.layout[0, 0, 0] == "USER00"
+    assert list(k.tap_dance_entries[0]) == ["USER01", "USER00", "USER01", "USER00", 0x7e00]
+
+    for invalid in ("TD_BT_CLR", [1], ["A"] * 65):
+        data["akatech"]["user_keys"] = invalid
+        b.writes.clear()
+        warning.reset_mock()
+        w.on_layout_loaded(encode(data))
+        assert warning.called and not b.writes and not question.called
+    print("AKT missing, truncated, ambiguous and malformed User key tables PASS")
+
+
 def lighting():
     b, k, _ = setup()
     device = VialKeyboard({"vendor_id": 1, "product_id": 2})
@@ -588,5 +655,6 @@ if __name__ == "__main__":
         feature_changes()
         preview_settings()
         conflicts()
+        user_key_metadata()
     print("AKT .vil layouts, version/model gates, native isolation and interrupted restores PASS")
     lighting()

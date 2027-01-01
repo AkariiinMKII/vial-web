@@ -12,6 +12,7 @@ from editor.minimi_protocol import (
     LAYER3_COLOR, LAYER3_OUTPUT, OPTIONS, REVISION, RGB, TIMEOUT_DISABLED, MiniMiProtocol,
     custom_mask, decode_mapping, lighting_write, supports_akt, write_payload,
 )
+from keycodes.keycodes import Keycode
 from protocol.constants import (
     CMD_VIA_LIGHTING_GET_VALUE, CMD_VIA_LIGHTING_SAVE, CMD_VIA_LIGHTING_SET_VALUE,
     QMK_RGBLIGHT_BRIGHTNESS, QMK_RGBLIGHT_COLOR, QMK_RGBLIGHT_EFFECT, QMK_RGBLIGHT_EFFECT_SPEED,
@@ -21,6 +22,7 @@ from protocol.constants import (
 # keyboard definition. In particular HOST, revisions and grants are session data.
 FEATURES = CUSTOM | COMBOS | RGB
 VERSION = AKT_HEADER[-1]
+USER_SLOTS = 64
 COLOR = range(1, 15)
 LOCK = (0, 1, 2, 4, 8, 16)
 FLAG = (0, 1)
@@ -189,7 +191,7 @@ def request(protocol, kb, action, payload=b""):
 
 
 def user_key_names(kb):
-    return [entry.get("name") or "" for entry in (kb.custom_keycodes or [])[:64]]
+    return [entry.get("name") or "" for entry in (kb.custom_keycodes or [])[:USER_SLOTS]]
 
 
 def save_layout(editor):
@@ -347,17 +349,30 @@ class RestorePlan:
         self.results[name] = INCOMPLETE if name in self.partial else (APPLIED if changed else UNCHANGED)
         self.active = None
 
-    def prepare_user_keys(self, data, raw):
+    def prepare_user_keys(self, data):
         source = data["akatech"].get("user_keys")
         target = user_key_names(self.kb)
-        if source is None or source == target:
-            return raw
-        check(isinstance(source, list) and len(source) <= 64
+        if source is None:
+            source = []
+        check(isinstance(source, list) and len(source) <= USER_SLOTS
               and all(isinstance(key, str) for key in source), "User keys")
-        mapping = {}
-        for slot, name in enumerate(source):
-            match = name and source.count(name) == target.count(name) == 1
-            mapping[f"USER{slot:02}"] = f"USER{target.index(name):02}" if match else None
+        # Equal tables can still be incomplete or ambiguous. Only a unique
+        # name in both definitions identifies a function across builds.
+        by_name = {name: f"USER{slot:02}" for slot, name in enumerate(target)
+                   if name.strip() and source.count(name) == target.count(name) == 1}
+        mapping = {f"USER{slot:02}": by_name.get(name) for slot, name in enumerate(source)}
+        first_user_code = Keycode.resolve("USER00")
+
+        def remap(key):
+            if isinstance(key, str) and key.startswith("USER") and key[4:].isdigit():
+                return mapping.get(key)
+            # Vial can also store raw codes when a slot has no display name.
+            code = Keycode.deserialize(key)
+            if type(code) is int and first_user_code <= code < first_user_code + USER_SLOTS:
+                if key in target:
+                    return by_name.get(key)
+                return mapping.get(f"USER{code - first_user_code:02}")
+            return key
 
         # Preserve individual keys when a preset is missing. Do not reassign
         # their old slot to a different action, e.g. clearing a Bluetooth bond.
@@ -365,7 +380,7 @@ class RestorePlan:
             for layer, rows in enumerate(data[field]):
                 for row, keys in enumerate(rows):
                     for col, key in enumerate(keys):
-                        replacement = mapping.get(key, key)
+                        replacement = remap(key)
                         if replacement is None:
                             self.partial.add("Keymap")
                             self.skipped.add("unavailable User keys")
@@ -374,13 +389,16 @@ class RestorePlan:
 
         # A missing key in a sequence can split a press/release pair. Skip
         # that table as a unit. Never interpret literal macro text as a key.
-        for field, label in (("macro", "Macros"), ("tap_dance", "Tap Dance"), ("combo", "Combos")):
+        # Exclude the macro action tag and the Tap Dance timeout.
+        for field, label, keys in (("macro", "Macros", slice(1, None)),
+                                   ("tap_dance", "Tap Dance", slice(4)),
+                                   ("combo", "Combos", slice(5))):
             rows = data.get(field, [])
             if field == "macro":
                 rows = (act for macro in rows for act in macro if act[0] in ("tap", "down", "up"))
             for row in rows:
-                row[:] = [mapping.get(key, key) for key in row]
-                if None in row:
+                row[keys] = [remap(key) for key in row[keys]]
+                if None in row[keys]:
                     self.skipped.add(label + " (unavailable User keys)")
                     self.results[label] = (PARTIAL, "Skipped · missing User key")
                     del data[field]
@@ -497,7 +515,7 @@ def load_layout(window, raw):
               type(data.get("layout_options")) is int, "Vial layout")
 
         plan = RestorePlan(kb, data["akatech"])
-        raw = plan.prepare_user_keys(data, raw)
+        raw = plan.prepare_user_keys(data)
         if plan.skipped:
             message = "Cannot restore " + ", ".join(sorted(plan.skipped)) + ". Continue with the other settings?"
             if QMessageBox.question(window, "Load layout", message, QMessageBox.Yes | QMessageBox.No,
