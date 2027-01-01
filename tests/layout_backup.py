@@ -3,6 +3,7 @@ from copy import deepcopy
 from itertools import product
 import json
 from pathlib import Path
+import re
 import sys
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
@@ -179,11 +180,37 @@ def check_unlock_indicator(dialog, expected):
     assert marks == [True, expected] + ([True] if dialog.steps.step == 4 else []), marks
 
 
+def check_report(dialog):
+    text = dialog.report_text
+    assert text.startswith("Vial restore report\n") and text.endswith("\n")
+    assert all(len(line) <= 80 and line == line.rstrip() for line in text.splitlines())
+    entries = re.findall(r"^(.{20})(Applied|Skipped|Failed) +(-|\[\d+\])$", text, re.M)
+    assert [name.strip() for name, _, _ in entries] == list(dialog.labels)
+    statuses = [status for name, status, _ in entries if name.strip() not in ("Vial lock", "Refresh")]
+    assert (f"{statuses.count('Applied')} applied, {statuses.count('Skipped')} skipped, "
+            f"{statuses.count('Failed')} failed") in text
+    assert ("Additional checks" in text) == (len(entries) != len(statuses))
+    assert ("Reasons\n" in text) == ("[1]" in text)
+    reasons = re.findall(r"^(\[\d+\]) (.+(?:\n +.+)*)$", text, re.M)
+    assert [number for number, _ in reasons] == [f"[{i + 1}]" for i in range(len(reasons))]
+    lookup = {number: " ".join(reason.split()) for number, reason in reasons}
+    assert len(set(lookup.values())) == len(lookup)
+    for name, status, number in entries:
+        name = name.strip()
+        assert status == dialog.details[name].text()
+        assert (number == "-") == (status == "Applied")
+        assert lookup.get(number, "") == dialog.info_icons[name].toolTip()
+    if "\nNext steps\n" in text:
+        actions = text.split("\nNext steps\n")[1].strip().removeprefix("- ").split("\n- ")
+        assert len(actions) == len(set(actions))
+
+
 def rows(window):
     dialog = report(window)
     assert dialog.cancel.text() == "Close" and dialog.download.isVisible()
     assert all(status.alignment() & Qt.AlignRight for status in dialog.details.values())
     assert list(dialog.labels) == list(dialog.plan.results)
+    check_report(dialog)
     for name, value in dialog.plan.results.items():
         if value[0] is False or value == backup.INCOMPLETE:
             expected = False, "Failed"
@@ -195,8 +222,7 @@ def rows(window):
         assert not dialog.labels[name].pending and not dialog.labels[name].running
         assert dialog.info_icons[name].isHidden() == (value == backup.APPLIED)
         reason = dialog.info_icons[name].toolTip()
-        assert reason in dialog.report_text and bool(reason) == (value != backup.APPLIED)
-        assert f"{name}: {expected[1]}\n" in dialog.report_text
+        assert bool(reason) == (value != backup.APPLIED)
     return dialog.plan.results
 
 
@@ -254,9 +280,9 @@ def exercise():
     dialog = report(window)
     text = dialog.report_text
     hover_reason(dialog, "Macros", "already match")
-    assert "Macros: Skipped" in text and "Unchanged" not in text
-    assert "Keymap: Applied" in text and "KC_A" not in text and "0x" not in text
-    assert "Tap Dance: Skipped\n  This backup has no data" in text
+    assert "4 applied, 3 skipped, 0 failed" in text and "Unchanged" not in text
+    assert "KC_A" not in text and "0x" not in text
+    assert text.count("This backup has no data for this item.") == 1
     with TemporaryDirectory() as tmp, patch("editor.minimi_restore.QFileDialog.getSaveFileName") as picker:
         target = Path(tmp) / "report.txt"
         picker.return_value = ("", "")
@@ -314,7 +340,7 @@ def exercise():
     assert "backup has 2 entries" in report(w).report_text
     hover_reason(report(w), "Tap Dance", "The backup has 2 entries. Only 1 slot is available.")
     assert "Only part" not in report(w).info_icons["Tap Dance"].toolTip()
-    assert "Tap Dance: Failed" in report(w).report_text
+    assert "1 failed" in report(w).report_text
     dynamic["combo"][0][1] = "KC_D"
     def fail_combo(dev, cmd, **kw):
         if cmd[0] == 254:
@@ -324,19 +350,20 @@ def exercise():
     k.usb_send = fail_combo
     w.on_layout_loaded(encode(dynamic))
     assert rows(w)["Combos"][0] is False and "timed out" in message(w)
-    assert "Stopped at Combos" in report(w).report_text and "timed out" in report(w).report_text
+    assert "Stopped at Combos" in " ".join(report(w).report_text.split()) and "timed out" in report(w).report_text
     assert "PRIVATE_DRIVER_DATA" not in report(w).report_text
     assert "PRIVATE_DRIVER_DATA" not in message(w)
     hover_reason(report(w), "Combos", "The keyboard response timed out.")
     assert report(w).info_icons["Combos"].toolTip() == "The keyboard response timed out."
     assert "before retrying" in report(w).report_text
-    assert "Combos: Failed" in report(w).report_text
+    assert "2 failed" in report(w).report_text  # Tap Dance was partial before Combos timed out.
     assert rows(w)["Custom"] == backup.PENDING and not k.restoring_akt_layout
     b, k, w = setup()
     w.rebuild.side_effect = OSError("offline")
     w.on_layout_loaded(raw)
     assert rows(w)["Refresh"][0] is False and "offline" not in message(w)
     hover_reason(report(w), "Refresh", "Vial could not refresh the keyboard settings.")
+    assert "0 failed" in report(w).report_text and "Additional checks   1 failed" in report(w).report_text
     assert "Reconnect to check" in report(w).report_text
     w.on_layout_loaded(b"{}")
     assert not any(dialog.isVisible() for dialog in w.findChildren(QDialog))
@@ -403,6 +430,8 @@ def exercise():
     hover_reason(report(w), "Custom", "Android-only disconnection requires OS detection.")
     assert "other options" in report(w).info_icons["Custom"].toolTip()
     assert "Layer 3 indicators" in report(w).report_text
+    assert "Unsupported Custom settings\n" in report(w).report_text
+    assert "- Independent Vial connection\n" in report(w).report_text
     assert "Check which settings" not in report(w).info_icons["Custom"].toolTip()
     assert "Check which settings" in report(w).report_text
     assert "independent_vial" not in report(w).report_text and "next_option" not in report(w).report_text
@@ -473,6 +502,7 @@ def exercise():
     w.on_layout_loaded(encode(removing_pin))
     assert not w.rebuild.called and b.writes[-1] == "custom"
     assert not information.called and "Reconnect Vial on Bluetooth CH2" in message(w)
+    assert "Reconnect Vial on Bluetooth CH2." in report(w).report_text
     assert b.calls[-1][5] == OPCODE["Save"]
 
     # Cancellation must happen before even the first ordinary key write.
@@ -730,7 +760,7 @@ def conflicts():
     assert all(rows(w)[name][0] == backup.PARTIAL for name in ("Keymap", "Macros", "Combos", "Tap Dance"))
     hover_reason(report(w), "Keymap", "Some User keys could not be matched.")
     hover_reason(report(w), "Macros", "A required User key could not be matched on this keyboard.")
-    assert "entire group" in report(w).report_text
+    assert report(w).report_text.count("each affected group unchanged") == 1
     data["macro"] = [[["text", "USER11"]]]
     k.get_unlock_status = lambda: 1
     w.on_layout_loaded(encode(data))
@@ -1062,7 +1092,8 @@ def restore_flow():
         finish(dialog)
         assert list(rows(w)) == sections and rows(w)[name] == backup.APPLIED
         assert all(rows(w)[other] == backup.DESELECTED for other in sections if other != name)
-        assert dialog.report_text.count("Not selected for restore.") == 6
+        assert dialog.report_text.count("Not selected for restore.") == 1
+        assert "1 applied, 6 skipped, 0 failed" in dialog.report_text
         assert b.writes == (["keymap"], ["macro"], ["dynamic"], ["dynamic"], ["combos"],
                             [128, "flash"], ["custom"])[index], (name, b.writes)
         assert not b.unlocked and not b.pending and not k.restoring_akt_layout
@@ -1093,7 +1124,7 @@ def restore_flow():
     assert b.writes == ["combos", 128, "flash", "custom"]
     assert not any(cmd[:2] in (bytes((254, 6)), bytes((254, 8))) for cmd in b.calls)
     assert all(rows(w)[label] == backup.SKIPPED for label in sections[:4])
-    assert dialog.report_text.count("Unlock the keyboard") == 4
+    assert dialog.report_text.count("Unlock the keyboard") == 1
 
     # All available sections require unlock. Skipping leaves nothing selectable.
     b, k, w, data = protected()
@@ -1191,7 +1222,8 @@ def restore_flow():
     assert dialog.heading.text() == "Results" and "Restore cancelled" in dialog.hint.text()
     assert b.writes == ["keymap"] and not b.unlocked
     assert rows(w)["Keymap"] == backup.APPLIED and rows(w)["Macros"] == backup.PENDING
-    assert "Macros: Skipped\n  Restore stopped before this item was processed." in dialog.report_text
+    assert dialog.report_text.count("Restore stopped before this item was processed.") == 1
+    assert "Completed changes remain on the keyboard." in dialog.report_text
 
     # Cancel before Start, relock during the wait, and an interrupted write.
     for mode in ("close", "lost", "error", "switched", "pre_unlocked", "release"):
@@ -1224,6 +1256,10 @@ def restore_flow():
             finish(dialog)
             if mode == "lost":
                 assert not b.writes and "keyboard was locked" in message(w)
+                check_report(dialog)
+                assert "No changes were sent." in dialog.report_text and "0 applied" in dialog.report_text
+                assert "Before the first write  [1]" in dialog.report_text
+                assert "The keyboard was locked during restore." in dialog.report_text
             if mode == "error":
                 assert rows(w)["Mod Combos"][0] is False and rows(w)["Custom"] == backup.PENDING
             if mode == "release":
@@ -1247,7 +1283,9 @@ def restore_flow():
         finish(dialog)
     assert not b.writes and rows(w)["Macros"] == (False, "The keyboard was locked during restore.")
     hover_reason(dialog, "Vial lock", "Vial could not verify that the keyboard was locked.")
-    assert "Stopped at Macros" in dialog.report_text and "Reopen the backup" in dialog.report_text
+    assert "Stopped at Macros" in " ".join(dialog.report_text.split()) and "Reopen the backup" in dialog.report_text
+    assert "0 applied, 6 skipped, 1 failed" in dialog.report_text and "Additional checks   1 failed" in dialog.report_text
+    assert dialog.report_text.index("Check Security → Lock") < dialog.report_text.index("Reopen the backup")
     assert "Security → Lock" in dialog.report_text and "Security → Lock" in dialog.hint.text()
 
     # Relocking before the configuration link is released can fail before Save.
@@ -1261,7 +1299,8 @@ def restore_flow():
         finish(dialog)
         lock.assert_called_once()
     assert "custom" not in b.writes and rows(w)["Custom"] == backup.PENDING
-    assert "Stopped at Vial lock" in dialog.report_text and "Security → Lock" in dialog.hint.text()
+    assert "Stopped at Vial lock" in " ".join(dialog.report_text.split()) and "Security → Lock" in dialog.hint.text()
+    assert dialog.report_text.count("Check Security → Lock") == 1
     hover_reason(dialog, "Vial lock", "Vial could not verify that the keyboard was locked.")
 
     # A section with fewer slots is still selectable. Its warning is available before Start.

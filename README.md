@@ -6,7 +6,7 @@ Choose **Start Vial** in a WebHID browser and select your keyboard. Use one clie
 
 Use **File → Save current layout** and **Load saved layout** for `.vil` backups. AKT backups include saved Custom settings, Mod Combos, available RGB lighting and User key names. Save any Custom preview first. AKT settings require the same model, Vial ID and a compatible AKT interface.
 
-Choose a backup, unlock or skip protected items if prompted, then select the sections to restore and click **Start**. Hover over an info icon for details. **Skipped** includes matching settings. **Failed** can mean some changes were applied or could not be confirmed. Check the keyboard before retrying. **Download report** saves the details as text.
+Choose a backup, unlock or skip protected items if prompted, then select the sections to restore and click **Start**. Hover over an info icon for details. **Skipped** includes matching settings. **Failed** can mean some changes were applied or could not be confirmed. Check the keyboard before retrying. **Download report** saves item totals, numbered reasons and next steps as text. Lock and refresh failures are listed separately.
 
 Cancelling stops before the next section and keeps completed changes. Keep the keyboard powered on for a few seconds. Pairings and authorization stay on the device.
 

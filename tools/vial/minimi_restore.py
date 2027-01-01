@@ -4,6 +4,7 @@ from itertools import count
 import json
 import os
 import sys
+from textwrap import fill
 
 from PyQt5.QtCore import Qt, QTimer
 from PyQt5.QtWidgets import (
@@ -41,6 +42,8 @@ LOCK_FAILURE = "Vial could not verify that the keyboard was locked."
 LOCK_ADVICE = "Check Security → Lock before leaving Vial."
 REFRESH_FAILURE = "Vial could not refresh the keyboard settings."
 REFRESH_ADVICE = "Reconnect to check the keyboard."
+SAVE_NOTICE = "Keep the keyboard powered on for a few seconds to finish saving."
+CANCEL_NOTICE = "Completed changes remain on the keyboard. Remaining items were not restored."
 
 
 def failure_details(error):
@@ -70,6 +73,78 @@ def failure_details(error):
         if phrase in message:
             return cause, advice
     return "The restore failed for an unknown reason.", "Check the active connection and read the keyboard again."
+
+
+def format_restore_report(plan, rows, title, *, failure, started, cancelled, reconnect):
+    """Format the final checklist without inspecting the device or the original file."""
+    checks = [name for name in rows if name in ("Vial lock", "Refresh")]
+    items = [name for name in rows if name not in checks]
+    statuses = [rows[name][1] for name in items]
+    counts = ", ".join(f"{statuses.count(label)} {label.lower()}" for label in ("Applied", "Skipped", "Failed"))
+    lines = ["Vial restore report", "===================", f"Outcome             {title}",
+             f"Restore items       {counts}"]
+    if checks:
+        # Only failed post-restore or lock checks get their own checklist rows.
+        lines.append(f"Additional checks   {len(checks)} failed")
+
+    reasons = {}
+
+    def reference(reason):
+        if not reason:
+            return "-"
+        number = reasons.setdefault(reason, len(reasons) + 1)
+        return f"[{number}]"
+
+    # A lock problem needs attention even when another action failed first.
+    actions = [LOCK_ADVICE] if "Vial lock" in checks else []
+    if failure:
+        stage, cause, advice = failure
+        # Unlock and other preflight errors have no corresponding item.
+        suffix = "" if stage in rows else "  " + reference(cause)
+        if not started and stage == "Restore":
+            stage = "Before the first write"
+        lines.append(f"Stopped at          {stage}{suffix}")
+        if not started:
+            lines.append("No changes were sent.")
+        actions.append(advice)
+    elif cancelled:
+        lines.append(CANCEL_NOTICE)
+    else:
+        if reconnect:
+            actions.append(f"Reconnect Vial on {reconnect}.")
+        actions.append(SAVE_NOTICE)
+
+    for heading, names in (("Item", items), ("Additional check", checks)):
+        if names:
+            lines.extend(("", f"{heading:<20}Status      Reason", "------------------  ----------  ------"))
+            for name in names:
+                _, status, reason = rows[name]
+                lines.append(f"{name:<20}{status:<12}{reference(reason)}")
+
+    if reasons:
+        lines.extend(("", "Reasons"))
+        for reason, number in reasons.items():
+            prefix = f"[{number}] "
+            lines.append(fill(reason, width=80, break_on_hyphens=False,
+                              initial_indent=prefix, subsequent_indent=" " * len(prefix)))
+    if plan.results["Custom"] in (INCOMPLETE, UNSUPPORTED) and len(plan.unsupported_options) > 2:
+        lines.extend(("", "Unsupported Custom settings"))
+        for label in plan.unsupported_options:
+            label = label.removeprefix("the ")
+            lines.append(f"- {label[0].upper()}{label[1:]}")
+
+    results = plan.results.values()
+    if MISSING_USER_KEY in results:
+        actions.append("Check the User keys before retrying. Vial left each affected group unchanged.")
+    if INCOMPLETE in results:
+        actions.append("Check which settings were applied before retrying.")
+    if SKIPPED in results:
+        actions.append("Unlock the keyboard to include protected items.")
+    if actions:
+        lines.extend(("", "Next steps"))
+        for advice in dict.fromkeys(actions):
+            lines.append(fill(advice, width=80, break_on_hyphens=False, initial_indent="- ", subsequent_indent="  "))
+    return "\n".join(lines) + "\n"
 
 
 def action(text, callback):
@@ -606,6 +681,7 @@ class RestoreDialog(QDialog):
             except ERRORS as failure:
                 stage = "Refresh"
                 error = failure
+        interruption = None
         if error:
             title = "Restore interrupted" if started else "Could not start restore"
             if stage == "Vial lock":
@@ -614,6 +690,7 @@ class RestoreDialog(QDialog):
                 cause, advice = REFRESH_FAILURE, REFRESH_ADVICE
             else:
                 cause, advice = failure_details(error)
+            interruption = stage, cause, advice
             if self.plan.active or stage in ("Vial lock", "Refresh"):
                 results[stage] = (False, cause)
             detail = f"{cause} {advice}"
@@ -623,43 +700,22 @@ class RestoreDialog(QDialog):
                 detail += " " + LOCK_ADVICE
         elif cancelled:
             title = "Restore cancelled"
-            detail = "Completed changes remain on the keyboard. Remaining items were not restored."
+            detail = CANCEL_NOTICE
         else:
             skipped = any(value[0] == PARTIAL or value in (UNSUPPORTED, DESELECTED) for value in results.values())
             title = ("Some items could not be fully restored" if INCOMPLETE in results.values() else
                      "Some settings were skipped" if skipped else "Layout restored" if APPLIED in results.values()
                      else "All settings are up to date")
-            detail = (f"Reconnect Vial on {reconnect}. " if reconnect else "") + "Keep the keyboard powered on for a few seconds to finish saving."
-        summary = detail
-        if error:
-            summary = f"Stopped at {stage}."
-            if stage not in results:
-                summary += " " + detail
-        lines = ["Vial restore report", title, summary, ""]
+            detail = (f"Reconnect Vial on {reconnect}. " if reconnect else "") + SAVE_NOTICE
         self.setObjectName("aktRestoreReport")
         self.page("report", f"{title}. {detail}")
         self.labels = {}
-        for name in results:
+        rows = {name: display_result(self.plan, name, finished=True) for name in results}
+        for name, row in rows.items():
             self.add_result(name)
-            state, text, reason = display_result(self.plan, name, finished=True)
-            self.result(name, state, text, reason)
-            lines.append(f"{name}: {text}")
-            if reason:
-                lines.append("  " + reason)
-            if error and name == stage:
-                lines.append("  " + advice)
-            elif name == "Vial lock":
-                lines.append("  " + LOCK_ADVICE)
-            elif results[name] == SKIPPED:
-                lines.append("  Unlock the keyboard to include this item.")
-            elif results[name] == MISSING_USER_KEY:
-                lines.append("  The entire group was left unchanged to keep key sequences intact.")
-            if results[name] == INCOMPLETE:
-                lines.append("  Check which settings were applied before retrying.")
-            if name == "Custom" and results[name] in (INCOMPLETE, UNSUPPORTED):
-                if len(self.plan.unsupported_options) > 2:
-                    lines.append("  Unsupported settings include " + ", ".join(self.plan.unsupported_options) + ".")
-        self.report_text = "\n".join(lines) + "\n"
+            self.result(name, *row)
+        self.report_text = format_restore_report(self.plan, rows, title, failure=interruption, started=started,
+                                                 cancelled=cancelled, reconnect=reconnect)
         self.hide()
         self.setModal(False)
         self.show()
