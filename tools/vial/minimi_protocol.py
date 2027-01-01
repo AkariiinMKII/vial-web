@@ -223,19 +223,10 @@ def parse_profile(report, definition):
 
 def supports_akt(device, feature=KNOWN_CAPABILITIES):
     """Match a verified device advertising any bit in the requested mask."""
-    return _supports_akt_keyboard(getattr(device, "keyboard", None), feature)
-
-
-def _supports_akt_keyboard(keyboard, feature):
+    keyboard = getattr(device, "keyboard", None)
     profile = getattr(keyboard, "akt_profile", None)
     return (isinstance(profile, AktProfile) and not getattr(keyboard, "sideload", False)
             and profile.uid == getattr(keyboard, "keyboard_id", None) and bool(profile.flags & feature))
-
-
-def has_basic_repeat(keyboard, counts):
-    """Only a verified AKT keyboard may use bit 7 of the Vial v6 feature byte."""
-    return (keyboard.vial_protocol == 6 and len(counts) == 32 and bool(counts[-1] & 0x80)
-            and _supports_akt_keyboard(keyboard, KNOWN_CAPABILITIES))
 
 
 OPCODE = {"Read": 0, "Status": 0, "Defaults": 1, "Preview": 2, "Save": 3,

@@ -224,22 +224,6 @@ replace(comm, "            # get the size", """            identity = bytes(data
 replace(comm, "            payload = json.loads(lzma.decompress(payload))", """            payload = json.loads(lzma.decompress(payload))
             from editor.minimi_protocol import parse_profile
             self.akt_profile = parse_profile(identity, payload)""")
-# Vial normally infers both Repeat keys from the Alt Repeat table. AKT can
-# supply the basic key alone, without advertising any editable entries.
-replace(root / "protocol" / "dynamic.py", """        if self.alt_repeat_key_count:
-            self.supported_features.add("repeat_key")""", """        from editor.minimi_protocol import has_basic_repeat
-        if self.alt_repeat_key_count:
-            self.supported_features.update(("repeat_key", "alt_repeat_key"))
-        elif has_basic_repeat(self, data):
-            self.supported_features.add("repeat_key")""")
-replace(root / "keycodes" / "keycodes.py",
-        'alias=["QK_AREP"], requires_feature="repeat_key"',
-        'alias=["QK_AREP"], requires_feature="alt_repeat_key"')
-alt_entries = '        text += "Alt Repeat Key entries: '
-replace(root / "about_keyboard.py", alt_entries, r"""        if "repeat_key" in self.keyboard.supported_features and not self.keyboard.alt_repeat_key_count:
-            text += "Repeat Key: yes\n"
-""" + alt_entries)
-
 device = root / "vial_device.py"
 anchor = "        self.keyboard = Keyboard(self.dev)\n        self.keyboard.reload(override_json)"
 replace(device, anchor, anchor + """
