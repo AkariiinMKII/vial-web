@@ -810,6 +810,74 @@ def file_picker():
     print("AKT desktop and browser picker, validation, stale events, cancellation and native bypass PASS")
 
 
+def macro_capacity():
+    b, k, w = setup()
+    k.macro_count = 16
+    k.macro = original = b"old" + bytes(16)
+    b.unlocked = False
+    data = json.loads(backup.save_layout(w.keymap_editor))
+    data["layout"][0][0][0] = "KC_B"
+    # Include UTF-8 text, a key action, a delay and all sixteen terminators.
+    actions = [["text", "é" * 500 + "ab"], ["tap", "KC_A"], ["delay", 300]]
+    data["macro"] = [actions]
+    MainWindow.on_layout_load(w)
+    d = w.akt_restore
+    d.validate_file(encode(data))
+    why = "Macros require 1,025 bytes. This keyboard supports 1,024 bytes."
+    assert d.primary.isEnabled() and "Macros" in d.feedback.text()
+    assert "macro" not in d.plan.data and not d.plan.protected and not b.writes
+    d.primary.click()
+    assert d.phase == "select" and not d.choices["Macros"].isEnabled()
+    assert d.details["Macros"].text() == "Skipped" and "Macros" not in d.checked()
+    hover_reason(d, "Macros", why)
+    assert d.info_icons["Macros"].toolTip() == why
+    d.primary.click()
+    finish(d)
+    assert rows(w)["Keymap"] == backup.APPLIED and k.layout[0, 0, 0] == "KC_B"
+    assert d.details["Macros"].text() == "Skipped" and why in d.report_text
+    assert k.macro == original and "macro" not in b.writes
+    assert not any(cmd[:2] == bytes((254, 6)) for cmd in b.calls)
+    d.cancel.click()
+
+    # Exactly full is valid. Leave the final bounds check to set_macro if
+    # the capacity changes after validation, without ever clipping the data.
+    actions[0][1] = actions[0][1][:-1]
+    for shrink in (True, False):
+        b.writes.clear()
+        MainWindow.on_layout_load(w)
+        d = w.akt_restore
+        d.validate_file(encode(data))
+        assert d.feedback.text() == "Ready to restore."
+        assert set(d.plan.protected) == {"Macros"}
+        d.primary.click()
+        assert d.phase == "review"
+        d.primary.click()
+        d.timer.stop()
+        d.advance()
+        assert d.phase == "select" and b.unlocked
+        if shrink:
+            k.macro_memory -= 1
+        d.primary.click()
+        finish(d)
+        assert not b.unlocked
+        if shrink:
+            assert "macro" not in b.writes and k.macro == original
+            assert rows(w)["Macros"][0] is False
+            k.macro_memory += 1
+        else:
+            assert rows(w)["Macros"] == backup.APPLIED and "macro" in b.writes
+            assert len(k.macro) == 1024 and k.macro.endswith(bytes(16))
+        d.cancel.click()
+
+    # Native Vial keeps its upstream slicing and comparison behavior.
+    b, k, w = setup(None)
+    k.macro_memory = 4
+    k.restore_macros([[["text", "abcdef"]]])
+    k.restore_macros([[["text", "abcdXY"]]])
+    assert k.macro == b"abcd" and b.writes == ["macro"]
+    print("AKT macro capacity, exact fit, write guard, unlock scope and native slicing PASS")
+
+
 def restore_flow():
     def protected(profile=PROFILE):
         b, k, w = setup(profile)
@@ -1146,7 +1214,8 @@ def lighting():
 if __name__ == "__main__":
     with patch.object(QMessageBox, "warning") as warning, patch.object(QMessageBox, "information") as information, \
             patch.object(QMessageBox, "question") as question:
-        for scenario in (exercise, feature_changes, preview_settings, file_picker, restore_flow, conflicts, user_key_metadata):
+        for scenario in (exercise, feature_changes, preview_settings, file_picker, macro_capacity,
+                         restore_flow, conflicts, user_key_metadata):
             question.return_value = QMessageBox.Yes
             scenario()
             for window in windows:

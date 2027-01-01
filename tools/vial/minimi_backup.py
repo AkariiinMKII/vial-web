@@ -448,8 +448,18 @@ class RestorePlan:
                 if action[0] in ("down", "up", "tap"):
                     for code in action[1:]:
                         checked_key(code)
-        if self.results["Macros"] == PENDING and kb.layout_macro_bytes(data["macro"]) != kb.macro:
-            self.protected["Macros"] = "Macro contents will change"
+        if self.results["Macros"] == PENDING:
+            encoded = kb.layout_macro_bytes(data["macro"])
+            required = len(encoded)
+            if required > kb.macro_memory:
+                # The native writer still visits skipped sections. An empty
+                # list would clear the keyboard's macros, so omit the field.
+                del data["macro"]
+                self.skipped.add("Macros")
+                self.results["Macros"] = (
+                    PARTIAL, f"Macros require {required:,} bytes. This keyboard supports {kb.macro_memory:,} bytes.")
+            elif encoded != kb.macro:
+                self.protected["Macros"] = "Macro contents will change"
 
         # Inspect only entries that the target can accept. Decode aliases
         # before Vial compares them with its canonical Bootloader keycode.

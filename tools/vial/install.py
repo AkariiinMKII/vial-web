@@ -262,9 +262,12 @@ for marker, section in (
     line = "        " + marker
     replace(comm, line, f"        yield {section!r}\n" + line)
 
-# Compare exactly what Vial would write, including macro padding and clipping.
+# AKT checks the full encoding before unlock. Keep Vial's original clipping
+# for native restores only, before comparing the bytes with the keyboard.
 macro = root / "protocol" / "macro.py"
 replace(macro, "        full_macro = []", """        data = self.layout_macro_bytes(macros)
+        if not getattr(self, "restoring_akt_layout", False):
+            data = data[:self.macro_memory]
         if data != self.macro:
             if not Unlocker.unlock(self):
                 return
@@ -272,11 +275,12 @@ replace(macro, "        full_macro = []", """        data = self.layout_macro_by
 
     def layout_macro_bytes(self, macros):
         full_macro = []""")
-replace(macro, """        data = self.macros_serialize(full_macro)[0:self.macro_memory]
+replace(macro, """        # TODO: log a warning if macro is cutoff
+        data = self.macros_serialize(full_macro)[0:self.macro_memory]
         if data != self.macro:
             if not Unlocker.unlock(self):
                 return
-            self.set_macro(data)""", """        return self.macros_serialize(full_macro)[0:self.macro_memory]""")
+            self.set_macro(data)""", """        return self.macros_serialize(full_macro)""")
 
 # JSON arrays and entries read from the device are lists and tuples respectively.
 # Do not re-send identical protected entries when restoring an AKT layout.
