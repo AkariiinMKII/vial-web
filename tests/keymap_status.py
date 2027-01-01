@@ -4,6 +4,7 @@ from unittest.mock import patch
 
 from PyQt5.QtWidgets import QApplication, QWidget
 
+from about_keyboard import AboutKeyboard
 from editor.layout_editor import LayoutEditor
 from editor.minimi_custom import MiniMi
 from editor.minimi_keymap import MiniMiKeymap, decode_binding, output_label
@@ -11,10 +12,40 @@ from akt_fixture import PROFILE, UID
 from editor.minimi_protocol import ALT_GUI, GUI_OFF, POWER, SWAP, decode_mapping, swap_usages
 from keycodes.keycodes import KEYCODES_MODIFIERS, Keycode, recreate_keyboard_keycodes
 from kle_serial import Key
+from protocol.dynamic import ProtocolDynamic
 from tabbed_keycodes import TabbedKeycodes
 from vial_device import VialKeyboard
 
 app = QApplication([])
+# Rebuild the shared palette after each device change. Only a validated AKT
+# identity can advertise basic Repeat with no Alt Repeat entries.
+probe = ProtocolDynamic()
+probe.vial_protocol, probe.via_protocol, probe.layers = 6, 9, 4
+probe.custom_keycodes, probe.midi, probe.supported_settings = None, None, []
+for profile, uid, sideload, extra, slots, basic, alt in (
+    (PROFILE, UID, False, 0x81, 0, True, False),
+    (None, UID, False, 0x81, 0, False, False),
+    (PROFILE, UID, False, 0x01, 0, False, False),
+    (PROFILE, UID, True, 0x81, 0, False, False),
+    (PROFILE, UID + 1, False, 0x81, 0, False, False),
+    (None, UID, False, 0, 4, True, True),
+):
+    probe.akt_profile, probe.keyboard_id, probe.sideload = profile, uid, sideload
+    probe.usb_send = lambda *args, **kwargs: bytes([8, 8, 0, slots]) + bytes(27) + bytes([extra])
+    probe.reload_dynamic()
+    recreate_keyboard_keycodes(probe)
+    assert probe.alt_repeat_key_count == slots
+    for name, visible in (("QK_REPEAT_KEY", basic), ("QK_ALT_REPEAT_KEY", alt),
+                          ("QK_CAPS_WORD_TOGGLE", bool(extra & 1))):
+        assert Keycode.qmk_id_to_keycode[name].hidden == (not visible)
+    if basic and not alt:
+        assert Keycode.deserialize("QK_REPEAT_KEY") == 0x7c79
+        desc = dict(manufacturer_string="AKT", product_string="Keyboard", vendor_id=1, product_id=2, path="hid")
+        about = AboutKeyboard(SimpleNamespace(keyboard=probe, desc=desc, title=lambda: "Keyboard"))
+        assert "Repeat Key: yes" in about.textarea.toPlainText().splitlines()
+        assert "Alt Repeat Key entries: unsupported" in about.textarea.toPlainText()
+        about.close()
+
 codes = [
     "KC_LALT", "KC_LGUI", "KC_RALT", "KC_RGUI", "LALT(KC_C)", "OSM(MOD_RGUI)",
     "LGUI_T(KC_B)", "KC_A", "LT1(KC_RALT)", "LCA(KC_C)", "LAG(KC_D)", "AG_TOGG",
@@ -272,4 +303,4 @@ keyboard.keyboard_id = 1
 editor.rebuild(device)
 assert not editor.indicator.isVisible()
 assert not any(hasattr(key, "output_label") for key in editor.container.widgets)
-print("Keymap: applied labels, held modifiers, layers, disconnect and unrelated keyboard PASS")
+print("Keymap: basic and alternate Repeat visibility, applied labels, held modifiers, layers, disconnect and unrelated keyboard PASS")
