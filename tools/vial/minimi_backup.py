@@ -71,9 +71,29 @@ RGB_FIELDS = {
 }
 
 
+class BackupError(ValueError):
+    """A message safe to display without exposing file contents or driver errors."""
+
+
 def check(condition, field):
-    if not condition:
-        raise ValueError(f"Invalid {field} in AKT settings.")
+    if condition:
+        return
+    # Use the same names as the restore checklist and its info popups.
+    for label, fields in CUSTOM_LABELS.items():
+        if field in fields:
+            raise BackupError(f"The setting for {label} is invalid.")
+    if field in COMBO_NAMES:
+        label = {"modifier_1": "first modifier", "modifier_2": "second modifier",
+                 "battery": "battery shortcut", "travel": "travel mode shortcut",
+                 "sleep": "deep sleep shortcut", "bootloader": "bootloader shortcut",
+                 "factory_reset": "factory reset shortcut"}[field]
+        raise BackupError(f"The {label} in Mod Combos is invalid.")
+    if any(field in names for names in RGB_FIELDS.values()):
+        raise BackupError(f"The lighting {field} value is invalid.")
+    label = {"protocol": "AKT protocol", "model": "keyboard model", "version": "AKT version",
+             "custom": "Custom section", "mod_combos": "Mod Combos section", "lighting": "Lighting section",
+             "User keys": "User key list", "Vial keyboard ID": "Vial keyboard ID"}[field]
+    raise BackupError(f"The {label} is missing or invalid.")
 
 
 def number(value, allowed, field):
@@ -154,15 +174,17 @@ def import_combos(profile, values, current):
     enabled = [key for key in result[2:7] if not key & COMBO_DISABLED]
     # A build without battery reporting can reuse the battery shortcut.
     # Keep the destination's group intact instead of disabling either action.
-    check(result[0] != result[1], "Mod Combos")
+    if result[0] == result[1]:
+        raise BackupError("Mod Combos requires two different modifier keys.")
     if ("battery" not in values and result[2] in enabled and result[2] in result[3:7]
             and len(set(enabled[1:])) == len(enabled) - 1):
         return None, "battery shortcut conflict"
-    check(len(set(enabled)) == len(enabled), "Mod Combos")
+    if len(set(enabled)) != len(enabled):
+        raise BackupError("Two or more enabled Mod Combos use the same trigger key.")
     return bytes(result), None
 
 
-class LightingError(ValueError):
+class LightingError(BackupError):
     """A fixed, user-readable reason from a lighting response check."""
 
 
@@ -214,12 +236,44 @@ def apply_lighting(kb, commands, expected):
 def request(protocol, kb, action, payload=b""):
     reply = protocol.request(kb, action, payload)
     if reply[7]:
+        reads = {"Read": "current Custom settings", "ReadSaved": "saved Custom settings",
+                 "ReadCombos": "Mod Combos"}
+        if action in reads:
+            raise BackupError(f"The keyboard rejected the request for {reads[action]}.")
         raise ValueError(f"Keyboard rejected {action}.")
     return reply
 
 
 def user_key_names(kb):
     return [entry.get("name") or "" for entry in (kb.custom_keycodes or [])[:USER_SLOTS]]
+
+
+def communication_problem(error):
+    """Use the same device messages for backup, file checks and restore."""
+    message = str(error).lower()
+    if isinstance(error, TimeoutError) or "timeout" in message or "timed out" in message:
+        return "The keyboard response timed out."
+    if "no reply" in message:
+        return "No valid reply from the keyboard."
+    if "lost reply" in message:
+        return "The keyboard reply was lost."
+    if "failed to communicate" in message:
+        return "Vial could not communicate with the keyboard."
+    return None
+
+
+def save_problem(error):
+    if isinstance(error, BackupError):
+        return str(error)
+    cause = communication_problem(error)
+    if cause:
+        return cause
+    message = str(error).lower()
+    if "changed elsewhere" in message:
+        return "The keyboard settings changed during backup."
+    if "flash write" in message or "unexpected akt settings size" in message:
+        return "Vial could not read the keyboard settings."
+    return "Vial could not create the backup."
 
 
 def save_layout(editor):
@@ -229,7 +283,7 @@ def save_layout(editor):
     protocol = MiniMiProtocol()
     try:
         if kb is not editor.device.keyboard:
-            raise ValueError("Keyboard changed. Reconnect and try again.")
+            raise BackupError("The selected keyboard changed.")
         profile = kb.akt_profile
         data = json.loads(editor.save_layout())
         extra = {"protocol": "AKT", "version": VERSION, "model": profile.model}
@@ -245,8 +299,8 @@ def save_layout(editor):
             extra["lighting"] = read_lighting(kb)
         data["akatech"] = extra
         return json.dumps(data).encode("utf-8")
-    except (ValueError, RuntimeError, OSError, TypeError, IndexError, KeyError) as error:
-        QMessageBox.warning(None, "Save layout", f"No backup was saved. {error}")
+    except ERRORS as error:
+        QMessageBox.warning(None, "Save layout", save_problem(error))
         return None
 
 
@@ -302,7 +356,7 @@ class RestorePlan:
             saved = request(self.protocol, kb, "ReadSaved")
             live = request(self.protocol, kb, "Read")
             if saved[REVISION] != live[REVISION]:
-                raise ValueError("Custom settings changed during restore. Try again.")
+                raise BackupError("Custom settings changed while Vial was checking the backup.")
             updated = import_custom(profile, values, saved[OPTIONS], self.skipped)
             self.custom = updated, saved[REVISION]
             self.custom_changed = updated != saved[OPTIONS] or updated != live[OPTIONS]
@@ -427,6 +481,34 @@ class RestorePlan:
         }[name]
         self.before = self.snapshot()
 
+    def skip_macros(self, data, reason):
+        # The native writer visits skipped sections. An empty list would
+        # clear every slot, so omit the field and keep the real reason.
+        del data["macro"]
+        self.skipped.add("Macros")
+        self.results["Macros"] = (PARTIAL, reason)
+
+    def prepare_macros(self, data, checked_key):
+        kb = self.kb
+        for slot, macro in enumerate(data["macro"][:kb.macro_count]):
+            for action in macro:
+                if action[0] in ("down", "up", "tap"):
+                    for code in action[1:]:
+                        try:
+                            key = checked_key(code)
+                        except BackupError:
+                            return self.skip_macros(data, f"M{slot} contains an invalid keycode.")
+                        if key == "KC_NO":
+                            return self.skip_macros(data, f"M{slot} contains a key action with no assigned key.")
+        encoded = kb.layout_macro_bytes(data["macro"])
+        required = len(encoded)
+        if encoded.count(b"\0") != kb.macro_count:
+            self.skip_macros(data, "The macro data has invalid slot boundaries.")
+        elif required > kb.macro_memory:
+            self.skip_macros(data, f"Macros require {required:,} bytes. This keyboard supports {kb.macro_memory:,} bytes.")
+        elif encoded != kb.macro:
+            self.protected["Macros"] = "Macro contents will change"
+
     def prepare_native(self, data):
         for name, field, count in (("Macros", "macro", self.kb.macro_count),
                                    ("Tap Dance", "tap_dance", self.kb.tap_dance_count),
@@ -459,9 +541,9 @@ class RestorePlan:
             try:
                 value = Keycode.deserialize(code, reraise=True)
             except Exception as error:
-                raise ValueError("Unrecognized keycode in the backup.") from error
+                raise BackupError("Vial does not recognize a keycode in this backup.") from error
             if type(value) is not int or not 0 <= value <= 65535:
-                raise ValueError("Invalid keycode in the backup.")
+                raise BackupError("A keycode is outside the supported range.")
             return Keycode.serialize(value)
 
         for field, current in (("layout", kb.layout), ("encoder_layout", kb.encoder_layout)):
@@ -471,7 +553,7 @@ class RestorePlan:
                         pos = layer, row, col
                         if pos not in current:
                             if field == "encoder_layout":
-                                raise ValueError("The backup does not match this keyboard’s encoders.")
+                                raise BackupError("The backup uses an encoder position this keyboard does not have.")
                             if code != -1:
                                 self.mark_partial("Keymap", "Some key positions do not exist on this keyboard.")
                             continue
@@ -480,23 +562,8 @@ class RestorePlan:
                             continue
                         if checked_key(code) == RESET_KEYCODE and current[pos] != RESET_KEYCODE:
                             self.protected["Keymap"] = "Bootloader binding"
-        for macro in data.get("macro", [])[:kb.macro_count]:
-            for action in macro:
-                if action[0] in ("down", "up", "tap"):
-                    for code in action[1:]:
-                        checked_key(code)
         if self.results["Macros"] == PENDING:
-            encoded = kb.layout_macro_bytes(data["macro"])
-            required = len(encoded)
-            if required > kb.macro_memory:
-                # The native writer still visits skipped sections. An empty
-                # list would clear the keyboard's macros, so omit the field.
-                del data["macro"]
-                self.skipped.add("Macros")
-                self.results["Macros"] = (
-                    PARTIAL, f"Macros require {required:,} bytes. This keyboard supports {kb.macro_memory:,} bytes.")
-            elif encoded != kb.macro:
-                self.protected["Macros"] = "Macro contents will change"
+            self.prepare_macros(data, checked_key)
 
         # Inspect only entries that the target can accept. Decode aliases
         # before Vial compares them with its canonical Bootloader keycode.
@@ -613,48 +680,74 @@ def validate_native(data):
         return (type(value) is int and -1 <= value <= 65535 or
                 isinstance(value, str) and bool(value.strip()))
 
-    if not (isinstance(data, dict) and type(data.get("version")) is int and data["version"] == 1 and
-            type(data.get("uid")) is int and type(data.get("layout_options")) is int and
-            -1 <= data["layout_options"] <= 0xffffffff and data.get("layout")):
-        raise ValueError("Invalid Vial layout. Choose a .vil backup.")
-    for field in ("layout", "encoder_layout"):
+    if not isinstance(data, dict) or type(data.get("version")) is not int:
+        raise BackupError("This file does not contain a valid Vial backup.")
+    if data["version"] != 1:
+        raise BackupError("Vial does not support this backup version.")
+    if type(data.get("uid")) is not int:
+        raise BackupError("The backup has no valid keyboard ID.")
+    if type(data.get("layout_options")) is not int or not -1 <= data["layout_options"] <= 0xffffffff:
+        raise BackupError("The layout options are missing or invalid.")
+    for field, label in (("layout", "keymap"), ("encoder_layout", "encoder layout")):
         layers = data.get(field)
-        if not isinstance(layers, list):
-            raise ValueError("Missing Vial layout data.")
+        if not isinstance(layers, list) or (field == "layout" and not layers):
+            raise BackupError(f"The {label} is missing or invalid.")
         for layer in layers:
             if not isinstance(layer, list) or (field == "layout" and not layer):
-                raise ValueError("Invalid layer in the backup.")
+                raise BackupError(f"The {label} contains an invalid layer.")
             for row in layer:
                 if not (isinstance(row, list) and row and all(map(key, row)) and
                         (field == "layout" or len(row) == 2)):
-                    raise ValueError("Invalid key or encoder in the backup.")
-    for field in ("macro", "tap_dance", "combo", "key_override", "alt_repeat_key"):
+                    raise BackupError(f"The {label} contains an invalid key assignment.")
+    sections = {"tap_dance": "Tap Dance", "combo": "Combos",
+                "key_override": "Key Overrides", "alt_repeat_key": "Alt Repeat"}
+    for field, label in sections.items():
         if not isinstance(data.get(field, []), list):
-            raise ValueError("Invalid Vial entries in the backup.")
+            raise BackupError(f"The {label} section has an invalid format.")
     for field in ("tap_dance", "combo"):
         for row in data.get(field, []):
             if not (isinstance(row, list) and len(row) == 5 and all(map(key, row[:4])) and
                     (key(row[4]) if field == "combo" else type(row[4]) is int and 0 <= row[4] <= 65535)):
-                raise ValueError("Invalid Tap Dance or Combo entry.")
-    for macro in data.get("macro", []):
-        if not isinstance(macro, list):
-            raise ValueError("Invalid macro in the backup.")
-        for act in macro:
-            if not (isinstance(act, list) and len(act) >= 2 and (
-                    act[0] == "text" and len(act) == 2 and isinstance(act[1], str) or
-                    act[0] == "delay" and len(act) == 2 and type(act[1]) is int or
-                    act[0] in ("tap", "down", "up") and all(map(key, act[1:])))):
-                raise ValueError("Invalid macro action in the backup.")
+                raise BackupError(f"The {sections[field]} section contains an invalid entry.")
     settings = data.get("settings", {})
     if not isinstance(settings, dict) or not all(key.isdecimal() for key in settings):
-        raise ValueError("Invalid settings in the backup.")
+        raise BackupError("The QMK Settings section has an invalid format.")
+
+
+def macro_problem(macros):
+    """Check action structure before User key remapping inspects any actions."""
+    if not isinstance(macros, list):
+        return "The Macros section has an invalid format."
+    for slot, macro in enumerate(macros):
+        if not isinstance(macro, list):
+            return f"M{slot} has an invalid format."
+        for act in macro:
+            if not isinstance(act, list) or len(act) < 2:
+                return f"M{slot} contains an invalid action."
+            if act[0] == "text" and len(act) == 2 and isinstance(act[1], str):
+                # NUL terminates a slot. The prefix introduces a Vial action.
+                if "\0" in act[1] or "\x01" in act[1]:
+                    return f"M{slot} contains a reserved control character."
+                try:
+                    act[1].encode("utf-8")
+                except UnicodeEncodeError:
+                    return f"M{slot} contains text that Vial cannot encode."
+            elif act[0] == "delay" and len(act) == 2 and type(act[1]) is int:
+                # Vial stores two nonzero base-255 digits.
+                if not 0 <= act[1] < 255 * 255:
+                    return f"M{slot} has a delay outside the range of 0–65,024 ms."
+            elif act[0] not in ("tap", "down", "up") or not all(type(k) in (int, str) for k in act[1:]):
+                return f"M{slot} contains an invalid action."
+    return None
 
 
 def prepare_layout(kb, raw):
+    if not raw:
+        raise BackupError("The backup file is empty.")
     try:
         data = json.loads(raw)
     except (ValueError, RecursionError):
-        raise ValueError("Cannot read this backup. Choose a valid .vil file.") from None
+        raise BackupError("The backup is damaged or uses an unrecognized format.") from None
     validate_native(data)
     if data["layout_options"] == -1:  # Vial uses -1 when layout options are absent.
         data["layout_options"] = kb.layout_options
@@ -667,6 +760,10 @@ def prepare_layout(kb, raw):
     plan = RestorePlan(kb, data.get("akatech", {}))
     plan.standard_only = reason
     plan.akt_excluded = has_akt and reason is not None
+    if "macro" in data:
+        problem = macro_problem(data["macro"])
+        if problem:
+            plan.skip_macros(data, problem)
     if "akatech" in data:
         plan.prepare_user_keys(data)
     plan.prepare_native(data)
@@ -680,7 +777,7 @@ def load_layout(window, raw=None):
         window.rebuild()
         return
 
-    from editor.minimi_restore import RestoreDialog
+    from editor.minimi_restore import RestoreDialog, file_problem
 
     if getattr(window, "akt_restore", None) is not None:
         return
@@ -704,4 +801,4 @@ def load_layout(window, raw=None):
             dialog.reject()
             raise
     except ERRORS as error:
-        QMessageBox.warning(window, "Could not restore layout", f"{error}\nNo changes were sent.")
+        QMessageBox.warning(window, "Could not restore layout", f"{file_problem(error)}\nNo changes were sent.")

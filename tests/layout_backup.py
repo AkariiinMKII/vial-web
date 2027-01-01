@@ -712,16 +712,41 @@ def preview_settings():
     warning.reset_mock()
     w.on_layout_loaded(raw)
     assert warning.called and not b.writes and not w.lock_ui.called
-    assert "changed during restore" in warning.call_args.args[2]
+    assert "Custom settings changed while Vial was checking the backup." in warning.call_args.args[2]
 
     b, k, w = setup()
     b.reject = 19
     warning.reset_mock()
     assert backup.save_layout(w.keymap_editor) is None and warning.called
+    assert warning.call_args.args[2] == "The keyboard rejected the request for saved Custom settings."
     warning.reset_mock()
     w.on_layout_loaded(raw)
     assert warning.called and not b.writes and all(cmd[5] == 19 for cmd in b.calls)
     print("AKT saved settings, live pin release and conflicting preview revisions PASS")
+
+
+def backup_errors():
+    b, k, w = setup()
+    editor = w.keymap_editor
+    for error, expected in (
+            (TimeoutError("PRIVATE_DRIVER_DATA"), "The keyboard response timed out."),
+            (OSError("failed to communicate with the device /private"), "Vial could not communicate with the keyboard."),
+            (ValueError("No reply. PRIVATE_DRIVER_DATA"), "No valid reply from the keyboard."),
+            (ValueError("Settings changed elsewhere."), "The keyboard settings changed during backup."),
+            (ValueError("Flash write failed."), "Vial could not read the keyboard settings."),
+            (OSError("PRIVATE_DRIVER_DATA"), "Vial could not create the backup.")):
+        warning.reset_mock()
+        with patch.object(k, "usb_send", side_effect=error):
+            assert backup.save_layout(editor) is None
+        warning.assert_called_once_with(None, "Save layout", expected)
+    with patch.object(editor.device, "keyboard", SimpleNamespace(akt_profile=PROFILE, keyboard_id=UID)):
+        assert backup.save_layout(editor) is None
+        assert warning.call_args.args[2] == "The selected keyboard changed."
+    with patch.dict(b.rgb, {129: [42]}):
+        assert backup.save_layout(editor) is None
+        assert warning.call_args.args[2] == "The keyboard reported an invalid lighting effect."
+    assert not b.writes and backup.save_layout(editor)
+    print("AKT backup errors, device changes, safe messages and retry PASS")
 
 
 def conflicts():
@@ -859,15 +884,39 @@ def file_picker():
         event.acceptProposedAction.assert_called_once()
         assert d.primary.isEnabled() and d.drop.filename.text() == path.name
         d.drop.load(str(path) + ".bin")
+        assert d.feedback.text() == "Vial backups must be .vil files."
+        d.drop.load(str(path.parent / "private-filename.vil"))
+        assert d.feedback.text() == "Vial could not open this backup file."
         assert not d.primary.isEnabled() and d.plan is None
 
     for bad in (b"", b"{", b"[]", b"x" * (MAX_BACKUP + 1), encode(dict(data, layout=[[]])),
                 encode(dict(data, layout=[[["NOT_A_VALID_KEY"]]])),
                 encode(dict(data, encoder_layout=[[["KC_A", "KC_B"]]])),
-                encode(dict(data, encoder_layout=[[["KC_A"]]])), encode(dict(data, macro=[[["bad"]]])),
+                encode(dict(data, encoder_layout=[[["KC_A"]]])),
                 encode(dict(data, layout_options=True)), encode(dict(data, combo=[["KC_A"]]))):
         d.validate_file(bad)
         assert d.feedback.text() and d.plan is None and not d.primary.isEnabled()
+    # Device and file errors must explain what failed without exposing raw field names or exceptions.
+    for bad, reason in (
+            (b"", "The backup file is empty."),
+            (b"{", "The backup is damaged or uses an unrecognized format."),
+            (encode(dict(data, version=2)), "Vial does not support this backup version."),
+            (encode(dict(data, encoder_layout=None)), "The encoder layout is missing or invalid."),
+            (encode(dict(data, combo=[[]])), "The Combos section contains an invalid entry."),
+            (encode(dict(data, tap_dance=[[]])), "The Tap Dance section contains an invalid entry."),
+            (encode(dict(data, akatech=dict(data["akatech"], custom={"auto_usb": 2}))),
+             "The setting for automatic USB switching is invalid.")):
+        d.validate_file(bad)
+        assert d.feedback.text() == reason, d.feedback.text()
+        assert not d.primary.isEnabled() and d.cancel.isEnabled() and d.plan is None
+    b.reject = OPCODE["ReadSaved"]
+    d.validate_file(raw)
+    assert d.feedback.text() == "The keyboard rejected the request for saved Custom settings."
+    b.reject = None
+    with patch.object(k, "usb_send", side_effect=TimeoutError("PRIVATE_DRIVER_DATA")):
+        d.validate_file(raw)
+        assert d.feedback.text() == "The keyboard response timed out."
+    assert not b.writes and not d.primary.isEnabled() and d.cancel.isEnabled()
     for field, value in (("model", "Another"), ("version", 2)):
         foreign = deepcopy(data)
         foreign["akatech"][field] = value
@@ -906,8 +955,13 @@ def file_picker():
     d.validate_file(encode(mixed))
     assert d.feedback.text() == summary and "macro" not in d.plan.data
     assert set(d.plan.protected) == {"Keymap"}
+    mixed["macro"][0] = [["text", "a\0b"]]
+    d.validate_file(encode(mixed))
+    assert d.feedback.text() == summary and "macro" not in d.plan.data
+    assert set(d.plan.protected) == {"Keymap"}
     d.validate_file(encode(dict(mixed, uid=UID + 1)))
-    assert d.feedback.text().endswith(summary) and "different keyboard" in d.feedback.text()
+    assert d.feedback.text() == ("This backup belongs to a different keyboard. "
+                                 "AKT settings will be skipped. " + summary)
     assert d.primary.text() == "Use standard layout only" and "akatech" not in d.plan.data
     assert not b.pending and not b.writes
     d.validate_file(encode(dict(data, layout_options=-1)))
@@ -921,6 +975,28 @@ def file_picker():
     d.cancel.click()
     assert w.akt_restore is None and not b.unlocked
     w.unlock_ui.assert_called_once()
+
+    for lost in (True, False):
+        _, _, picker = setup()
+        MainWindow.on_layout_load(picker)
+        opened = picker.akt_restore
+        opened.validate_file(raw)
+        assert opened.primary.isEnabled()
+        original = picker.autorefresh.current_device
+        picker.autorefresh.current_device = None if lost else object()
+        if lost:
+            opened.primary.click()  # Disconnect without a combobox event.
+        else:
+            picker.combobox_devices.setCurrentIndex(1)
+        assert opened.phase == "unavailable" and opened.plan is None
+        assert opened.drop.isHidden() and opened.primary.isHidden()
+        assert opened.cancel.text() == "Close" and opened.cancel.isEnabled()
+        picker.autorefresh.current_device = original
+        opened.validate_file(raw)
+        opened.advance()
+        assert opened.plan is None and opened.phase == "unavailable"
+        opened.cancel.click()
+        picker.unlock_ui.assert_called_once()
 
     with patch.object(sys, "platform", "emscripten"), patch.dict(sys.modules, vialglue=Mock()) as modules:
         bridge = modules["vialglue"].load_layout
@@ -952,12 +1028,77 @@ def file_picker():
         assert w.akt_restore.phase == "select" and not w.akt_restore.choices["Keymap"].isEnabled()
         w.akt_restore.cancel.click()
         assert w.akt_restore is None and not b.writes
+        MainWindow.on_layout_load(w)
+        session = latest()["token"]
+        file_event(w, session, 1, "check", raw.hex())
+        w.autorefresh.current_device = None
+        file_event(w, session, 1, "next")
+        assert latest()["mode"] == "unavailable" and latest()["message"] == "The keyboard disconnected."
+        file_event(w, session, 2, "check", raw.hex())
+        file_event(w, session, 2, "next")
+        assert w.akt_restore.plan is None and not b.writes and not b.pending
+        file_event(w, session, 2, "cancel")
+        assert w.akt_restore is None and latest()["mode"] == "close"
         # Native Vial still requests the unmodified system picker.
         b, k, w = setup(None)
         MainWindow.on_layout_load(w)
         bridge.assert_called_with()
         assert not b.calls and not getattr(w, "akt_restore", None)
     print("AKT desktop and browser picker, validation, stale events, cancellation and native bypass PASS")
+
+
+def macro_boundaries():
+    b, k, w = setup()
+    b.unlocked = False
+    k.macro_count = 3
+    k.macro = original = b"A\0B\0C\0"
+    data = json.loads(backup.save_layout(w.keymap_editor))
+    data["layout"][0][0][0] = "KC_B"
+    MainWindow.on_layout_load(w)
+    d = w.akt_restore
+
+    def check_skipped(macros, why):
+        d.validate_file(encode(dict(data, macro=macros)))
+        assert d.feedback.text() == "Some settings cannot be restored (Macros).", d.feedback.text()
+        assert d.primary.isEnabled() and not d.plan.protected and not b.writes
+        assert "macro" not in d.plan.data
+        assert d.plan.explanation("Macros", d.plan.results["Macros"]) == why, d.plan.results["Macros"]
+
+    check_skipped({}, "The Macros section has an invalid format.")
+    check_skipped([None], "M0 has an invalid format.")
+    with patch.object(k, "layout_macro_bytes", return_value=b"A\0B\0EXTRA\0C\0"):
+        check_skipped(data["macro"], "The macro data has invalid slot boundaries.")
+    for act in ([], ["bad"], ["delay", True], ["text", 0], ["tap", {}], ["down", False]):
+        check_skipped([[], [act]], "M1 contains an invalid action.")
+    for delay in (-256, -255, -1, 65025):
+        check_skipped([[], [["delay", delay]]], "M1 has a delay outside the range of 0–65,024 ms.")
+    for tag in ("tap", "down", "up"):
+        for code in (0, "KC_NO", "0x0000"):
+            check_skipped([[], [[tag, "KC_A", code]]], "M1 contains a key action with no assigned key.")
+        for code in (-1, 65536, "NOT_A_VALID_KEY"):
+            check_skipped([[], [[tag, code]]], "M1 contains an invalid keycode.")
+    check_skipped([[], [["text", chr(0xd800)]]], "M1 contains text that Vial cannot encode.")
+    valid = [["text", "é\t\n"], ["delay", 0], ["delay", 65024], ["tap", "0x0200"],
+             ["down", "KC_A"], ["up", "KC_A"]]
+    for macros in ([], [valid]):
+        d.validate_file(encode(dict(data, macro=macros)))
+        assert d.feedback.text() == "Ready to restore." and set(d.plan.protected) == {"Macros"}
+        assert k.layout_macro_bytes(d.plan.data["macro"]).count(b"\0") == 3
+
+    why = "M1 contains a reserved control character."
+    for char in ("\x01", "\0"):
+        check_skipped([[["text", "first"]], [["text", "PRIVATE" + char + "input"]], [["text", "last"]]], why)
+    d.primary.click()
+    assert d.phase == "select" and not d.choices["Macros"].isEnabled()
+    hover_reason(d, "Macros", why)
+    d.primary.click()
+    finish(d)
+    assert rows(w)["Keymap"] == backup.APPLIED and k.layout[0, 0, 0] == "KC_B"
+    assert d.details["Macros"].text() == "Skipped" and why in d.report_text and "PRIVATE" not in d.report_text
+    assert k.macro == original and "macro" not in b.writes
+    assert not any(cmd[:2] == bytes((254, 6)) for cmd in b.calls)
+    d.cancel.click()
+    print("AKT invalid macro isolation, slot boundaries, shared reasons and no unnecessary unlock PASS")
 
 
 def macro_capacity():
@@ -1395,7 +1536,7 @@ if __name__ == "__main__":
     with patch.object(QMessageBox, "warning") as warning, patch.object(QMessageBox, "information") as information, \
             patch.object(QMessageBox, "question") as question:
         for scenario in (exercise, restore_reasons, feature_changes, preview_settings, file_picker, macro_capacity,
-                         restore_flow, conflicts, user_key_metadata):
+                         macro_boundaries, backup_errors, restore_flow, conflicts, user_key_metadata):
             question.return_value = QMessageBox.Yes
             scenario()
             for window in windows:

@@ -360,7 +360,8 @@ body {
 }
 #restore_file .partial { color: #ffcd73; }
 #restore_file .dfu-actions { margin-top: auto; }
-#ble_dfu label:has(input:disabled) { display: none; }
+#ble_dfu label:has(input:disabled), #restore_file label[hidden],
+#restore_file:has(.primary[hidden]) > p { display: none; }
 :is(#ble_dfu, #restore_file) label.dragging, :is(#ble_dfu, #restore_file) label:focus-within {
     border-color: #80cbff;
     background-color: #80cbff18;
@@ -481,7 +482,7 @@ body {
         </div>
         <h3 id="restore_file_title">File</h3>
     </header>
-    <p>Choose a Vial backup to check it against this keyboard.</p>
+    <p>Choose a .vil backup for this keyboard.</p>
     <label>
         <input type="file" accept=".vil" aria-label="Choose a .vil backup">
         <span class="file-button" aria-hidden="true">Choose File</span>
@@ -623,8 +624,11 @@ body {
         await device.open();
         g_device = device;
         const ended = new Promise(resolve => { finishSession = resolve; });
+        let detached = false;
         const disconnected = event => {
-            if (event.device === device) finishSession(restarting);
+            if (event.device !== device) return;
+            detached = true;
+            finishSession(restarting);
         };
         let reload;
         try {
@@ -654,6 +658,12 @@ body {
             finishSession = null;
             exitRelease = null;
             g_device = null;
+            const restore = document.getElementById("restore_file");
+            if (restore.open) {
+                if (detached && !reload)
+                    restoreFile({mode: "unavailable", token: restore.token, message: "The keyboard disconnected."});
+                else restore.close();
+            }
             clearTimeout(hostPoll);
             device.oninputreport = null;
             dfuTransfer?.finish();
@@ -669,8 +679,6 @@ body {
             }
         }
         // BLE upload uses a separate GATT connection. HID can disappear first.
-        const restore = document.getElementById("restore_file");
-        if (restore.open) restore.close();
         const dfu = document.getElementById("ble_dfu");
         if (candidate) MiniMiDfu.prompt({stage: "idle"});
         if (candidate && dfu.open)
@@ -818,7 +826,15 @@ body {
             if (!dialog.open || dialog.token !== token) return;
             if (mode === "close") {
                 dialog.close();
-            } else if (dialog.sequence === sequence) {
+            } else if (mode === "unavailable") {
+                // Session loss supersedes every in-flight file check.
+                next.hidden = label.hidden = true;
+                next.disabled = input.disabled = true;
+                cancel.disabled = false;
+                cancel.textContent = "Close";
+                output.className = "error";
+                output.textContent = message;
+            } else if (!next.hidden && dialog.sequence === sequence) {
                 output.className = state;
                 output.textContent = message;
                 next.textContent = button;
@@ -829,6 +845,8 @@ body {
         }
         dialog.token = token;
         dialog.sequence = 0;
+        next.hidden = label.hidden = false;
+        cancel.textContent = "Cancel";
         const current = () => dialog.open && dialog.token === token;
         function send(event, hex = "") {
             // Only integers, a fixed event name and hex bytes cross the Python bridge.
@@ -845,26 +863,27 @@ body {
             next.disabled = true;
             output.className = "error";
             if (files.length !== 1 || !/\.vil$/i.test(file.name)) {
-                output.textContent = "Choose one .vil backup.";
+                output.textContent = files.length !== 1
+                    ? "Vial can check only one backup at a time." : "Vial backups must be .vil files.";
                 return;
             }
             if (file.size > 1024 * 1024) {
-                output.textContent = "Choose a backup no larger than 1 MB.";
+                output.textContent = "The backup exceeds the 1 MB limit.";
                 return;
             }
             output.className = "";
             output.textContent = "Checking backup…";
             try {
                 const bytes = new Uint8Array(await file.arrayBuffer());
-                if (!current() || dialog.sequence !== id) return;
+                if (!current() || next.hidden || dialog.sequence !== id) return;
                 const hex = Array.from(bytes, value => value.toString(16).padStart(2, "0")).join("");
                 input.disabled = cancel.disabled = true;
                 send("check", hex);
             } catch {
-                if (!current() || dialog.sequence !== id) return;
+                if (!current() || next.hidden || dialog.sequence !== id) return;
                 input.disabled = cancel.disabled = false;
                 output.className = "error";
-                output.textContent = "Could not read this file. Choose another backup.";
+                output.textContent = "Vial could not open this backup file.";
             }
         }
         input.value = output.textContent = output.className = "";

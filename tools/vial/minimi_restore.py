@@ -13,7 +13,7 @@ from PyQt5.QtWidgets import (
 from editor.akt_unlock import challenge_reference
 from editor.minimi_backup import (
     APPLIED, DESELECTED, ERRORS, INCOMPLETE, MISSING_USER_KEY, PARTIAL, PENDING, SKIPPED,
-    UNSUPPORTED, LightingError, prepare_layout,
+    UNSUPPORTED, BackupError, LightingError, communication_problem, prepare_layout,
 )
 from editor.minimi_firmware import ChecklistLabel, ChecklistTip, UpgradeSteps
 from editor.minimi_panel import note
@@ -46,20 +46,30 @@ SAVE_NOTICE = "Keep the keyboard powered on for a few seconds to finish saving."
 CANCEL_NOTICE = "Completed changes remain on the keyboard. Remaining items were not restored."
 
 
-def failure_details(error):
+def file_problem(error):
+    """Only show known causes during the read-only file check."""
+    if isinstance(error, BackupError):
+        return str(error)
+    return failure_details(error, checking_file=True)[0]
+
+
+def failure_details(error, *, checking_file=False):
     """Return a short cause and separate guidance. Never export raw driver errors."""
     if isinstance(error, LightingError):
         return str(error), "Read the lighting settings again before retrying."
     message = str(error).lower()
     verify = "Read the keyboard settings again before retrying."
-    if isinstance(error, TimeoutError) or "timeout" in message or "timed out" in message:
-        return "The keyboard response timed out.", verify
+    cause = communication_problem(error)
+    if cause:
+        return cause, verify
+    if checking_file:
+        if "changed elsewhere" in message:
+            return "The keyboard settings changed during the check.", ""
+        if "flash write" in message:
+            return "The keyboard could not return its saved settings.", ""
     if "locked during restore" in message or "locked again" in message:
         return "The keyboard was locked during restore.", "Reopen the backup to unlock the keyboard."
     for phrase, cause, advice in (
-        ("no reply", "No valid reply from the keyboard.", verify),
-        ("lost reply", "The keyboard reply was lost.", verify),
-        ("failed to communicate", "Vial could not communicate with the keyboard.", verify),
         ("flash write", "The keyboard could not save this item to flash.", verify),
         ("changed elsewhere", "The keyboard settings changed during restore.", verify),
         ("keyboard changed", "The selected keyboard changed.", "Reconnect to the original keyboard."),
@@ -72,6 +82,8 @@ def failure_details(error):
     ):
         if phrase in message:
             return cause, advice
+    if checking_file:
+        return "Vial could not finish checking this backup.", ""
     return "The restore failed for an unknown reason.", "Check the active connection and read the keyboard again."
 
 
@@ -189,13 +201,14 @@ class BackupDrop(QWidget):
 
     def load(self, path):
         self.filename.setText(self.fontMetrics().elidedText(os.path.basename(path), Qt.ElideMiddle, 265))
+        if not path.lower().endswith(".vil"):
+            self.dialog.file_error("Vial backups must be .vil files.")
+            return
         try:
-            if not path.lower().endswith(".vil"):
-                raise ValueError("Choose a .vil backup.")
             with open(path, "rb") as stream:
                 raw = stream.read(MAX_BACKUP + 1)
-        except ERRORS as error:
-            self.dialog.file_error(str(error))
+        except ERRORS:
+            self.dialog.file_error("Vial could not open this backup file.")
         else:
             self.dialog.validate_file(raw)
 
@@ -208,10 +221,12 @@ MAX_BACKUP = 1024 * 1024
 
 def file_event(window, token, sequence, action, encoded=""):
     dialog = getattr(window, "akt_restore", None)
-    if not dialog or dialog.phase != "file" or dialog.token != token:
+    if not dialog or dialog.phase not in ("file", "unavailable") or dialog.token != token:
         return
     if action == "cancel":
         dialog.reject()
+    elif dialog.phase != "file":
+        return
     elif action == "check" and sequence > dialog.sequence:
         dialog.sequence = sequence
         dialog.validate_file(bytes.fromhex(encoded))
@@ -312,7 +327,7 @@ class RestoreDialog(QDialog):
         if self.plan:
             self.review()
             return
-        self.page("file", "Choose a Vial backup to check it against this keyboard.")
+        self.page("file", "Choose a .vil backup for this keyboard.")
         self.primary.setText("Next")
         self.primary.setEnabled(False)
         if sys.platform == "emscripten":
@@ -332,6 +347,11 @@ class RestoreDialog(QDialog):
         vialglue.load_layout(json.dumps(dict(mode=mode, token=self.token, sequence=self.sequence, **message)))
 
     def file_feedback(self, state, message):
+        if self.phase != "file":
+            return
+        if not self.current():
+            self.end_selection()
+            return
         self.primary.setEnabled(bool(self.plan))
         self.primary.setText("Use standard layout only" if self.plan and self.plan.standard_only else "Next")
         if self.token:
@@ -343,21 +363,41 @@ class RestoreDialog(QDialog):
             self.feedback.setStyleSheet("color:" + color)
             self.feedback.setText(message)
 
+    def end_selection(self):
+        # A new file cannot restore the original device session.
+        self.phase = "unavailable"
+        self.plan = None
+        self.primary.setEnabled(False)
+        self.primary.hide()
+        self.cancel.setText("Close")
+        message = ("The keyboard disconnected." if self.main.autorefresh.current_device is None
+                   else "The selected keyboard changed.")
+        if self.token:
+            self.browser("unavailable", message=message)
+        else:
+            self.drop.hide()
+            self.hint.setText(message)
+            self.feedback.hide()
+
     def file_error(self, message):
         self.plan = None
         self.file_feedback("error", message)
 
     def validate_file(self, raw):
+        if self.phase != "file":
+            return
         self.plan = None
         self.primary.setEnabled(False)
         try:
             self.check_device()
             if len(raw) > MAX_BACKUP:
-                raise ValueError("Choose a backup no larger than 1 MB.")
+                raise BackupError("The backup exceeds the 1 MB limit.")
             plan = prepare_layout(self.kb, raw)
             self.check_device()
         except ERRORS as error:
-            self.file_error(str(error) or "Invalid backup.")
+            self.file_error(file_problem(error))
+            return
+        if self.phase != "file":
             return
         self.plan = plan
         warnings = []
@@ -386,6 +426,9 @@ class RestoreDialog(QDialog):
 
     def review(self):
         review = self.plan.protected and not self.unlocked()
+        self.check_device()
+        if self.phase == "unavailable":
+            return
         self.close_picker()
         self.primary.setEnabled(True)
         if review:
@@ -480,7 +523,7 @@ class RestoreDialog(QDialog):
             self.selection()
 
     def current(self):
-        return (self.device is self.main.autorefresh.current_device and
+        return (self.device is not None and self.device is self.main.autorefresh.current_device and
                 self.device is self.main.keymap_editor.device and self.device.keyboard is self.kb)
 
     def check_device(self):
@@ -622,7 +665,7 @@ class RestoreDialog(QDialog):
 
     def advance(self, *, unlock=False):
         # Single-shot timers never fire inside the preceding HID transaction.
-        if self.phase in ("report", "closed") or self.busy:
+        if self.phase in ("report", "closed", "unavailable") or self.busy:
             return
         self.busy = True
         try:
@@ -644,8 +687,8 @@ class RestoreDialog(QDialog):
                 self.advance_section()
         except ERRORS as error:
             if self.phase == "file":
-                self.file_error(str(error))
-            else:
+                self.file_error(file_problem(error))
+            elif self.phase != "unavailable":
                 self.finish_restore(error=error)
         finally:
             self.busy = False
@@ -749,7 +792,10 @@ class RestoreDialog(QDialog):
             self.main.unlock_ui()
 
     def device_changed(self):
-        if self.phase != "running":
+        if self.phase == "file":
+            if not self.current():
+                self.end_selection()
+        elif self.phase not in ("running", "unavailable"):
             self.reject()
 
     def reject(self):
