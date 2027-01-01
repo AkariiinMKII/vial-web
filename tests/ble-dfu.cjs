@@ -449,6 +449,7 @@ async function decisions(firmware, target) {
         assert.equal(timer.textContent, "");
         assert.equal(output.className, "");
         await pending;
+        assert.deepEqual(notices, []);
         assert.equal(output.className, "error");
         assert(!input.disabled && !field(".primary").disabled);
         assert(checklist.hidden);

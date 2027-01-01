@@ -775,10 +775,7 @@ const MiniMiDfu = (() => {
                 return;
             }
             // A cancelled Bluetooth chooser can be retried in the same window.
-            if (submittedWindow !== windowId) {
-                submittedWindow = windowId;
-                notify("started");
-            }
+            submittedWindow = windowId;
             transferring = true;
             clearInterval(clock);
             dialog.querySelector("time").textContent = "";
