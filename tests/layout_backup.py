@@ -759,6 +759,21 @@ def file_picker():
         d.validate_file(encode(foreign))
         assert d.primary.text() == "Use standard layout only"
         assert "akatech" not in d.plan.data and "skipped" in d.feedback.text()
+        assert "Only the standard layout was allowed." in d.plan.explanation("Custom", backup.ABSENT)
+    plain = {key: value for key, value in data.items() if key != "akatech"}
+    d.validate_file(encode(dict(plain, uid=UID + 1)))
+    assert d.primary.text() == "Use standard layout only"
+    assert d.feedback.text() == "This backup belongs to a different keyboard."
+    assert d.plan.explanation("Custom", backup.ABSENT) == "This backup has no data for this item."
+    assert "akatech" not in d.plan.data and set(d.plan.protected) == {"Keymap"}
+    d.validate_file(encode(dict(plain, uid=UID + 1, settings={"1": 1})))
+    assert d.feedback.text() == ("This backup belongs to a different keyboard. "
+                                 "Some settings cannot be restored (QMK Settings).")
+    with patch.object(k, "akt_profile", PROFILE._replace(flags=PROFILE.flags & ~(akt.RGB | akt.COMBOS))):
+        d.validate_file(raw)
+        assert d.feedback.text() == "Some settings cannot be restored (Mod Combos, Lighting)."
+        assert d.plan.skipped == {"Mod Combos", "Lighting"}
+        assert d.primary.text() == "Next"
     d.validate_file(encode(dict(data, settings={"1": 1})))
     assert "QMK Settings" in d.feedback.text() and "settings" not in d.plan.data
     assert d.plan.results["QMK Settings"] == backup.UNSUPPORTED
@@ -780,7 +795,7 @@ def file_picker():
     assert not b.pending and not b.writes
     d.validate_file(encode(dict(data, layout_options=-1)))
     assert d.plan.data["layout_options"] == k.layout_options
-    d.validate_file(encode({key: value for key, value in data.items() if key != "akatech"}))
+    d.validate_file(encode(plain))
     assert d.feedback.text() == "Ready to restore. No AKT settings included."
     d.validate_file(raw)
     assert d.primary.text() == "Next"

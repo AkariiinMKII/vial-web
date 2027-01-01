@@ -256,7 +256,7 @@ class RestorePlan:
                 self.results[label] = ABSENT
                 return {}
             if not profile.flags & flag:
-                self.skipped.add(name.replace("_", " "))
+                self.skipped.add(label)
                 self.results[label] = UNSUPPORTED
                 return {}
             check(isinstance(extra[name], dict), name)
@@ -476,7 +476,7 @@ class RestorePlan:
     def explanation(self, name, result):
         """Use the same reasons before and after restore. Never include backup contents."""
         if result == ABSENT:
-            if self.standard_only and name in ("Custom", "Mod Combos", "Lighting"):
+            if self.akt_excluded and name in ("Custom", "Mod Combos", "Lighting"):
                 return self.standard_only + " Only the standard layout was allowed."
             return "This backup has no data for this item."
         if result == UNSUPPORTED:
@@ -620,13 +620,15 @@ def prepare_layout(kb, raw):
     validate_native(data)
     if data["layout_options"] == -1:  # Vial uses -1 when layout options are absent.
         data["layout_options"] = kb.layout_options
-    reason = incompatibility(kb.akt_profile, data) if "akatech" in data else None
+    has_akt = "akatech" in data
+    reason = incompatibility(kb.akt_profile, data) if has_akt else None
     if data["uid"] != kb.keyboard_id:
         reason = "This backup belongs to a different keyboard."
     if reason:
         data.pop("akatech", None)
     plan = RestorePlan(kb, data.get("akatech", {}))
     plan.standard_only = reason
+    plan.akt_excluded = has_akt and reason is not None
     if "akatech" in data:
         plan.prepare_user_keys(data)
     plan.prepare_native(data)

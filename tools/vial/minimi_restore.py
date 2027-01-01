@@ -274,7 +274,9 @@ class RestoreDialog(QDialog):
         self.plan = plan
         warnings = []
         if plan.standard_only:
-            warnings.append(plan.standard_only + " AKT settings will be skipped.")
+            warnings.append(plan.standard_only)
+            if plan.akt_excluded:
+                warnings.append("AKT settings will be skipped.")
         # Use checklist labels and order. Several limits can affect one row,
         # and a partially restorable row may still be selectable.
         limited = [name for name, result in plan.results.items()
