@@ -245,7 +245,14 @@ def exit_release_report(pin):
     return (AKT_HEADER + bytes((OPCODE["ReleaseVial"], 0, 0xff, pin, RELEASE_ON_EXIT))).ljust(32, b"\0")
 
 
-def write_payload(values, revision):
+def write_payload(values, revision, *, fields=None):
+    # Both layouts pad up to the revision. Validate before their lengths become indistinguishable.
+    layouts = (OPTIONS, COMBO_FIELDS) if fields is None else (fields,)
+    if not any(layout.stop <= REVISION.start and len(values) == layout.stop - layout.start
+               for layout in layouts):
+        raise ValueError("Unexpected AKT settings size. No changes sent.")
+    if len(revision) != REVISION.stop - REVISION.start:
+        raise ValueError("Unexpected revision size. Read the settings again.")
     return values.ljust(REVISION.start - OPTIONS.start, b"\0") + revision
 
 

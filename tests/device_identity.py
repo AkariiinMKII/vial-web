@@ -136,4 +136,37 @@ for index, flags in enumerate(cases):
         assert combos.key_pickers[1].currentData() == shift
         assert combos.key_pickers[2].findData(28) == -1
         assert combos.key_pickers[2].findData(shift) == -1
+
+# Exercise both write paths with a known profile, independently of the last capability case.
+keyboard.keyboard_id, keyboard.akt_profile = UID, PROFILE
+revision = bytes.fromhex("12345678")
+with patch.object(custom, "exchange"), patch.object(combos, "exchange"):
+    custom.rebuild(device)
+    combos.rebuild(device)
+combos.display(PROFILE.defaults)
+for panel, operation, size, other in ((custom, "Preview", 17, 11), (custom, "Save", 17, 11),
+                                      (combos, True, 11, 17)):
+    custom.show_host(bytes((0, 0, 0x2e)))
+    route = custom.transport, custom.host.text(), custom.release_routes
+    values = panel.encode()
+    assert len(values) == size
+    for width, rev in ((size - 1, 4), (size + 1, 4), (other, 4), (21, 4), (size, 3), (size, 5)):
+        panel.revision = bytes(rev)
+        if panel is combos:
+            combos.apply.setEnabled(True)
+        with patch.object(panel, "encode", return_value=bytes(width)), patch.object(panel, "request") as send:
+            panel.exchange(operation)
+            send.assert_not_called()
+            assert "size" in panel.status.text().lower()
+            assert (custom.transport, custom.host.text(), custom.release_routes) == route
+
+    # A fresh read restores the revision and allows a correctly padded write.
+    expected = values + bytes(20 - size) + revision
+    with patch.object(panel, "request", return_value=bytes(8) + expected) as send:
+        panel.exchange(False if panel is combos else "Read")
+        send.reset_mock()
+        panel.exchange(operation)
+        send.assert_called_once_with("ApplyCombos" if panel is combos else operation, expected)
+        assert panel.revision == revision and panel.encode() == values
+print("AKT write sizes, route preservation and retry after read PASS")
 print("AKT identity, capability isolation, layout switch, defaults and standard Vial PASS")

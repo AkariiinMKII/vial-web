@@ -188,7 +188,7 @@ class ModCombos(MiniMiPanel):
             if writing:
                 if not self.apply.isEnabled():
                     return
-                payload = write_payload(self.encode(), self.revision)
+                payload = write_payload(self.encode(), self.revision, fields=COMBO_FIELDS)
             reply = self.request("ApplyCombos" if writing else "ReadCombos", payload)
             if reply[7] or (writing and reply[COMBO_FIELDS] != payload[:len(self.defaults)]):
                 raise ValueError("Combo settings rejected. Read again to check the keyboard.")

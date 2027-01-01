@@ -694,16 +694,20 @@ class MiniMi(MiniMiPanel):
 
     def exchange(self, action, section=None):
         writing = action in ("Preview", "Save")
+        payload = b""
+        if writing:
+            try:
+                if self.revision is None:
+                    raise ValueError("Read the keyboard settings before applying changes.")
+                payload = write_payload(self.encode(), self.revision, fields=OPTIONS)
+            except (TypeError, ValueError) as error:
+                self.status.setText(str(error))
+                return
         try:
-            payload = b""
             if action == "Toggle":
                 if not supports_akt(self.device, SWAP) or self.swap_channel is None:
                     return
                 payload = bytes([self.swap_channel])
-            elif writing:
-                if self.revision is None:
-                    raise ValueError("Read the keyboard settings before applying changes.")
-                payload = write_payload(self.encode(), self.revision)
             if action == "Status" and supports_akt(self.device, SWAP):
                 reply = self.protocol.request(self.device.keyboard, action)
             else:
