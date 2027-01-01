@@ -762,6 +762,22 @@ def file_picker():
     d.validate_file(encode(dict(data, settings={"1": 1})))
     assert "QMK Settings" in d.feedback.text() and "settings" not in d.plan.data
     assert d.plan.results["QMK Settings"] == backup.UNSUPPORTED
+    # Extra slots, an unsupported table and a disabled section used to
+    # mask each other. Match the checklist order, even for combined limits.
+    mixed = dict(data, settings={"1": 1}, macro=[[], []], tap_dance=[["KC_A"] * 4 + [300]])
+    summary = "Some settings cannot be restored (Macros, Tap Dance, QMK Settings)."
+    d.validate_file(encode(mixed))
+    assert d.feedback.text() == summary and d.primary.isEnabled()
+    assert d.plan.results["Macros"] == backup.PENDING
+    assert d.plan.results["Tap Dance"] == backup.UNSUPPORTED
+    mixed["macro"][0] = [["text", "x" * 1024]]
+    d.validate_file(encode(mixed))
+    assert d.feedback.text() == summary and "macro" not in d.plan.data
+    assert set(d.plan.protected) == {"Keymap"}
+    d.validate_file(encode(dict(mixed, uid=UID + 1)))
+    assert d.feedback.text().endswith(summary) and "different keyboard" in d.feedback.text()
+    assert d.primary.text() == "Use standard layout only" and "akatech" not in d.plan.data
+    assert not b.pending and not b.writes
     d.validate_file(encode(dict(data, layout_options=-1)))
     assert d.plan.data["layout_options"] == k.layout_options
     d.validate_file(encode({key: value for key, value in data.items() if key != "akatech"}))
@@ -781,14 +797,16 @@ def file_picker():
         MainWindow.on_layout_load(w)
         token = latest()["token"]
         assert latest()["mode"] == "open" and not w.akt_restore.isVisible()
-        file_event(w, token, 1, "check", raw.hex())
+        file_event(w, token, 1, "check", encode(mixed).hex())
+        assert latest()["state"] == "partial" and latest()["message"] == summary
+        file_event(w, token, 2, "check", raw.hex())
         assert latest()["state"] == "ready" and latest()["button"] == "Next"
         assert latest()["message"] == "Ready to restore."
-        file_event(w, token, 2, "check", "ff")
-        file_event(w, token, 1, "check", raw.hex())
-        file_event(w, token, 1, "next")
+        file_event(w, token, 3, "check", "ff")
+        file_event(w, token, 2, "check", raw.hex())
+        file_event(w, token, 2, "next")
         assert latest()["state"] == "error" and w.akt_restore.phase == "file"
-        file_event(w, token, 2, "cancel")
+        file_event(w, token, 3, "cancel")
         assert w.akt_restore is None and latest()["mode"] == "close"
         MainWindow.on_layout_load(w)
         session = latest()["token"]

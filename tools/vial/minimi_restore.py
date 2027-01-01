@@ -272,13 +272,17 @@ class RestoreDialog(QDialog):
             self.file_error(str(error) or "Invalid backup.")
             return
         self.plan = plan
+        warnings = []
         if plan.standard_only:
-            self.file_feedback("partial", plan.standard_only + " AKT settings will be skipped.")
-        elif plan.skipped or plan.partial or UNSUPPORTED in plan.results.values():
-            missing = plan.skipped or plan.partial or {name for name, value in plan.results.items()
-                                                       if value == UNSUPPORTED}
-            self.file_feedback("partial", "Backup partially available. Some settings will be skipped (" +
-                               ", ".join(sorted(missing)) + ").")
+            warnings.append(plan.standard_only + " AKT settings will be skipped.")
+        # Use checklist labels and order. Several limits can affect one row,
+        # and a partially restorable row may still be selectable.
+        limited = [name for name, result in plan.results.items()
+                   if result == UNSUPPORTED or result[0] == PARTIAL or name in plan.partial]
+        if limited:
+            warnings.append("Some settings cannot be restored (" + ", ".join(limited) + ").")
+        if warnings:
+            self.file_feedback("partial", " ".join(warnings))
         else:
             message = "Ready to restore."
             if "akatech" not in plan.data:
