@@ -11,8 +11,8 @@ from PyQt5.QtWidgets import (
 )
 from editor.akt_unlock import challenge_reference
 from editor.minimi_backup import (
-    APPLIED, DESELECTED, ERRORS, INCOMPLETE, PARTIAL, PENDING, SKIPPED,
-    UNSUPPORTED, prepare_layout,
+    APPLIED, DESELECTED, ERRORS, INCOMPLETE, MISSING_USER_KEY, PARTIAL, PENDING, SKIPPED,
+    UNSUPPORTED, LightingError, prepare_layout,
 )
 from editor.minimi_firmware import ChecklistLabel, ChecklistTip, UpgradeSteps
 from editor.minimi_panel import note
@@ -26,37 +26,50 @@ def display_result(plan, name, finished):
     result = plan.results[name]
     if result == PENDING:
         if finished:
-            return None, "Skipped", "Not attempted before the restore stopped."
+            return None, "Skipped", "Restore stopped before this item was processed."
         return None, "Pending", ""
     if result == APPLIED:
         return True, "Applied", ""
     if result == INCOMPLETE:
-        return False, "Failed", "Only part of this item could be restored. " + plan.explanation(name, result)
+        return False, "Failed", plan.explanation(name, result)
     if result[0] is False:
         return False, "Failed", result[1]
     return None, "Skipped", plan.explanation(name, result)
 
 
-def failure_note(error):
-    # Driver exceptions may include paths or data. Only export known explanations.
+LOCK_FAILURE = "Vial could not verify that the keyboard was locked."
+LOCK_ADVICE = "Check Security → Lock before leaving Vial."
+REFRESH_FAILURE = "Vial could not refresh the keyboard settings."
+REFRESH_ADVICE = "Reconnect to check the keyboard."
+
+
+def failure_details(error):
+    """Return a short cause and separate guidance. Never export raw driver errors."""
+    if isinstance(error, LightingError):
+        return str(error), "Read the lighting settings again before retrying."
     message = str(error).lower()
-    for phrase, note in (
-        ("timeout", "The keyboard response timed out."),
-        ("timed out", "The keyboard response timed out."),
-        ("no reply", "No reply from the keyboard."),
-        ("lost reply", "The keyboard reply was lost."),
-        ("flash write", "Writing to flash failed. Settings were not saved."),
-        ("changed elsewhere", "Settings changed elsewhere. Read them again before retrying."),
-        ("locked again", "The keyboard locked again. Reopen the backup to unlock it."),
-        ("keyboard changed", "The selected keyboard changed."),
-        ("lighting", "The lighting update could not be verified."),
-        ("keyboard rejected", "The keyboard rejected the request."),
-        ("did not confirm", "The keyboard did not confirm the new settings."),
-        ("unlock", "Could not complete the unlock. Release the keys before retrying."),
+    verify = "Read the keyboard settings again before retrying."
+    if isinstance(error, TimeoutError) or "timeout" in message or "timed out" in message:
+        return "The keyboard response timed out.", verify
+    if "locked during restore" in message or "locked again" in message:
+        return "The keyboard was locked during restore.", "Reopen the backup to unlock the keyboard."
+    for phrase, cause, advice in (
+        ("no reply", "No valid reply from the keyboard.", verify),
+        ("lost reply", "The keyboard reply was lost.", verify),
+        ("failed to communicate", "Vial could not communicate with the keyboard.", verify),
+        ("flash write", "The keyboard could not save this item to flash.", verify),
+        ("changed elsewhere", "The keyboard settings changed during restore.", verify),
+        ("keyboard changed", "The selected keyboard changed.", "Reconnect to the original keyboard."),
+        ("keyboard rejected", "The keyboard rejected the request.", verify),
+        ("did not confirm", "The keyboard did not confirm the new settings.", verify),
+        ("another unlock", "Another unlock is in progress.", "Finish or cancel that unlock first."),
+        ("read the unlock keys", "Vial could not read the unlock keys.", verify),
+        ("unexpected unlock status", "The keyboard returned an invalid unlock status.", verify),
+        ("unlock", "Vial could not complete the unlock.", "Release the keys before retrying."),
     ):
         if phrase in message:
-            return note
-    return "Check the active connection and read the keyboard again."
+            return cause, advice
+    return "The restore failed for an unknown reason.", "Check the active connection and read the keyboard again."
 
 
 def action(text, callback):
@@ -576,15 +589,10 @@ class RestoreDialog(QDialog):
         stage = self.plan.active or self.titles[self.steps_by_phase[self.phase] - 1]
         self.kb.restoring_akt_layout = False
         results = self.plan.results
-        if error and self.plan.active == "Vial lock":
-            results["Vial lock"] = (False, "Check Security → Lock")
-        elif error and self.plan.active:
-            results[self.plan.active] = (False, failure_note(error) + " The result was not confirmed. "
-                                         "Check the keyboard before retrying. Some changes may already be saved.")
         try:
             self.relock()
         except ERRORS as failure:
-            results["Vial lock"] = (False, "Check Security → Lock")
+            results["Vial lock"] = (False, LOCK_FAILURE)
             if not error:
                 stage = "Vial lock"
             error = error or failure
@@ -596,16 +604,23 @@ class RestoreDialog(QDialog):
                 else:
                     self.main.rebuild()
             except ERRORS as failure:
-                results["Refresh"] = (False, "Reconnect to check the keyboard")
                 stage = "Refresh"
                 error = failure
         if error:
             title = "Restore interrupted" if started else "Could not start restore"
-            detail = str(error) + (" Check the keyboard before trying again." if started else " No changes were sent.")
-            if "Vial lock" in results and "Security → Lock" not in detail:
-                detail += " Check Security → Lock before leaving Vial."
-            if "Refresh" in results:
-                detail += " Reconnect to check the keyboard."
+            if stage == "Vial lock":
+                cause, advice = LOCK_FAILURE, LOCK_ADVICE
+            elif stage == "Refresh":
+                cause, advice = REFRESH_FAILURE, REFRESH_ADVICE
+            else:
+                cause, advice = failure_details(error)
+            if self.plan.active or stage in ("Vial lock", "Refresh"):
+                results[stage] = (False, cause)
+            detail = f"{cause} {advice}"
+            if not started:
+                detail += " No changes were sent."
+            if "Vial lock" in results and stage != "Vial lock":
+                detail += " " + LOCK_ADVICE
         elif cancelled:
             title = "Restore cancelled"
             detail = "Completed changes remain on the keyboard. Remaining items were not restored."
@@ -615,7 +630,11 @@ class RestoreDialog(QDialog):
                      "Some settings were skipped" if skipped else "Layout restored" if APPLIED in results.values()
                      else "All settings are up to date")
             detail = (f"Reconnect Vial on {reconnect}. " if reconnect else "") + "Keep the keyboard powered on for a few seconds to finish saving."
-        summary = f"Stopped at {stage}. " + failure_note(error) if error else detail
+        summary = detail
+        if error:
+            summary = f"Stopped at {stage}."
+            if stage not in results:
+                summary += " " + detail
         lines = ["Vial restore report", title, summary, ""]
         self.setObjectName("aktRestoreReport")
         self.page("report", f"{title}. {detail}")
@@ -627,6 +646,19 @@ class RestoreDialog(QDialog):
             lines.append(f"{name}: {text}")
             if reason:
                 lines.append("  " + reason)
+            if error and name == stage:
+                lines.append("  " + advice)
+            elif name == "Vial lock":
+                lines.append("  " + LOCK_ADVICE)
+            elif results[name] == SKIPPED:
+                lines.append("  Unlock the keyboard to include this item.")
+            elif results[name] == MISSING_USER_KEY:
+                lines.append("  The entire group was left unchanged to keep key sequences intact.")
+            if results[name] == INCOMPLETE:
+                lines.append("  Check which settings were applied before retrying.")
+            if name == "Custom" and results[name] in (INCOMPLETE, UNSUPPORTED):
+                if len(self.plan.unsupported_options) > 2:
+                    lines.append("  Unsupported settings include " + ", ".join(self.plan.unsupported_options) + ".")
         self.report_text = "\n".join(lines) + "\n"
         self.hide()
         self.setModal(False)

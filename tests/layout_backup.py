@@ -312,7 +312,8 @@ def exercise():
     w.on_layout_loaded(encode(dynamic))
     assert rows(w)["Tap Dance"] == backup.INCOMPLETE and rows(w)["Combos"] == backup.UNCHANGED
     assert "backup has 2 entries" in report(w).report_text
-    hover_reason(report(w), "Tap Dance", "Only part")
+    hover_reason(report(w), "Tap Dance", "The backup has 2 entries. Only 1 slot is available.")
+    assert "Only part" not in report(w).info_icons["Tap Dance"].toolTip()
     assert "Tap Dance: Failed" in report(w).report_text
     dynamic["combo"][0][1] = "KC_D"
     def fail_combo(dev, cmd, **kw):
@@ -322,16 +323,20 @@ def exercise():
 
     k.usb_send = fail_combo
     w.on_layout_loaded(encode(dynamic))
-    assert rows(w)["Combos"][0] is False and "timeout" in message(w)
+    assert rows(w)["Combos"][0] is False and "timed out" in message(w)
     assert "Stopped at Combos" in report(w).report_text and "timed out" in report(w).report_text
     assert "PRIVATE_DRIVER_DATA" not in report(w).report_text
-    hover_reason(report(w), "Combos", "not confirmed")
+    assert "PRIVATE_DRIVER_DATA" not in message(w)
+    hover_reason(report(w), "Combos", "The keyboard response timed out.")
+    assert report(w).info_icons["Combos"].toolTip() == "The keyboard response timed out."
+    assert "before retrying" in report(w).report_text
     assert "Combos: Failed" in report(w).report_text
     assert rows(w)["Custom"] == backup.PENDING and not k.restoring_akt_layout
     b, k, w = setup()
     w.rebuild.side_effect = OSError("offline")
     w.on_layout_loaded(raw)
-    assert rows(w)["Refresh"][0] is False and "offline" in message(w)
+    assert rows(w)["Refresh"][0] is False and "offline" not in message(w)
+    hover_reason(report(w), "Refresh", "Vial could not refresh the keyboard settings.")
     assert "Reconnect to check" in report(w).report_text
     w.on_layout_loaded(b"{}")
     assert not any(dialog.isVisible() for dialog in w.findChildren(QDialog))
@@ -394,7 +399,13 @@ def exercise():
     assert not any(command[1] >= 128 for command in b.calls)
     assert rows(w)["Lighting"] == backup.UNSUPPORTED
     assert rows(w)["Mod Combos"] == rows(w)["Custom"] == backup.INCOMPLETE
-    assert "battery shortcut" in report(w).report_text and "Unavailable settings" in report(w).report_text
+    assert "battery shortcut" in report(w).report_text and "independent Vial connection" in report(w).report_text
+    hover_reason(report(w), "Custom", "Android-only disconnection requires OS detection.")
+    assert "other options" in report(w).info_icons["Custom"].toolTip()
+    assert "Layer 3 indicators" in report(w).report_text
+    assert "Check which settings" not in report(w).info_icons["Custom"].toolTip()
+    assert "Check which settings" in report(w).report_text
+    assert "independent_vial" not in report(w).report_text and "next_option" not in report(w).report_text
     w.combobox_devices.setCurrentIndex(1)
     assert not any(dialog.isVisible() for dialog in w.findChildren(QDialog))
     reduced = json.loads(backup.save_layout(w.keymap_editor))["akatech"]
@@ -443,6 +454,7 @@ def exercise():
     w.on_layout_loaded(raw)
     assert not warning.called and "lighting" in message(w) and b.writes == [129]
     assert rows(w)["Lighting"][0] is False and rows(w)["Custom"] == backup.PENDING
+    hover_reason(report(w), "Lighting", "The keyboard did not confirm saving the lighting settings.")
 
     for fault in ("reject", "lost"):
         b, k, w = setup()
@@ -516,6 +528,75 @@ def exercise():
         k.usb_send = b.send
         MainWindow.on_layout_save(w)
         modules["vialglue"].save_layout.assert_called_once_with(raw)
+
+
+def restore_reasons():
+    from editor.minimi_restore import failure_details
+
+    # Do not print API field names or unknown fields from the file.
+    keys = [field for group in backup.CUSTOM_LABELS.values() for field in group]
+    assert sorted(keys) == sorted(backup.OPTIONS_BY_NAME)
+    _, _, source = setup()
+    raw = backup.save_layout(source.keymap_editor)
+    data = json.loads(raw)
+    data["akatech"]["custom"] = dict(independent_vial=1, layer_3=1, PRIVATE_BACKUP_FIELD=1)
+    b, k, w = setup(PROFILE._replace(flags=POWER))
+    w.on_layout_loaded(encode(data))
+    assert rows(w)["Custom"] == backup.UNSUPPORTED and "custom" not in b.writes
+    hover_reason(report(w), "Custom",
+                 "This firmware does not support the independent Vial connection or Layer 3 indicators.")
+    assert "PRIVATE_BACKUP_FIELD" not in report(w).report_text
+
+    # An incomplete local buffer is not proof that the backup exceeded capacity.
+    plan = backup.prepare_layout(k, raw)
+    plan.native_section("Macros")
+    k.macro = b"incomplete"
+    plan.native_section(None)
+    assert plan.results["Macros"] == backup.INCOMPLETE
+    assert plan.explanation("Macros", backup.INCOMPLETE) == "The macro data is incomplete."
+
+    # Verify each failure at its actual write or readback, with no extra attempts.
+    for fault, reason in (
+            ("update", "The keyboard did not acknowledge the lighting update."),
+            ("read", "Vial could not read the lighting settings."),
+            ("mismatch", "The saved lighting settings do not match the expected values.")):
+        b, k, w = setup()
+        b.rgb[129] = [0]
+
+        def lighting_reply(dev, cmd, **kwargs):
+            reply = b.send(dev, cmd, **kwargs)
+            if fault == "update" and cmd[0] == 7:
+                return bytes(32)
+            if cmd[:2] == bytes((8, 129)) and "flash" in b.writes:
+                return bytes(32) if fault == "read" else cmd.ljust(32, b"\0")
+            return reply
+
+        k.usb_send = lighting_reply
+        w.on_layout_loaded(raw)
+        assert rows(w)["Lighting"] == (False, reason)
+        hover_reason(report(w), "Lighting", reason)
+        assert b.writes == ([129] if fault == "update" else [129, "flash"])
+        assert "Read the lighting settings again" in report(w).report_text
+
+    b, k, w = setup()
+    b.custom = DEFAULTS
+
+    def flash_error(dev, cmd, **kwargs):
+        if cmd.startswith(AKT_HEADER) and cmd[5] == OPCODE["Save"]:
+            b.writes.append("flash failed")
+            return (cmd[:7] + bytes((3,))).ljust(32, b"\0")
+        return b.send(dev, cmd, **kwargs)
+
+    k.usb_send = flash_error
+    w.on_layout_loaded(raw)
+    assert b.writes == ["flash failed"] and b.custom == DEFAULTS
+    hover_reason(report(w), "Custom", "The keyboard could not save this item to flash.")
+    assert "already be saved" not in report(w).report_text and "not confirmed" not in report(w).report_text
+    assert "before retrying" in report(w).report_text
+    assert failure_details(OSError("failed to communicate with the device"))[0] == (
+        "Vial could not communicate with the keyboard.")
+    assert failure_details(OSError("PRIVATE_DRIVER_DATA"))[0] == "The restore failed for an unknown reason."
+    print("AKT restore causes, Custom labels, macro integrity, lighting replies and flash errors PASS")
 
 
 def feature_changes():
@@ -624,7 +705,8 @@ def conflicts():
     assert not b.writes and "battery shortcut conflict" in question.call_args.args[2]
     question.return_value = QMessageBox.Yes
     w.on_layout_loaded(raw)
-    assert "battery shortcut conflict" in report(w).report_text and b.combos == PROFILE.defaults and b.custom == CUSTOM
+    hover_reason(report(w), "Mod Combos", "A binding conflicts with the battery shortcut.")
+    assert b.combos == PROFILE.defaults and b.custom == CUSTOM
 
     # Removing TD_USB_BLE moves TD_BT_CLR to its old slot. Never silently
     # assign a destructive action to the old transport key.
@@ -646,6 +728,9 @@ def conflicts():
     assert k.layout == {(0, 0, 0): "KC_A", (0, 0, 1): "USER11"}
     assert b.writes == ["keymap", "custom"]
     assert all(rows(w)[name][0] == backup.PARTIAL for name in ("Keymap", "Macros", "Combos", "Tap Dance"))
+    hover_reason(report(w), "Keymap", "Some User keys could not be matched.")
+    hover_reason(report(w), "Macros", "A required User key could not be matched on this keyboard.")
+    assert "entire group" in report(w).report_text
     data["macro"] = [[["text", "USER11"]]]
     k.get_unlock_status = lambda: 1
     w.on_layout_loaded(encode(data))
@@ -759,7 +844,9 @@ def file_picker():
         d.validate_file(encode(foreign))
         assert d.primary.text() == "Use standard layout only"
         assert "akatech" not in d.plan.data and "skipped" in d.feedback.text()
-        assert "Only the standard layout was allowed." in d.plan.explanation("Custom", backup.ABSENT)
+        expected = ("This backup belongs to a different keyboard." if field == "model" else
+                    "This backup requires a newer AKT interface.")
+        assert d.plan.explanation("Custom", backup.ABSENT) == expected
     plain = {key: value for key, value in data.items() if key != "akatech"}
     d.validate_file(encode(dict(plain, uid=UID + 1)))
     assert d.primary.text() == "Use standard layout only"
@@ -995,7 +1082,10 @@ def restore_flow():
     for name in sections[:4]:
         assert not dialog.choices[name].isEnabled() and dialog.details[name].text() == "Skipped"
         assert not dialog.details[name].isEnabled()
-        hover_reason(dialog, name, "Unlock")
+        reason = ("Changing macros requires unlock." if name == "Macros" else
+                  "Changing a bootloader binding requires unlock.")
+        hover_reason(dialog, name, reason)
+        assert dialog.info_icons[name].toolTip() == reason
     dialog.primary.click()
     check_unlock_indicator(dialog, None)
     finish(dialog)
@@ -1101,7 +1191,7 @@ def restore_flow():
     assert dialog.heading.text() == "Results" and "Restore cancelled" in dialog.hint.text()
     assert b.writes == ["keymap"] and not b.unlocked
     assert rows(w)["Keymap"] == backup.APPLIED and rows(w)["Macros"] == backup.PENDING
-    assert "Macros: Skipped\n  Not attempted" in dialog.report_text
+    assert "Macros: Skipped\n  Restore stopped before this item was processed." in dialog.report_text
 
     # Cancel before Start, relock during the wait, and an interrupted write.
     for mode in ("close", "lost", "error", "switched", "pre_unlocked", "release"):
@@ -1133,7 +1223,7 @@ def restore_flow():
             dialog.primary.click()
             finish(dialog)
             if mode == "lost":
-                assert not b.writes and "locked again" in message(w)
+                assert not b.writes and "keyboard was locked" in message(w)
             if mode == "error":
                 assert rows(w)["Mod Combos"][0] is False and rows(w)["Custom"] == backup.PENDING
             if mode == "release":
@@ -1142,6 +1232,23 @@ def restore_flow():
             assert b.unlocked == (mode == "pre_unlocked")
         assert w.akt_restore is None
         w.unlock_ui.assert_called_once()
+
+    # Exercise the live unlock guard inside the native macro writer. A second
+    # failure verifying the lock must not replace the original item error.
+    b, k, w, data = protected()
+    dialog = open_dialog(w, data)
+    authorize(dialog)
+    dialog.select_none.click()
+    dialog.choices["Macros"].click()
+    dialog.primary.click()
+    assert dialog.labels["Macros"].running
+    b.unlocked = False
+    with patch("editor.minimi_restore.lock_and_verify", return_value=False):
+        finish(dialog)
+    assert not b.writes and rows(w)["Macros"] == (False, "The keyboard was locked during restore.")
+    hover_reason(dialog, "Vial lock", "Vial could not verify that the keyboard was locked.")
+    assert "Stopped at Macros" in dialog.report_text and "Reopen the backup" in dialog.report_text
+    assert "Security → Lock" in dialog.report_text and "Security → Lock" in dialog.hint.text()
 
     # Relocking before the configuration link is released can fail before Save.
     b, k, w, data = protected()
@@ -1155,6 +1262,7 @@ def restore_flow():
         lock.assert_called_once()
     assert "custom" not in b.writes and rows(w)["Custom"] == backup.PENDING
     assert "Stopped at Vial lock" in dialog.report_text and "Security → Lock" in dialog.hint.text()
+    hover_reason(dialog, "Vial lock", "Vial could not verify that the keyboard was locked.")
 
     # A section with fewer slots is still selectable. Its warning is available before Start.
     b, k, w, data = protected()
@@ -1247,7 +1355,7 @@ def lighting():
 if __name__ == "__main__":
     with patch.object(QMessageBox, "warning") as warning, patch.object(QMessageBox, "information") as information, \
             patch.object(QMessageBox, "question") as question:
-        for scenario in (exercise, feature_changes, preview_settings, file_picker, macro_capacity,
+        for scenario in (exercise, restore_reasons, feature_changes, preview_settings, file_picker, macro_capacity,
                          restore_flow, conflicts, user_key_metadata):
             question.return_value = QMessageBox.Yes
             scenario()

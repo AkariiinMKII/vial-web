@@ -41,7 +41,30 @@ OPTIONS_BY_NAME = {
     "idle_code": (16, 127, (3, 5, 10, 15, 30, 60, 120, 121, 122, 123)),
     "idle_disabled": (16, TIMEOUT_DISABLED, FLAG),
 }
+# A single control can cover several saved fields. Only show known labels,
+# never a field name supplied by the file.
+CUSTOM_LABELS = {
+    "the independent Vial connection": {"independent_vial"},
+    "lock indicators": {"left_lock", "left_off", "left_on", "right_lock", "right_off", "right_on",
+                        "lock_timeout_ticks", "hide_locks"},
+    "keeping lock indicators on layers": {"hold_locks_on_layer"},
+    "Layer 1 indicators": {"layer_1"},
+    "Layer 2 indicators": {"layer_2"},
+    "Layer 3 indicators": {"layer_3"},
+    "channel indicators on Layer 3": {"layer_3_output"},
+    "automatic Alt/GUI swap": {"auto_swap"},
+    "hiding lock indicators on Apple devices": {"hide_locks_on_apple"},
+    "deep sleep": {"sleep_minutes", "sleep_disabled"},
+    "idle mode": {"idle_code", "idle_disabled"},
+    "automatic USB switching": {"auto_usb"},
+    "disconnecting inactive devices": {"disconnect_inactive"},
+    "Android-only disconnection": {"android_only"},
+}
 COMBO_NAMES = ("modifier_1", "modifier_2", "battery", "travel", "sleep", "bootloader", "factory_reset")
+COMBO_CONFLICTS = {
+    "different physical keys": "The required physical keys could not be matched.",
+    "battery shortcut conflict": "A binding conflicts with the battery shortcut.",
+}
 RGB_FIELDS = {
     QMK_RGBLIGHT_BRIGHTNESS: ("brightness",), QMK_RGBLIGHT_COLOR: ("hue", "saturation"),
     QMK_RGBLIGHT_EFFECT_SPEED: ("speed",), QMK_RGBLIGHT_EFFECT: ("effect",),
@@ -139,15 +162,20 @@ def import_combos(profile, values, current):
     return bytes(result), None
 
 
+class LightingError(ValueError):
+    """A fixed, user-readable reason from a lighting response check."""
+
+
 def read_lighting(kb):
     values = {}
     for field, names in RGB_FIELDS.items():
         command = bytes((CMD_VIA_LIGHTING_GET_VALUE, field))
         reply = kb.usb_send(kb.dev, command)
         if len(reply) != 32 or reply[:2] != command:
-            raise ValueError("Could not read lighting.")
+            raise LightingError("Vial could not read the lighting settings.")
         values.update(zip(names, reply[2:]))
-    number(values["effect"], range(37), "lighting effect")
+    if type(values["effect"]) is not int or values["effect"] not in range(37):
+        raise LightingError("The keyboard reported an invalid lighting effect.")
     return values
 
 
@@ -174,12 +202,13 @@ def apply_lighting(kb, commands, expected):
     for command in commands:
         reply = kb.usb_send(kb.dev, command)
         if len(reply) != 32 or reply[:len(command)] != command:
-            raise ValueError("Lighting update was not acknowledged.")
+            raise LightingError("The keyboard did not acknowledge the lighting update.")
     if commands:
         reply = kb.usb_send(kb.dev, bytes((CMD_VIA_LIGHTING_SAVE, 255)))
-        if (len(reply) != 32 or reply[:2] != bytes((CMD_VIA_LIGHTING_SAVE, 0))
-                or read_lighting(kb) != expected):
-            raise ValueError("Could not verify saved lighting.")
+        if len(reply) != 32 or reply[:2] != bytes((CMD_VIA_LIGHTING_SAVE, 0)):
+            raise LightingError("The keyboard did not confirm saving the lighting settings.")
+        if read_lighting(kb) != expected:
+            raise LightingError("The saved lighting settings do not match the expected values.")
 
 
 def request(protocol, kb, action, payload=b""):
@@ -267,7 +296,6 @@ class RestorePlan:
         unavailable = (values.keys() & OPTIONS_BY_NAME.keys()) - available
         if unavailable:
             self.skipped.add("some Custom settings")
-            self.mark_partial("Custom", "Unavailable settings: " + ", ".join(sorted(unavailable)) + ".")
         if available.intersection(values):
             # Merge missing fields into the saved profile. Only the live
             # connection determines whether Save will release the Vial pin.
@@ -281,9 +309,18 @@ class RestorePlan:
             self.releasing = (live[OPTIONS][CONNECTION_FLAGS] & INDEPENDENT_VIAL and
                               not updated[CONNECTION_FLAGS] & INDEPENDENT_VIAL)
             if "Android-only disconnect" in self.skipped:
-                self.mark_partial("Custom", "The disconnect policy stays unchanged without Android detection.")
+                unavailable.discard("android_only")
+                self.mark_partial("Custom", "Android-only disconnection requires OS detection.")
         elif values:
             self.results["Custom"] = UNSUPPORTED
+        options = [label for label, fields in CUSTOM_LABELS.items() if fields & unavailable]
+        self.unsupported_options = options
+        if options:
+            names = " or ".join(options)
+            if len(options) > 2:
+                others = "one other option" if len(options) == 3 else f"{len(options) - 2} other options"
+                names = f"{options[0]}, {options[1]}, or {others}"
+            self.mark_partial("Custom", f"This firmware does not support {names}.")
 
         values = section("mod_combos", "Mod Combos", COMBOS)
         if "battery" in values and not profile.flags & BATTERY:
@@ -295,7 +332,7 @@ class RestorePlan:
             updated, conflict = import_combos(profile, values, current)
             if conflict:
                 self.skipped.add(f"Mod Combos ({conflict})")
-                self.results["Mod Combos"] = (PARTIAL, f"Mod Combos skipped due to {conflict}.")
+                self.results["Mod Combos"] = (PARTIAL, COMBO_CONFLICTS[conflict])
             elif current != updated:  # ApplyCombos also cancels active holds.
                 self.combos = updated, reply[REVISION]
             else:
@@ -349,7 +386,7 @@ class RestorePlan:
                     for col, key in enumerate(keys):
                         replacement = remap(key)
                         if replacement is None:
-                            self.mark_partial("Keymap", "Unmatched User keys keep their existing bindings.")
+                            self.mark_partial("Keymap", "Some User keys could not be matched.")
                             self.skipped.add("unavailable User keys")
                             replacement = current.get((layer, row, col), -1)
                         keys[col] = replacement
@@ -377,7 +414,7 @@ class RestorePlan:
         kb = self.kb
         if self.active:
             if self.active == "Macros" and kb.macro.count(b"\0") < kb.macro_count:
-                self.mark_partial("Macros", f"Macro data exceeded the {kb.macro_memory}-byte limit.")
+                self.mark_partial("Macros", "The macro data is incomplete.")
             self.complete(self.active, self.snapshot() != self.before)
         if name is None or self.results[name] != PENDING:
             return
@@ -477,8 +514,10 @@ class RestorePlan:
         """Use the same reasons before and after restore. Never include backup contents."""
         if result == ABSENT:
             if self.akt_excluded and name in ("Custom", "Mod Combos", "Lighting"):
-                return self.standard_only + " Only the standard layout was allowed."
+                return self.standard_only
             return "This backup has no data for this item."
+        if result in (INCOMPLETE, UNSUPPORTED) and name in self.partial:
+            return " ".join(sorted(self.partial[name]))
         if result == UNSUPPORTED:
             if name in ("Key Overrides", "Alt Repeat", "QMK Settings"):
                 return "Vial does not restore this item on AKT keyboards."
@@ -488,11 +527,10 @@ class RestorePlan:
         if result == DESELECTED:
             return "Not selected for restore."
         if result == SKIPPED:
-            return self.protected[name] + ". Unlock the keyboard to include this item."
+            return ("Changing macros requires unlock." if name == "Macros" else
+                    "Changing a bootloader binding requires unlock.")
         if result == MISSING_USER_KEY:
-            return "A User key could not be matched. Skipping the group keeps the sequence intact."
-        if result == INCOMPLETE:
-            return " ".join(sorted(self.partial[name]))
+            return "A required User key could not be matched on this keyboard."
         if result[0] == PARTIAL:
             return result[1]
         return ""
