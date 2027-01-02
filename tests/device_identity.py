@@ -25,14 +25,23 @@ for invalid in (None, "both", [], 3, {}):
     candidate = definition()
     candidate["akatech"]["indicators"] = invalid
     assert not parse_profile(identity(), candidate)
-for key in ("layers", "locks"):
-    for count in (0, -1, 4, 1.0, True, None):
+for key in ("layers", "status"):
+    for masks in ([], [0], [-1], [16], [1] * 5, [1.0], [True], None):
         candidate = definition()
-        candidate["akatech"]["indicators"][key] = count
+        candidate["akatech"]["indicators"][key] = masks
         assert not parse_profile(identity(), candidate)
+for pixels in (0, 1, 33, 4.0, True, None):
+    candidate = definition()
+    candidate["akatech"]["indicators"]["pixels"] = pixels
+    assert not parse_profile(identity(), candidate)
+candidate = definition()
+candidate["akatech"]["indicators"] = dict(pixels=32, layers=[0x80000000], status=[0xffffffff])
+assert parse_profile(identity(), candidate).layer_masks == (1 << 31,)
+candidate["akatech"]["indicators"]["layers"] = [1 << 32]
+assert not parse_profile(identity(), candidate)
 full = akt.KNOWN_CAPABILITIES
 assert identity()[20:24] == bytes((15, 63, 7, 15))
-for flags in (akt.BLE_DFU, akt.USB_UF2, akt.LOCK_INDICATORS, akt.LAYER_INDICATORS, akt.USB_INDICATOR,
+for flags in (akt.BLE_DFU, akt.USB_UF2, akt.STATUS_INDICATORS, akt.LAYER_INDICATORS, akt.USB_INDICATOR,
               akt.BLE_INDICATOR, full | (1 << 31)):
     assert not parse_profile(identity(flags=flags), definition(flags))
 for invalid in ({}, definition(full ^ akt.USB_DFU), definition(full, "<b>spoof</b>"), definition(full, shift=28)):
@@ -71,13 +80,13 @@ for vid, pid in ((0xa1ca, 0x323e), (0xa1ca, 0xa546), (1, 2)):
 # Switch between layouts and a partial-capability device in the same client.
 keyboard.sideload = False
 cases = [akt.RGB | akt.USB_INDICATOR | akt.POWER, akt.COMBOS, akt.SWAP, akt.USB_DFU, akt.CONNECTIVITY, akt.POWER, akt.BATTERY | akt.BLE_DFU,
-         akt.OS_DETECTION, akt.CHANNEL_SEPARATION, akt.DISCONNECT_INACTIVE, akt.RGB | akt.LOCK_INDICATORS, akt.RGB | akt.LAYER_INDICATORS]
+         akt.OS_DETECTION, akt.CHANNEL_SEPARATION, akt.DISCONNECT_INACTIVE, akt.RGB | akt.STATUS_INDICATORS, akt.RGB | akt.LAYER_INDICATORS]
 for indicators in (akt.USB_INDICATOR, akt.BLE_INDICATOR, akt.OUTPUT_INDICATORS):
     cases.append(akt.RGB | akt.LAYER_INDICATORS | indicators)
 for rgb, battery, detect, separate, disconnect in product((False, True), repeat=5):
     flags = akt.SWAP | akt.COMBOS | akt.CONNECTIVITY | akt.POWER | akt.USB_DFU
     if rgb:
-        flags |= akt.RGB | akt.LOCK_INDICATORS | akt.LAYER_INDICATORS
+        flags |= akt.RGB | akt.STATUS_INDICATORS | akt.LAYER_INDICATORS
     if battery:
         flags |= akt.BATTERY | akt.BLE_DFU
     if detect:
@@ -105,19 +114,19 @@ for index, flags in enumerate(cases):
     separate = bool(flags & akt.CHANNEL_SEPARATION)
     disconnect = bool(flags & akt.DISCONNECT_INACTIVE)
     swap = bool(flags & akt.SWAP)
-    locks = bool(flags & akt.LOCK_INDICATORS)
+    has_status = bool(flags & akt.STATUS_INDICATORS)
     layers = bool(flags & akt.LAYER_INDICATORS)
     assert custom.valid() == bool(flags & akt.CUSTOM)
     for widget, visible in (
-        (custom.lock_section, locks), (custom.layer_section, layers),
-        (custom.hold_locks_on_layer, locks and layers),
+        (custom.status_section, has_status), (custom.layer_section, layers),
+        (custom.hold_status_indicators_on_layer, has_status and layers),
         (custom.layer3_output, layers and bool(flags & akt.OUTPUT_INDICATORS)),
         (custom.connectivity_section, bool(flags & akt.CONNECTIVITY)),
         (custom.power_section, bool(flags & akt.POWER)),
         (custom.experimental_section, detect or separate or disconnect),
         (custom.disconnect_row, disconnect),
         (custom.status_panel, detect), (custom.auto_swap, detect and swap),
-        (custom.toggle_swap, detect and swap), (custom.hide_locks_on_apple, detect and locks),
+        (custom.toggle_swap, detect and swap), (custom.hide_status_indicators_on_apple, detect and has_status),
         (custom.independent_vial, separate), (custom.separation_hint, separate),
         (upgrade.usb.parentWidget(), bool(flags & akt.USB_DFU)),
         (upgrade.ble.parentWidget(), bool(flags & akt.BLE_DFU)),

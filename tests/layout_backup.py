@@ -33,8 +33,8 @@ app = QApplication([])
 # Qt may repaint another visible window when a dialog opens. Own each mock
 # main window until its dialogs have closed, as the actual application does.
 windows = []
-DEFAULTS = bytes((2, 0x51, 0, 0x51, 0, 0x51, 0x19, 0x29, 0x3d, 15, 0, 0, 1, 1, 15, 1, 30))
-CUSTOM = bytes((4, 0x83, 16, 0x17, 0, 0x51, 0x28, 0x04, 0x9e, 30, 1, 1, 0, 0, 188, 15, 251))
+DEFAULTS = bytes((2, 0, 0x51, 0x51, 0x51, 0x51, 15, 0x19, 0x29, 0x3d, 0x0d, 0, 0, 0, 15, 0x31, 30))
+CUSTOM = bytes((0x53, 0, 0x83, 0x17, 0x51, 0x51, 30, 0x28, 0x04, 0x9e, 0x0d, 0, 0, 0, 188, 0xcf, 251))
 LIGHTING = {128: [127], 129: [36], 130: [240], 131: [107, 178]}
 
 
@@ -61,6 +61,9 @@ class Board:
             reply[7] = 0
             assert op in (0, 3, 5, 6, 19)
             read = 5 if op in (5, 6) else 0
+            if not read:
+                assert message[21] == akt.custom_crc(message)
+                message = message[:21] + bytes(1) + message[22:]
             field, name = (COMBO_FIELDS, "combos") if read else (OPTIONS, "custom")
             if op in (3, 6):
                 assert retries == 1 and len(message) == 32
@@ -79,6 +82,8 @@ class Board:
             reply[field] = self.preview if op == 0 and self.preview is not None else getattr(self, name)
             reply[REVISION] = self.revisions[read]
             reply[HOST] = self.host
+            if not read:
+                reply[21] = akt.custom_crc(reply)
         elif message[:2] == bytes((254, 5)):
             return bytes((self.unlocked, self.pending, *self.chord)).ljust(32, bytes([255]))
         elif message[:2] == bytes((254, 6)):
@@ -274,9 +279,9 @@ def exercise():
     assert extra["custom"]["layer_indicator_1_layer"] == 2
     assert extra["custom"]["layer_indicator_2_layer"] == 0
     assert extra["custom"]["layer_indicator_3_color"] == 14
-    assert extra["custom"]["lock_indicator_1_on"] == 8
-    assert extra["custom"]["lock_indicator_1_off"] == 3
-    assert "lock_indicator_3_source" not in extra["custom"]
+    assert extra["custom"]["status_indicator_1_on"] == 8
+    assert extra["custom"]["status_indicator_1_off"] == 3
+    assert "status_indicator_3_source" not in extra["custom"]
     assert extra["custom"]["auto_swap"] == 0 and extra["custom"]["layer_3_output"] == 1
     assert extra["mod_combos"]["travel"] == {"enabled": False, "position": 5, "label": "5", "seconds": 10}
     assert len(board.calls) == 6 and not board.writes
@@ -450,7 +455,7 @@ def exercise():
     assert not b.writes and not w.lock_ui.called and not w.findChildren(QDialog)
     question.return_value = QMessageBox.Yes
     w.on_layout_loaded(encode(partial))
-    assert b.custom[:14] == DEFAULTS[:14] and b.custom[14:] == bytes([143, 1, 251])
+    assert b.custom[:14] == DEFAULTS[:14] and b.custom[14:] == bytes([143, 0x31, 251])
     assert b.combos[2] == PROFILE.defaults[2] and b.combos[3:] == combos[3:]
     assert not any(command[1] >= 128 for command in b.calls)
     assert rows(w)["Lighting"] == backup.UNSUPPORTED
@@ -483,7 +488,7 @@ def exercise():
     assert "physical keys" not in message(w)
 
     # Malformed supported data cannot reach even the native keymap writer.
-    for section, key, value in (("custom", "lock_indicator_1_source", 3), ("custom", "idle_code", 124),
+    for section, key, value in (("custom", "status_indicator_1_source", 3), ("custom", "idle_code", 124),
                                 ("custom", "auto_swap", True), ("lighting", "effect", 37),
                                 ("lighting", "speed", -1), ("mod_combos", "travel", {}),
                                 ("mod_combos", "sleep", extra["mod_combos"]["factory_reset"])):
@@ -667,7 +672,9 @@ def restore_reasons():
     def flash_error(dev, cmd, **kwargs):
         if cmd.startswith(AKT_HEADER) and cmd[5] == OPCODE["Save"]:
             b.writes.append("flash failed")
-            return (cmd[:7] + bytes((3,))).ljust(32, b"\0")
+            reply = bytearray((cmd[:7] + bytes((3,))).ljust(32, b"\0"))
+            reply[21] = akt.custom_crc(reply)
+            return bytes(reply)
         return b.send(dev, cmd, **kwargs)
 
     k.usb_send = flash_error
@@ -678,51 +685,106 @@ def restore_reasons():
     assert "before retrying" in report(w).report_text
     assert failure_details(OSError("failed to communicate with the device"))[0] == (
         "Vial could not communicate with the keyboard.")
+    assert failure_details(akt.CustomDataError("PRIVATE_DRIVER_DATA")) == (
+        "The Custom data failed validation.", "Read the keyboard settings again before retrying.")
     assert failure_details(OSError("PRIVATE_DRIVER_DATA"))[0] == "The restore failed for an unknown reason."
     print("AKT restore causes, Custom labels, macro integrity, lighting replies and flash errors PASS")
 
 
 def indicator_changes():
+    # Each bit belongs to at most one .vil field. Reset sections must partition the switch byte.
+    owned = bytearray(len(CUSTOM))
+    for name, (index, bits, _) in backup.OPTIONS_BY_NAME.items():
+        assert bits and not (owned[index] & bits), name
+        owned[index] |= bits
+    full = PROFILE._replace(status_masks=(3, 12, 15, 12), layer_masks=(3, 12, 15, 3))
+    assert owned == akt.custom_mask(full)
+    # Invalid snapshots cannot enter a backup or become a partial restore baseline.
+    for index, value in ((0, 0xf0), (2, 0x10), (1, 0x60), (5, 0x0f), (6, 31), (9, 0x41), (11, 1), (13, 1), (14, 0), (16, 124)):
+        raw = bytearray(DEFAULTS)
+        raw[index] = value
+        for function, args in ((backup.export_custom, (full, raw)), (backup.import_custom, (full, {}, raw, set()))):
+            try:
+                function(*args)
+            except akt.CustomDataError:
+                pass
+            else:
+                raise AssertionError((function, index, value))
+    assert owned[:7] == bytes([0xff] * 7) and not any(owned[11:14])
+    assert owned[7:11] == bytes((0x3f, 0x3f, 0xbf, 0x3f))
+    switches = 0
+    for section, (_, bits) in akt.SECTION_FIELDS.items():
+        assert not (switches & bits), section
+        switches |= bits
+    assert switches == owned[akt.SWITCHES] == 0xff
+
     # Deliberately vary every visible byte, including the overlay bit in a hidden row.
     values = bytearray(CUSTOM)
-    values[4:6] = bytes([8, 0xac])
+    values[1], values[4], values[5] = 0x24, 0xac, 0x6b
+    values[10] = 0x35
     profiles = []
-    for layers, locks in product(range(4), repeat=2):
+    for layers, status_count in product(range(5), repeat=2):
         flags = PROFILE.flags
         if not layers:
             flags &= ~akt.LAYER_INDICATORS
-        if not locks:
-            flags &= ~akt.LOCK_INDICATORS
+        if not status_count:
+            flags &= ~akt.STATUS_INDICATORS
         desc = definition(flags)
-        desc["akatech"]["indicators"] = dict(locks=locks, layers=layers)
+        desc["akatech"]["indicators"] = dict(pixels=4, status=[3, 12, 15, 12][:status_count], layers=[3, 15, 12, 3][:layers])
         profile = akt.parse_profile(identity(flags=flags), desc)
         assert profile
         exported = backup.export_custom(profile, values)
         assert ("layer_3_output" in exported) == bool(layers)
-        assert ("hold_locks_on_layer" in exported) == bool(layers and locks)
-        for row in range(1, 4):
+        assert ("hold_status_indicators_on_layer" in exported) == bool(layers and status_count)
+        for row in range(1, 5):
             for field in ("layer", "color"):
                 assert (f"layer_indicator_{row}_{field}" in exported) == (row <= layers)
             for field in ("source", "off", "on"):
-                assert (f"lock_indicator_{row}_{field}" in exported) == (row <= locks)
+                assert (f"status_indicator_{row}_{field}" in exported) == (row <= status_count)
         profiles.append((profile, exported))
     for (src, exported), (dst, _) in product(profiles, repeat=2):
         restored = backup.import_custom(dst, exported, DEFAULTS, set())
         layers = min(src.layer_indicator_count, dst.layer_indicator_count)
-        locks = min(src.lock_indicator_count, dst.lock_indicator_count)
-        assert restored[:2*locks] == values[:2*locks] and restored[2*locks:6] == DEFAULTS[2*locks:6]
-        for i in range(3):
-            assert restored[6+i] & 0x3f == (values if i < layers else DEFAULTS)[6+i] & 0x3f
-        assert bool(restored[8] & 0x80) == bool(layers)
-        assert restored[10] == bool(layers and locks)
+        status_count = min(src.status_indicator_count, dst.status_indicator_count)
+        for i in range(4):
+            expected = values if i < status_count else DEFAULTS
+            bits = 0xf0 if i % 2 else 0x0f
+            assert restored[i//2] & bits == expected[i//2] & bits
+            assert restored[2+i] == expected[2+i]
+            if i < status_count:
+                assert exported[f"status_indicator_{i+1}_source"] == (4, 16, 8, 2)[i]
+        assert restored[11:14] == bytes(3)
+        for i in range(4):
+            assert restored[7+i] & 0x3f == (values if i < layers else DEFAULTS)[7+i] & 0x3f
+        assert bool(restored[9] & 0x80) == bool(layers)
+        assert restored[6] == (30 if status_count else 15)
+        assert restored[15] & 0xc0 == (0xc0 if layers and status_count else 0x40 if status_count else 0)
+    # A partial source restore owns just one nibble, even for a repeated watch target.
+    for row, source, first in ((1, 16, 0x55), (2, 4, 0x33)):
+        restored = backup.import_custom(PROFILE, {f"status_indicator_{row}_source": source}, CUSTOM, set())
+        assert restored == bytes([first]) + CUSTOM[1:]
+    for row, source, second in ((3, 1, 0x21), (4, 4, 0x34)):
+        restored = backup.import_custom(full, {f"status_indicator_{row}_source": source}, values, set())
+        assert restored == values[:1] + bytes([second]) + values[2:]
+    for flags in range(256):
+        current = bytearray(DEFAULTS)
+        current[15] = flags
+        exported = backup.export_custom(PROFILE, current)
+        for name, bit in (("auto_usb", 1), ("independent_vial", 2), ("disconnect_inactive", 4),
+                          ("android_only", 8), ("hide_status_indicators", 64), ("hold_status_indicators_on_layer", 128),
+                          ("auto_swap", 16), ("hide_status_indicators_on_apple", 32)):
+            assert exported[name] == bool(flags & bit)
+            changed = backup.import_custom(PROFILE, {name: 1 - exported[name]}, current, set())
+            assert changed[15] == flags ^ bit
     for key, value in (("layer_indicator_1_layer", 4), ("layer_indicator_2_color", 15),
-                       ("lock_indicator_1_source", 3), ("lock_indicator_2_on", 0)):
+                       ("status_indicator_1_source", 3), ("status_indicator_2_on", 0),
+                       ("status_indicator_4_source", 32), ("status_indicator_4_off", 15)):
         try:
-            backup.import_custom(PROFILE, {key: value}, DEFAULTS, set())
+            backup.import_custom(full, {key: value}, DEFAULTS, set())
         except backup.BackupError:
             continue
         raise AssertionError(key)
-    print("256 indicator layout transitions, per-row restores and malformed fields PASS")
+    print("625 indicator layout transitions, per-row restores and malformed fields PASS")
 
 
 def feature_changes():
@@ -732,7 +794,7 @@ def feature_changes():
     for rgb, battery, host, separate, disconnect in product((False, True), repeat=5):
         flags = akt.SWAP | akt.COMBOS | akt.POWER | akt.CONNECTIVITY | akt.TRIAL_MANAGEMENT
         if rgb:
-            flags |= akt.RGB | akt.LAYER_INDICATORS | akt.LOCK_INDICATORS | akt.OUTPUT_INDICATORS
+            flags |= akt.RGB | akt.LAYER_INDICATORS | akt.STATUS_INDICATORS | akt.OUTPUT_INDICATORS
         if battery:
             flags |= akt.BATTERY | akt.BLE_DFU
         if host:
@@ -774,7 +836,7 @@ def feature_changes():
 def preview_settings():
     b, k, w = setup()
     b.custom = DEFAULTS
-    preview = DEFAULTS[:15] + bytes((3, 60))
+    preview = DEFAULTS[:15] + bytes((0x33, 60))
     b.preview = preview
     raw = snapshot(w.keymap_editor)
     data = json.loads(raw)
@@ -786,7 +848,7 @@ def preview_settings():
     # Preserve omitted saved settings, but detect a pin release from live state.
     data["akatech"]["custom"] = {"auto_usb": 0}
     w.on_layout_loaded(encode(data))
-    assert b.custom == DEFAULTS[:15] + bytes((0, 30)) and b.preview is None
+    assert b.custom == DEFAULTS[:15] + bytes((0x30, 30)) and b.preview is None
     assert b.writes == ["custom"] and b.calls[-1][5] == OPCODE["Save"]
     assert "Reconnect Vial on Bluetooth CH2" in message(w) and not w.rebuild.called
 
@@ -942,6 +1004,7 @@ def backup_errors():
     for error, expected in (
             (TimeoutError("PRIVATE_DRIVER_DATA"), "The keyboard response timed out."),
             (OSError("failed to communicate with the device /private"), "Vial could not communicate with the keyboard."),
+            (akt.CustomDataError("PRIVATE_DRIVER_DATA"), "The Custom data failed validation."),
             (ValueError("No reply. PRIVATE_DRIVER_DATA"), "No valid reply from the keyboard."),
             (ValueError("Settings changed elsewhere."), "The keyboard settings changed during backup."),
             (ValueError("Flash write failed."), "Vial could not read the keyboard settings."),
