@@ -1,0 +1,6 @@
+# Regression tests on Ubuntu x86-64 with CPython 3.12. Use binary wheels only.
+PyQt5==5.15.11 --hash=sha256:cd672a6738d1ae33ef7d9efa8e6cb0a1525ecf53ec86da80a9e1b6ec38c8d0f1
+PyQt5-Qt5==5.15.19 --hash=sha256:31421d9c31fb29a8faee4b8b3c32658fb51a9e8c4c708075121162fa44faf80e
+PyQt5-sip==12.20.2 --hash=sha256:b4a93f37e0a49bf7c7205e6c48b4e9e2bc022da96357fdf6b7c627d3ffa79727
+hidapi==0.16.0 --hash=sha256:3b6657690a4df1a1c67ab8a16acb180cf87428367f2f25b364f92b0a605f0d50
+simpleeval==1.0.8 --hash=sha256:c9c4ff42879ebf0c05f6562cb81031869948916be343bcc950b81fcc081fe9ce
