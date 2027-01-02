@@ -7,8 +7,11 @@ from PyQt5.QtWidgets import QDialog, QMessageBox
 from editor.minimi_firmware import PARTIAL
 from editor.minimi_protocol import (
     AKT_HEADER, ANDROID_ONLY, AUTO_USB, BATTERY, COMBOS, COMBO_DISABLED, COMBO_FIELDS,
-    COMBO_MAX_SECONDS, CONNECTION_FLAGS, CUSTOM, DISCONNECT_ENABLED, HOST, INDEPENDENT_VIAL,
-    LAYER3_COLOR, LAYER3_OUTPUT, OPTIONS, REVISION, RGB, TIMEOUT_DISABLED, MiniMiProtocol,
+    COMBO_MAX_SECONDS, SWITCHES, CUSTOM, DISCONNECT_ENABLED, HOST, INDEPENDENT_VIAL,
+    STATUS_FIELDS, STATUS_SOURCES, STATUS_TIMEOUT, HIDE_STATUS_INDICATORS, HOLD_STATUS_INDICATORS_ON_LAYER, LAYER_SLOTS,
+    AUTO_SWAP, HIDE_STATUS_INDICATORS_ON_APPLE, SLEEP, IDLE,
+    COLOR_IDS, STATUS_TICKS, SLEEP_MINUTES, IDLE_CODES, CustomDataError, validate_custom,
+    LAYER_START, OVERLAY_BYTE, LAYER3_OUTPUT, OPTIONS, REVISION, RGB, TIMEOUT_DISABLED, MiniMiProtocol,
     custom_mask, decode_mapping, lighting_write, supports_akt, write_payload,
 )
 from keycodes.keycodes import Keycode, RESET_KEYCODE
@@ -22,44 +25,56 @@ from protocol.constants import (
 FEATURES = CUSTOM | COMBOS | RGB
 VERSION = AKT_HEADER[-1]
 USER_SLOTS = 64
-COLOR = range(1, 15)
-LOCK = (0, 1, 2, 4, 8, 16)
 FLAG = (0, 1)
 # (byte offset, bits owned, valid values before shifting)
 OPTIONS_BY_NAME = {
-    "left_lock": (0, 255, LOCK), "left_off": (1, 255, COLOR), "left_on": (2, 255, COLOR),
-    "right_lock": (3, 255, LOCK), "right_off": (4, 255, COLOR), "right_on": (5, 255, COLOR),
-    "layer_1": (6, 255, COLOR), "layer_2": (7, 255, COLOR),
-    "layer_3": (LAYER3_COLOR, 127, COLOR), "layer_3_output": (LAYER3_COLOR, LAYER3_OUTPUT, FLAG),
-    "lock_timeout_ticks": (9, 255, range(2, 31)), "hold_locks_on_layer": (10, 255, FLAG),
-    "hide_locks": (11, 255, FLAG), "auto_swap": (12, 255, FLAG), "hide_locks_on_apple": (13, 255, FLAG),
-    "sleep_minutes": (14, 127, (5, 10, 15, 20, 30, 60)), "sleep_disabled": (14, TIMEOUT_DISABLED, FLAG),
-    "auto_usb": (CONNECTION_FLAGS, AUTO_USB, FLAG),
-    "independent_vial": (CONNECTION_FLAGS, INDEPENDENT_VIAL, FLAG),
-    "disconnect_inactive": (CONNECTION_FLAGS, DISCONNECT_ENABLED, FLAG),
-    "android_only": (CONNECTION_FLAGS, ANDROID_ONLY, FLAG),
-    "idle_code": (16, 127, (3, 5, 10, 15, 30, 60, 120, 121, 122, 123)),
-    "idle_disabled": (16, TIMEOUT_DISABLED, FLAG),
+    "layer_3_output": (OVERLAY_BYTE, LAYER3_OUTPUT, FLAG),
+    "status_timeout_ticks": (STATUS_TIMEOUT, 255, STATUS_TICKS),
+    "hold_status_indicators_on_layer": (SWITCHES, HOLD_STATUS_INDICATORS_ON_LAYER, FLAG),
+    "hide_status_indicators": (SWITCHES, HIDE_STATUS_INDICATORS, FLAG),
+    "auto_swap": (SWITCHES, AUTO_SWAP, FLAG),
+    "hide_status_indicators_on_apple": (SWITCHES, HIDE_STATUS_INDICATORS_ON_APPLE, FLAG),
+    "sleep_minutes": (SLEEP, 127, SLEEP_MINUTES), "sleep_disabled": (SLEEP, TIMEOUT_DISABLED, FLAG),
+    "auto_usb": (SWITCHES, AUTO_USB, FLAG),
+    "independent_vial": (SWITCHES, INDEPENDENT_VIAL, FLAG),
+    "disconnect_inactive": (SWITCHES, DISCONNECT_ENABLED, FLAG),
+    "android_only": (SWITCHES, ANDROID_ONLY, FLAG),
+    "idle_code": (IDLE, 127, IDLE_CODES),
+    "idle_disabled": (IDLE, TIMEOUT_DISABLED, FLAG),
 }
 # A single control can cover several saved fields. Only show known labels,
 # never a field name supplied by the file.
 CUSTOM_LABELS = {
     "the independent Vial connection": {"independent_vial"},
-    "lock indicators": {"left_lock", "left_off", "left_on", "right_lock", "right_off", "right_on",
-                        "lock_timeout_ticks", "hide_locks"},
-    "keeping lock indicators on layers": {"hold_locks_on_layer"},
-    "Layer 1 indicators": {"layer_1"},
-    "Layer 2 indicators": {"layer_2"},
-    "Layer 3 indicators": {"layer_3"},
+    "status indicators": {"status_timeout_ticks", "hide_status_indicators"},
+    "keeping status indicators on layers": {"hold_status_indicators_on_layer"},
     "channel indicators on Layer 3": {"layer_3_output"},
     "automatic Alt/GUI swap": {"auto_swap"},
-    "hiding lock indicators on Apple devices": {"hide_locks_on_apple"},
+    "hiding status indicators on Apple devices": {"hide_status_indicators_on_apple"},
     "deep sleep": {"sleep_minutes", "sleep_disabled"},
     "idle mode": {"idle_code", "idle_disabled"},
     "automatic USB switching": {"auto_usb"},
     "disconnecting inactive devices": {"disconnect_inactive"},
     "Android-only disconnection": {"android_only"},
 }
+SOURCE_KEYS = set()
+for i, (index, bits, color) in enumerate(STATUS_FIELDS):
+    indicator = f"status_indicator_{i + 1}"
+    SOURCE_KEYS.add(f"{indicator}_source")
+    OPTIONS_BY_NAME.update({
+        f"{indicator}_source": (index, bits, STATUS_SOURCES),
+        f"{indicator}_off": (color, 0x0f, COLOR_IDS),
+        f"{indicator}_on": (color, 0xf0, COLOR_IDS),
+    })
+    CUSTOM_LABELS[f"status indicator {i + 1}"] = {f"{indicator}_{k}" for k in ("source", "off", "on")}
+for i in range(LAYER_SLOTS):
+    layer = f"layer_indicator_{i + 1}"
+    OPTIONS_BY_NAME.update({
+        f"{layer}_layer": (LAYER_START + i, 0x30, range(4)),
+        f"{layer}_color": (LAYER_START + i, 0x0f, COLOR_IDS),
+    })
+    CUSTOM_LABELS[f"layer indicator {i + 1}"] = {f"{layer}_layer", f"{layer}_color"}
+
 COMBO_NAMES = ("modifier_1", "modifier_2", "battery", "travel", "sleep", "bootloader", "factory_reset")
 COMBO_CONFLICTS = {
     "different physical keys": "The required physical keys could not be matched.",
@@ -102,29 +117,38 @@ def number(value, allowed, field):
 
 
 def custom_fields(profile):
-    mask = custom_mask(profile.flags)
+    mask = custom_mask(profile)
     for name, (index, bits, allowed) in OPTIONS_BY_NAME.items():
         if mask[index] & bits == bits:
             yield name, index, bits, bits & -bits, allowed
 
 
 def export_custom(profile, raw):
-    return {name: number((raw[i] & bits) // unit, allowed, name)
-            for name, i, bits, unit, allowed in custom_fields(profile)}
+    validate_custom(raw)
+    result = {}
+    for name, i, bits, unit, allowed in custom_fields(profile):
+        value = (raw[i] & bits) // unit
+        if name in SOURCE_KEYS:
+            value = STATUS_SOURCES[number(value, range(len(STATUS_SOURCES)), name)]
+        result[name] = number(value, allowed, name)
+    return result
 
 
 def import_custom(profile, values, current, skipped):
     result = bytearray(current)
-    supports_scope = custom_mask(profile.flags)[CONNECTION_FLAGS] & ANDROID_ONLY
+    supports_scope = custom_mask(profile)[SWITCHES] & ANDROID_ONLY
     for name, i, bits, unit, allowed in custom_fields(profile):
         if name not in values:
             continue
         # Do not silently widen an Android-only policy on a build without OS detection.
         value = number(values[name], allowed, name)
+        if name in SOURCE_KEYS:
+            value = STATUS_SOURCES.index(value)
         if name == "disconnect_inactive" and value and values.get("android_only") and not supports_scope:
             skipped.add("Android-only disconnect")
             continue
         result[i] = (result[i] & ~bits) | (value * unit)
+    validate_custom(result)
     return bytes(result)
 
 
@@ -251,6 +275,8 @@ def user_key_names(kb):
 def communication_problem(error):
     """Use the same device messages for backup, file checks and restore."""
     message = str(error).lower()
+    if isinstance(error, CustomDataError):
+        return "The Custom data failed validation."
     if isinstance(error, TimeoutError) or "timeout" in message or "timed out" in message:
         return "The keyboard response timed out."
     if "no reply" in message:
@@ -388,8 +414,8 @@ class RestorePlan:
             updated = import_custom(profile, values, saved[OPTIONS], self.skipped)
             self.custom = updated, saved[REVISION]
             self.custom_changed = updated != saved[OPTIONS] or updated != live[OPTIONS]
-            self.releasing = (live[OPTIONS][CONNECTION_FLAGS] & INDEPENDENT_VIAL and
-                              not updated[CONNECTION_FLAGS] & INDEPENDENT_VIAL)
+            self.releasing = (live[OPTIONS][SWITCHES] & INDEPENDENT_VIAL and
+                              not updated[SWITCHES] & INDEPENDENT_VIAL)
             if "Android-only disconnect" in self.skipped:
                 unavailable.discard("android_only")
                 self.mark_partial("Custom", "Android-only disconnection requires OS detection.")
