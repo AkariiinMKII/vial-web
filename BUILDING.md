@@ -86,7 +86,7 @@ node tests/web-locks.cjs
 
 ## Lightweight regression CI
 
-[Regression checks](.github/workflows/vial-regression.yml) run on pushes and pull requests targeting `dev`. The job uses Node.js 22 and Python 3.12 on Ubuntu 24.04 x64. It installs [prebuilt wheels](tests/requirements-linux.txt) with hash verification and runs Qt offscreen. The pinned `vial-gui` checkout stays clean while the desktop and Web tests patch separate copies. The build checks use a temporary VIA database.
+[Regression checks](.github/workflows/vial-regression.yml) run on pushes and pull requests targeting `dev` when the application, editor, build helpers, regression tests, test dependencies or workflow change. Documentation-only changes are skipped. The job uses Node.js 22 and Python 3.12 on Ubuntu 24.04 x64. It installs [prebuilt wheels](tests/requirements-linux.txt) with hash verification and runs Qt offscreen. The pinned `vial-gui` checkout stays clean while the desktop and Web tests patch separate copies. The build checks use a temporary VIA database.
 
 Each `tests/*.cjs` and `tests/*.py` script runs in its own process, except the shared `akt_fixture.py` helper. All suites run even if one fails. The job reports failures by filename. Keep `tests/check-toolchain.sh` with the Docker checks. The regression job skips the WebAssembly build, packaging and deployment.
 

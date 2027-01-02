@@ -3,8 +3,22 @@ name: Vial Web regression
 on:
   push:
     branches: [dev]
+    paths: &regression_paths
+      - '.github/workflows/vial-regression.yml'
+      - 'src/**'
+      - 'tools/vial/**'
+      - 'tools/package.py'
+      - 'tools/preview.py'
+      - 'tools/web_build.py'
+      - 'tests/*.py'
+      - 'tests/*.cjs'
+      - 'tests/requirements-linux.txt'
+      - '!**/*.md'
+      - '!**/*.rst'
+      - '!**/*.adoc'
   pull_request:
     branches: [dev]
+    paths: *regression_paths
 
 permissions:
   contents: read
