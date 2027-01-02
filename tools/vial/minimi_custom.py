@@ -14,7 +14,7 @@ from editor.minimi_protocol import (
     BATTERY, CHANNEL_SEPARATION, CONNECTIVITY, LAYER_INDICATORS, LOCK_INDICATORS,
     DISCONNECT_INACTIVE, DISCONNECT_ENABLED, ANDROID_ONLY, EXPERIMENTAL_FLAGS,
     CONNECTION_FLAGS, RELEASE_ON_EXIT, exit_release_report,
-    LAYER3_COLOR, LAYER3_OUTPUT, USB_INDICATOR, BLE_INDICATOR, OUTPUT_INDICATORS,
+    INDICATOR_SLOTS, LAYER_START, OVERLAY_BYTE, LAYER3_OUTPUT, USB_INDICATOR, BLE_INDICATOR, OUTPUT_INDICATORS,
     OS_DETECTION, POWER, RGB, SWAP, custom_mask, merge_options, supports_akt, reset_section, write_payload,
 )
 
@@ -77,8 +77,8 @@ class MiniMi(MiniMiPanel):
         self.release_routes = None
         self.exit_pin = 0
         self.loading = False
-        self.lock_pairs = []
-        self.layer_colors = []
+        self.lock_rows = []
+        self.layer_rows = []
         self.reset_buttons = {}
 
         def reset(group):
@@ -101,17 +101,19 @@ class MiniMi(MiniMiPanel):
         grid = indicator_grid(locks)
         self.show_locks = QCheckBox("Show lock indicators")
         grid.addLayout(first_row(locks, self.show_locks), 0, 0, 1, 4)
-        for col, title in enumerate(["LED group", "Watch for", "When on", "When off"]):
+        for col, title in enumerate(["Indicator", "Watch for", "When on", "When off"]):
             grid.addWidget(caption(title), 1, col)
-        for row, pair in enumerate(("Left", "Right"), 2):
-            grid.addWidget(QLabel(pair), row, 0)
+        for i in range(INDICATOR_SLOTS):
+            row = i + 2
+            label = QLabel(f"Indicator {i + 1}")
+            grid.addWidget(label, row, 0)
             source = PanelComboBox()
             for value, name in LOCKS:
                 source.addItem(name, value)
             off, on = color_picker(), color_picker()
-            self.lock_pairs.append((source, off, on))
-            for col, (field, label) in enumerate(((source, "lock"), (on, "on color"), (off, "off color")), 1):
-                field.setAccessibleName(f"{pair} {label}")
+            self.lock_rows.append((label, source, off, on))
+            for col, (field, name) in enumerate(((source, "lock"), (on, "on color"), (off, "off color")), 1):
+                field.setAccessibleName(f"Lock indicator {i + 1} {name}")
                 grid.addWidget(field, row, col)
         duration = PanelSlider(Qt.Horizontal)
         duration.setRange(2, 30)  # Firmware units are 100 ms.
@@ -122,27 +124,34 @@ class MiniMi(MiniMiPanel):
         self.lock_timeout_label = QLabel()
         duration.valueChanged.connect(self.show_lock_timeout)
         self.show_lock_timeout(duration.value())
-        grid.addWidget(QLabel("Timeout"), 4, 0)
-        grid.addWidget(duration, 4, 1)
-        grid.addWidget(self.lock_timeout_label, 4, 2, Qt.AlignLeft | Qt.AlignVCenter)
+        timeout_row = INDICATOR_SLOTS + 2
+        grid.addWidget(QLabel("Timeout"), timeout_row, 0)
+        grid.addWidget(duration, timeout_row, 1)
+        grid.addWidget(self.lock_timeout_label, timeout_row, 2, Qt.AlignLeft | Qt.AlignVCenter)
         self.hold_locks_on_layer = QCheckBox("Keep lock indicators visible while a layer key is held")
-        grid.addWidget(self.hold_locks_on_layer, 5, 0, 1, 4)
+        grid.addWidget(self.hold_locks_on_layer, timeout_row + 1, 0, 1, 4)
 
         layers = self.layer_section = self.section("Layer indicators")
-        grid = QGridLayout(layers)
-        grid.setHorizontalSpacing(14)
-        grid.addWidget(reset(layers), 0, 3, 2, 1, Qt.AlignTop | Qt.AlignRight)
-        for index, title in enumerate(("Layer 1 · Left", "Layer 2 · Right", "Layer 3 · Both")):
-            picker = color_picker()
-            picker.setAccessibleName(title)
-            self.layer_colors.append(picker)
-            grid.setColumnStretch(index, 1)
-            grid.addWidget(caption(title), 0, index)
-            grid.addWidget(picker, 1, index)
+        grid = indicator_grid(layers)
+        grid.addWidget(reset(layers), 0, 3, Qt.AlignRight)
+        for col, title in enumerate(("Indicator", "Layer", "Color")):
+            grid.addWidget(caption(title), 0, col)
+        for i in range(INDICATOR_SLOTS):
+            label = QLabel(f"Indicator {i + 1}")
+            target, picker = PanelComboBox(), color_picker()
+            target.setAccessibleName(f"Layer indicator {i + 1} layer")
+            picker.setAccessibleName(f"Layer indicator {i + 1} color")
+            for layer in range(4):
+                target.addItem(f"Layer {layer}", layer)
+            target.setCurrentIndex(i + 1)
+            target.setToolTip("Layer 0 is shown only when no other layer is active.")
+            self.layer_rows.append((label, target, picker))
+            for col, field in enumerate(self.layer_rows[-1]):
+                grid.addWidget(field, i + 1, col)
 
         self.layer3_output = QCheckBox()
         self.output_indicators = 0
-        grid.addWidget(self.layer3_output, 2, 0, 1, 4)
+        grid.addWidget(self.layer3_output, INDICATOR_SLOTS + 1, 0, 1, 4)
 
         connectivity = self.connectivity_section = self.section("Connectivity")
         layout = QVBoxLayout(connectivity)
@@ -302,8 +311,7 @@ class MiniMi(MiniMiPanel):
             button.clicked.connect(lambda checked, a=action: self.exchange(a))
             actions.addWidget(button)
             self.buttons[action] = button
-        # Each LED group sends off before on.
-        self.indicators = [field for pair in self.lock_pairs for field in pair] + self.layer_colors
+        self.indicators = [field for row in self.lock_rows + self.layer_rows for field in row[1:]]
         for picker in (*self.indicators, self.idle_interval, self.deep_sleep_interval, self.disconnect_scope):
             picker.currentIndexChanged.connect(self.changed)
         for toggle in (self.show_locks, self.hold_locks_on_layer, self.layer3_output,
@@ -351,19 +359,19 @@ class MiniMi(MiniMiPanel):
             hint += (" This excludes the connection used by Vial. Closing or reloading Vial tries to "
                      "release it. Click Release before leaving to confirm the request.")
         self.disconnect_note.setText(hint)
-        # With only one indicator group the other transport still uses this color.
-        self.layer_colors[2].setEnabled(
-            self.output_indicators != OUTPUT_INDICATORS or not self.layer3_output.isChecked()
-        )
+        # A single configured output still needs a fallback color for the other transport.
+        overlay = self.output_indicators == OUTPUT_INDICATORS and self.layer3_output.isChecked()
+        for _, target, color in self.layer_rows:
+            color.setEnabled(not overlay or target.currentData() != 3)
         enabled = self.show_locks.isChecked()
         self.hide_locks_on_apple.setEnabled(enabled)
         active = False
-        for source, off, on in self.lock_pairs:
+        for label, source, off, on in self.lock_rows:
             source.setEnabled(enabled)
             watched = enabled and source.currentData() != 0
             off.setEnabled(watched)
             on.setEnabled(watched)
-            active |= watched
+            active |= watched and not label.isHidden()
         for field in (self.lock_timeout, self.lock_timeout_label, self.hold_locks_on_layer):
             field.setEnabled(active)
 
@@ -393,8 +401,14 @@ class MiniMi(MiniMiPanel):
         disconnect = supports_akt(device, DISCONNECT_INACTIVE)
         swap = supports_akt(device, SWAP)
         connectivity = supports_akt(device, CONNECTIVITY)
-        flags = device.keyboard.akt_profile.flags if self.valid() else 0
-        self.option_mask = custom_mask(flags)
+        profile = device.keyboard.akt_profile if self.valid() else None
+        flags = profile.flags if profile else 0
+        self.option_mask = custom_mask(profile)
+        for rows, count in ((self.lock_rows, profile.lock_indicator_count if locks else 0),
+                            (self.layer_rows, profile.layer_indicator_count if layers else 0)):
+            for i, row in enumerate(rows):
+                for field in row:
+                    field.setVisible(i < count)
         self.output_indicators = flags & OUTPUT_INDICATORS
         self.layer3_output.setVisible(layers and bool(self.output_indicators))
         channel = {USB_INDICATOR: "USB output", BLE_INDICATOR: "the Bluetooth channel"}.get(
@@ -477,9 +491,13 @@ class MiniMi(MiniMiPanel):
         def timer(enabled, interval):
             return interval.currentData() | (0 if enabled.isChecked() else TIMEOUT_DISABLED)
 
-        indicators = bytearray(field.currentData() for field in self.indicators)
+        indicators = bytearray()
+        for _, source, off, on in self.lock_rows:
+            indicators.extend((source.currentData(), off.currentData() | (on.currentData() << 4)))
+        for _, target, color in self.layer_rows:
+            indicators.append((target.currentData() << 4) | color.currentData())
         if self.layer3_output.isChecked():
-            indicators[LAYER3_COLOR] |= LAYER3_OUTPUT
+            indicators[OVERLAY_BYTE] |= LAYER3_OUTPUT
         return bytes(indicators) + bytes((
             self.lock_timeout.value(), self.hold_locks_on_layer.isChecked(),
             not self.show_locks.isChecked(),
@@ -494,9 +512,14 @@ class MiniMi(MiniMiPanel):
 
     def display(self, values):
         values = merge_options(self.neutral_options, values, self.option_mask)
-        indicator_values, settings = bytearray(values[:9]), values[9:]
-        layer3_output = bool(indicator_values[LAYER3_COLOR] & LAYER3_OUTPUT)
-        indicator_values[LAYER3_COLOR] &= ~LAYER3_OUTPUT
+        layer3_output = bool(values[OVERLAY_BYTE] & LAYER3_OUTPUT)
+        indicator_values = []
+        for i in range(0, LAYER_START, 2):
+            indicator_values.extend((values[i], values[i + 1] & 15, values[i + 1] >> 4))
+        for i in range(LAYER_START, OVERLAY_BYTE + 1):
+            style = values[i] & ~LAYER3_OUTPUT if i == OVERLAY_BYTE else values[i]
+            indicator_values.extend((style >> 4, style & 15))
+        settings = values[9:]
         (lock_timeout_ticks, hold_locks_on_layer, hide_locks, auto_swap, hide_locks_on_apple,
          deep_sleep_setting, connection_flags, idle_setting) = settings
         indices = [field.findData(value) for field, value in zip(self.indicators, indicator_values)]

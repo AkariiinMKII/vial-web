@@ -18,7 +18,9 @@ DFU = UPLOADS | TRIAL_MANAGEMENT
 CUSTOM = (LOCK_INDICATORS | LAYER_INDICATORS | CONNECTIVITY | POWER |
           OS_DETECTION | CHANNEL_SEPARATION | DISCONNECT_INACTIVE)
 KNOWN_CAPABILITIES = CUSTOM | OUTPUT_INDICATORS | SWAP | COMBOS | RGB | BATTERY | DFU | USB_UF2
-LAYER3_COLOR = 8  # Offset in the AKT options, shared with the output indicator flag.
+INDICATOR_SLOTS = 3
+LAYER_START = 6
+OVERLAY_BYTE = 8  # Global Layer 3 behavior, independent of the indicator mapped here.
 LAYER3_OUTPUT = 0x80
 TIMEOUT_DISABLED = 0x80
 AKT_HEADER = b"\x08AKT\x01"
@@ -32,7 +34,7 @@ COMBO_MAX_SECONDS = 10
 # AKT option offsets owned by each section. Together they cover the complete form.
 SECTION_FIELDS = {
     "Lock indicators": (0, 1, 2, 3, 4, 5, 9, 10, 11),
-    "Layer indicators": (6, 7, LAYER3_COLOR),
+    "Layer indicators": (6, 7, OVERLAY_BYTE),
     "Connectivity": (),
     "Power": (14, 16),
     "Experimental": (12, 13),
@@ -48,18 +50,27 @@ ANDROID_ONLY = 8
 EXPERIMENTAL_FLAGS = INDEPENDENT_VIAL | DISCONNECT_ENABLED | ANDROID_ONLY
 
 
-def custom_mask(flags):
+def custom_mask(profile):
     """Only fields exposed by this device can be edited, including shared bytes."""
     mask = bytearray(OPTIONS.stop - OPTIONS.start)
-    for bit, section in ((LOCK_INDICATORS, "Lock indicators"), (LAYER_INDICATORS, "Layer indicators"),
-                         (POWER, "Power")):
-        if flags & bit:
-            for index in SECTION_FIELDS[section]:
-                mask[index] = 0xff
-    if not flags & OUTPUT_INDICATORS:
-        mask[LAYER3_COLOR] &= ~LAYER3_OUTPUT
-    if not flags & LAYER_INDICATORS:
-        mask[10] = 0  # Retaining lock colors on layers requires both groups.
+    if profile is None:
+        return bytes(mask)
+    flags = profile.flags
+    if flags & LOCK_INDICATORS:
+        for index in range(2 * profile.lock_indicator_count):
+            mask[index] = 0xff
+        mask[9] = mask[11] = 0xff
+        if flags & LAYER_INDICATORS:
+            mask[10] = 0xff
+    if flags & LAYER_INDICATORS:
+        for index in range(LAYER_START, LAYER_START + profile.layer_indicator_count):
+            mask[index] = 0xff
+        mask[OVERLAY_BYTE] &= ~LAYER3_OUTPUT
+        if flags & OUTPUT_INDICATORS:
+            mask[OVERLAY_BYTE] |= LAYER3_OUTPUT
+    if flags & POWER:
+        for index in SECTION_FIELDS["Power"]:
+            mask[index] = 0xff
     if flags & OS_DETECTION:
         mask[12] = 0xff if flags & SWAP else 0
         mask[13] = 0xff if flags & LOCK_INDICATORS else 0
@@ -145,6 +156,8 @@ class AktProfile(NamedTuple):
     modifiers: tuple
     triggers: tuple
     defaults: bytes
+    layer_indicator_count: int
+    lock_indicator_count: int
 
 
 def route_error(report):
@@ -171,9 +184,7 @@ def akt_capabilities(report):
         return 0
     if flags & USB_UF2 and not flags & USB_DFU:
         return 0
-    if flags & OUTPUT_INDICATORS and not flags & LAYER_INDICATORS:
-        return 0
-    if flags & (LOCK_INDICATORS | LAYER_INDICATORS) and not flags & RGB:
+    if flags & (LOCK_INDICATORS | LAYER_INDICATORS | OUTPUT_INDICATORS) and not flags & RGB:
         return 0
     return flags
 
@@ -188,6 +199,14 @@ def parse_profile(report, definition):
             or not isinstance(model, str) or not re.fullmatch(r"[^<>\x00-\x1f]{1,64}", model)
             or bool(flags & RGB) != (definition.get("lighting") == "qmk_rgblight")):
         return None
+    indicators = info.get("indicators", {})
+    if not isinstance(indicators, dict):
+        return None
+    layers, locks = indicators.get("layers", 0), indicators.get("locks", 0)
+    for count, capability in ((layers, LAYER_INDICATORS), (locks, LOCK_INDICATORS)):
+        if (type(count) is not int or not 0 <= count <= INDICATOR_SLOTS
+                or bool(count) != bool(flags & capability)):
+            return None
     unlock = info.get("unlock")
     manufacturer = info.get("manufacturer", "")
     if (not isinstance(manufacturer, str) or not re.fullmatch(r"[^<>\x00-\x1f]{0,64}", manufacturer)
@@ -218,7 +237,7 @@ def parse_profile(report, definition):
             values[2] |= COMBO_DISABLED
         defaults = bytes(values)
     return AktProfile(int.from_bytes(report[4:12], "little"), model, manufacturer,
-                      tuple(map(tuple, unlock)), flags, keys, mods, triggers, defaults)
+                      tuple(map(tuple, unlock)), flags, keys, mods, triggers, defaults, layers, locks)
 
 
 def lighting_write(name, value):

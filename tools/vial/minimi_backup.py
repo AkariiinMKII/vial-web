@@ -8,7 +8,7 @@ from editor.minimi_firmware import PARTIAL
 from editor.minimi_protocol import (
     AKT_HEADER, ANDROID_ONLY, AUTO_USB, BATTERY, COMBOS, COMBO_DISABLED, COMBO_FIELDS,
     COMBO_MAX_SECONDS, CONNECTION_FLAGS, CUSTOM, DISCONNECT_ENABLED, HOST, INDEPENDENT_VIAL,
-    LAYER3_COLOR, LAYER3_OUTPUT, OPTIONS, REVISION, RGB, TIMEOUT_DISABLED, MiniMiProtocol,
+    INDICATOR_SLOTS, LAYER_START, OVERLAY_BYTE, LAYER3_OUTPUT, OPTIONS, REVISION, RGB, TIMEOUT_DISABLED, MiniMiProtocol,
     custom_mask, decode_mapping, lighting_write, supports_akt, write_payload,
 )
 from keycodes.keycodes import Keycode, RESET_KEYCODE
@@ -27,10 +27,7 @@ LOCK = (0, 1, 2, 4, 8, 16)
 FLAG = (0, 1)
 # (byte offset, bits owned, valid values before shifting)
 OPTIONS_BY_NAME = {
-    "left_lock": (0, 255, LOCK), "left_off": (1, 255, COLOR), "left_on": (2, 255, COLOR),
-    "right_lock": (3, 255, LOCK), "right_off": (4, 255, COLOR), "right_on": (5, 255, COLOR),
-    "layer_1": (6, 255, COLOR), "layer_2": (7, 255, COLOR),
-    "layer_3": (LAYER3_COLOR, 127, COLOR), "layer_3_output": (LAYER3_COLOR, LAYER3_OUTPUT, FLAG),
+    "layer_3_output": (OVERLAY_BYTE, LAYER3_OUTPUT, FLAG),
     "lock_timeout_ticks": (9, 255, range(2, 31)), "hold_locks_on_layer": (10, 255, FLAG),
     "hide_locks": (11, 255, FLAG), "auto_swap": (12, 255, FLAG), "hide_locks_on_apple": (13, 255, FLAG),
     "sleep_minutes": (14, 127, (5, 10, 15, 20, 30, 60)), "sleep_disabled": (14, TIMEOUT_DISABLED, FLAG),
@@ -45,12 +42,8 @@ OPTIONS_BY_NAME = {
 # never a field name supplied by the file.
 CUSTOM_LABELS = {
     "the independent Vial connection": {"independent_vial"},
-    "lock indicators": {"left_lock", "left_off", "left_on", "right_lock", "right_off", "right_on",
-                        "lock_timeout_ticks", "hide_locks"},
+    "lock indicators": {"lock_timeout_ticks", "hide_locks"},
     "keeping lock indicators on layers": {"hold_locks_on_layer"},
-    "Layer 1 indicators": {"layer_1"},
-    "Layer 2 indicators": {"layer_2"},
-    "Layer 3 indicators": {"layer_3"},
     "channel indicators on Layer 3": {"layer_3_output"},
     "automatic Alt/GUI swap": {"auto_swap"},
     "hiding lock indicators on Apple devices": {"hide_locks_on_apple"},
@@ -60,6 +53,19 @@ CUSTOM_LABELS = {
     "disconnecting inactive devices": {"disconnect_inactive"},
     "Android-only disconnection": {"android_only"},
 }
+for i in range(INDICATOR_SLOTS):
+    lock = f"lock_indicator_{i + 1}"
+    layer = f"layer_indicator_{i + 1}"
+    OPTIONS_BY_NAME.update({
+        f"{lock}_source": (2 * i, 255, LOCK),
+        f"{lock}_off": (2 * i + 1, 0x0f, COLOR),
+        f"{lock}_on": (2 * i + 1, 0xf0, COLOR),
+        f"{layer}_layer": (LAYER_START + i, 0x30, range(4)),
+        f"{layer}_color": (LAYER_START + i, 0x0f, COLOR),
+    })
+    CUSTOM_LABELS[f"lock indicator {i + 1}"] = {f"{lock}_{k}" for k in ("source", "off", "on")}
+    CUSTOM_LABELS[f"layer indicator {i + 1}"] = {f"{layer}_layer", f"{layer}_color"}
+
 COMBO_NAMES = ("modifier_1", "modifier_2", "battery", "travel", "sleep", "bootloader", "factory_reset")
 COMBO_CONFLICTS = {
     "different physical keys": "The required physical keys could not be matched.",
@@ -102,7 +108,7 @@ def number(value, allowed, field):
 
 
 def custom_fields(profile):
-    mask = custom_mask(profile.flags)
+    mask = custom_mask(profile)
     for name, (index, bits, allowed) in OPTIONS_BY_NAME.items():
         if mask[index] & bits == bits:
             yield name, index, bits, bits & -bits, allowed
@@ -115,7 +121,7 @@ def export_custom(profile, raw):
 
 def import_custom(profile, values, current, skipped):
     result = bytearray(current)
-    supports_scope = custom_mask(profile.flags)[CONNECTION_FLAGS] & ANDROID_ONLY
+    supports_scope = custom_mask(profile)[CONNECTION_FLAGS] & ANDROID_ONLY
     for name, i, bits, unit, allowed in custom_fields(profile):
         if name not in values:
             continue
