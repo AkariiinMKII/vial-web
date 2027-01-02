@@ -221,6 +221,18 @@ def parse_profile(report, definition):
                       tuple(map(tuple, unlock)), flags, keys, mods, triggers, defaults)
 
 
+def lighting_write(name, value):
+    """Encode a reported VIA byte and predict the byte Suit will return.
+
+    Both directions round down. Use the lowest input that reproduces the
+    reported level, so editing a different channel doesn't dim the LEDs.
+    """
+    scale = {"brightness": 100, "saturation": 100, "hue": 359}.get(name, 255)
+    level = (value * scale + 254) // 255
+    wire = (level * 255 + scale - 1) // scale
+    return wire, (wire * scale // 255) * 255 // scale
+
+
 def supports_akt(device, feature=KNOWN_CAPABILITIES):
     """Match a verified device advertising any bit in the requested mask."""
     keyboard = getattr(device, "keyboard", None)
@@ -232,7 +244,7 @@ def supports_akt(device, feature=KNOWN_CAPABILITIES):
 OPCODE = {"Read": 0, "Status": 0, "Defaults": 1, "Preview": 2, "Save": 3,
           "Toggle": 4, "ReadCombos": 5, "ApplyCombos": 6, "Firmware": 7, "PrepareDFU": 8,
           "FirmwareVersion": 9, "StartTrial": 11, "ConfirmTrial": 12, "RollbackTrial": 14,
-          "ChangeUpload": 15, "DfuAuth": 16, "Uf2": 17, "ReleaseVial": 18}
+          "ChangeUpload": 15, "DfuAuth": 16, "Uf2": 17, "ReleaseVial": 18, "ReadSaved": 19}
 
 # The firmware checks its current disconnect policy at exit. No last-minute
 # status request is possible once the browser starts tearing the page down.

@@ -173,12 +173,12 @@ body {
     height: 2px;
     background: #818992;
 }
-.dfu-steps [aria-current], .upload-checklist .active::before {
+.dfu-steps [aria-current] {
     color: #142535;
     background: #80cbff;
     box-shadow: none;
 }
-.dfu-steps span:has(~ [aria-current]), #ble_dfu .ready { color: #74df9f; }
+.dfu-steps span:has(~ [aria-current]), :is(#ble_dfu, #restore_file) .ready { color: #74df9f; }
 .dfu-steps span:has(~ [aria-current]), .upload-checklist .ready::before {
     background: #203d34;
     box-shadow: inset 0 0 0 1px currentColor;
@@ -198,7 +198,7 @@ body {
     justify-content: flex-end;
     flex-wrap: wrap;
 }
-.dfu-dialog button, #ble_dfu .file-button {
+.dfu-dialog button, :is(#ble_dfu, #restore_file) .file-button {
     background: #44494f;
     color: white;
     box-sizing: border-box;
@@ -210,7 +210,7 @@ body {
     border-radius: 5px;
     cursor: pointer;
 }
-.dfu-dialog button:enabled:hover, #ble_dfu label:has(input:enabled):hover .file-button { background: #51575e; }
+.dfu-dialog button:enabled:hover, :is(#ble_dfu, #restore_file) label:has(input:enabled):hover .file-button { background: #51575e; }
 .dfu-dialog button:disabled { cursor: default; color: #adb3ba; border-color: #555d64; }
 .dfu-dialog :focus-visible { outline: 2px solid #80cbff; outline-offset: 2px; }
 .dfu-dialog .primary:enabled { background: #185985; border-color: #67b6ec; }
@@ -314,8 +314,8 @@ body {
     padding: 7px;
     overflow-wrap: anywhere;
 }
-#ble_dfu output { min-height: 20px; overflow-wrap: anywhere; }
-#ble_dfu .error { color: #ff9090; }
+:is(#ble_dfu, #restore_file) output { min-height: 20px; overflow-wrap: anywhere; }
+:is(#ble_dfu, #restore_file) .error { color: #ff9090; }
 .upload-checklist {
     list-style: none;
     margin: 0;
@@ -331,12 +331,18 @@ body {
 .upload-checklist li + li { margin-top: 6px; }
 .upload-checklist .pending { color: #b4bac3; }
 .upload-checklist .pending::before, .upload-checklist .active::before { content: ""; }
+/* Match the active ring and center dot in the Qt restore checklist. */
+.upload-checklist .active::before {
+    color: #80cbff;
+    box-shadow: inset 0 0 0 1px currentColor;
+    background: radial-gradient(circle closest-side, currentColor 45%, transparent 55%);
+}
 .upload-checklist .error::before {
     content: "×";
     background: #492d32;
     box-shadow: inset 0 0 0 1px currentColor;
 }
-#ble_dfu label {
+:is(#ble_dfu, #restore_file) label {
     /* Give the drop target the space left by short status messages. */
     flex-grow: 1;
     box-sizing: border-box;
@@ -352,13 +358,16 @@ body {
     text-align: left;
     cursor: pointer;
 }
-#ble_dfu label:has(input:disabled) { display: none; }
-#ble_dfu label.dragging, #ble_dfu label:focus-within {
+#restore_file .partial { color: #ffcd73; }
+#restore_file .dfu-actions { margin-top: auto; }
+#ble_dfu label:has(input:disabled), #restore_file label[hidden],
+#restore_file:has(.primary[hidden]) > p { display: none; }
+:is(#ble_dfu, #restore_file) label.dragging, :is(#ble_dfu, #restore_file) label:focus-within {
     border-color: #80cbff;
     background-color: #80cbff18;
 }
 /* Keep the native picker focusable across the whole drop target. */
-#ble_dfu input {
+:is(#ble_dfu, #restore_file) input {
     position: absolute;
     inset: 0;
     width: 100%;
@@ -367,8 +376,8 @@ body {
     opacity: 0;
     cursor: inherit;
 }
-#ble_dfu .file-button { display: grid; place-items: center; height: 30px; }
-#ble_dfu .file-name { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+:is(#ble_dfu, #restore_file) .file-button { display: grid; place-items: center; height: 30px; }
+:is(#ble_dfu, #restore_file) .file-name { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
 @media (max-width: 511px) {
     .dfu-header { gap: 8px; }
     .dfu-steps { --link: 4px; }
@@ -399,7 +408,7 @@ body {
             <div class="dfu-steps" role="img" aria-label="Step 3 of 4">
                 <span></span><span></span><span aria-current="step"></span><span></span>
             </div>
-            <h3>Reconnecting to keyboard…</h3>
+            <h3>Reconnecting…</h3>
         </header>
         <p class="dfu-notice">Do not close this tab or disconnect the keyboard.</p>
         <p id="connection_error" role="alert" hidden></p>
@@ -461,17 +470,36 @@ body {
     </div>
 </dialog>
 <dialog class="dfu-dialog" id="dfu_rollback" aria-labelledby="rollback_title" closedby="none">
-    <h3 id="rollback_title">The keyboard is restarting...</h3>
+    <h3 id="rollback_title">Rolling back…</h3>
     <p>The previous firmware will be restored after the restart. Please keep the keyboard powered on.</p>
     <p id="rollback_countdown" role="timer"></p>
 </dialog>
 
+<dialog class="dfu-dialog" id="restore_file" aria-labelledby="restore_file_title">
+    <header class="dfu-header">
+        <div class="dfu-steps" role="img" aria-label="Step 1 of 4">
+            <span aria-current="step"></span><span></span><span></span><span></span>
+        </div>
+        <h3 id="restore_file_title">File</h3>
+    </header>
+    <p>Choose a .vil backup for this keyboard.</p>
+    <label>
+        <input type="file" accept=".vil" aria-label="Choose a .vil backup">
+        <span class="file-button" aria-hidden="true">Choose File</span>
+        <span class="file-name" dir="auto" aria-hidden="true"></span>
+    </label>
+    <output aria-live="polite"></output>
+    <div class="dfu-actions">
+        <button class="primary" disabled>Next</button>
+        <button class="cancel">Cancel</button>
+    </div>
+</dialog>
 <dialog class="dfu-dialog" id="ble_dfu" aria-labelledby="ble_dfu_title">
     <header class="dfu-header">
         <div class="dfu-steps" role="img" aria-label="Step 2 of 4">
             <span></span><span aria-current="step"></span><span></span><span></span>
         </div>
-        <h3 id="ble_dfu_title">Upload firmware</h3>
+        <h3 id="ble_dfu_title">Upload</h3>
     </header>
     <div class="dfu-versions" aria-live="polite" hidden></div>
     <label>
@@ -492,7 +520,7 @@ body {
         <button class="discard" hidden>Discard</button>
         <button class="replace" hidden>Replace</button>
         <button class="primary" disabled>Upload</button>
-        <button class="close">Close</button>
+        <button class="close">Cancel</button>
     </div>
 </dialog>
 <script src="ble-dfu-@UNIQVER@.js"></script>
@@ -596,8 +624,11 @@ body {
         await device.open();
         g_device = device;
         const ended = new Promise(resolve => { finishSession = resolve; });
+        let detached = false;
         const disconnected = event => {
-            if (event.device === device) finishSession(restarting);
+            if (event.device !== device) return;
+            detached = true;
+            finishSession(restarting);
         };
         let reload;
         try {
@@ -627,6 +658,12 @@ body {
             finishSession = null;
             exitRelease = null;
             g_device = null;
+            const restore = document.getElementById("restore_file");
+            if (restore.open) {
+                if (detached && !reload)
+                    restoreFile({mode: "unavailable", token: restore.token, message: "The keyboard disconnected."});
+                else restore.close();
+            }
             clearTimeout(hostPoll);
             device.oninputreport = null;
             dfuTransfer?.finish();
@@ -751,9 +788,16 @@ body {
                 window.open(url, "_blank", "noopener,noreferrer");
             }
         } else if (e.data.cmd == "load_layout") {
-            loadLayout();
+            if (e.data.restore) restoreFile(e.data.restore);
+            else loadLayout();
         } else if (e.data.cmd == "save_layout") {
-            saveLayout(e.data.layout);
+            if (e.data.token) saveBackup(e.data.layout, e.data.token);
+            else saveLayout(e.data.layout);
+        } else if (e.data.cmd == "save_restore_report") {
+            const link = document.createElement("a");
+            link.href = "data:text/plain;charset=utf-8," + encodeURIComponent(e.data.report);
+            link.download = "vial-restore-report.txt";
+            link.click();
         } else if (e.data.cmd == "fatal_error") {
             finishSession?.(false);
             connectionError(e.data.msg, true);
@@ -770,6 +814,114 @@ body {
         excludeAcceptAllOption: false,
         multiple: false,
     };
+
+    // The worker validates each candidate against the current device. Only
+    // that exact plan may advance, even if another file is dropped later.
+    function restoreFile({mode, token, sequence, state, message, button}) {
+        if (!Number.isSafeInteger(token)) return;
+        const dialog = document.getElementById("restore_file");
+        const find = selector => dialog.querySelector(selector);
+        const input = find("input"), label = find("label"), output = find("output");
+        const next = find(".primary"), cancel = find(".cancel"), name = find(".file-name");
+        if (mode !== "open") {
+            if (!dialog.open || dialog.token !== token) return;
+            if (mode === "close") {
+                dialog.close();
+            } else if (mode === "unavailable") {
+                // Session loss supersedes every in-flight file check.
+                next.hidden = label.hidden = true;
+                next.disabled = input.disabled = true;
+                cancel.disabled = false;
+                cancel.textContent = "Close";
+                output.className = "error";
+                output.textContent = message;
+            } else if (!next.hidden && dialog.sequence === sequence) {
+                output.className = state;
+                output.textContent = message;
+                next.textContent = button;
+                next.disabled = state === "error";
+                input.disabled = cancel.disabled = false;
+            }
+            return;
+        }
+        dialog.token = token;
+        dialog.sequence = 0;
+        next.hidden = label.hidden = false;
+        cancel.textContent = "Cancel";
+        const current = () => dialog.open && dialog.token === token;
+        function send(event, hex = "") {
+            // Only integers, a fixed event name and hex bytes cross the Python bridge.
+            PThread.runningWorkers[0].postMessage({cmd: "py", payload:
+                `from editor.minimi_restore import file_event; file_event(webmain.window, ${token}, ${dialog.sequence}, "${event}", "${hex}")`});
+        }
+        async function choose(files) {
+            if (!current() || input.disabled || !files.length) return;
+            const id = ++dialog.sequence;
+            const file = files[0];
+            name.textContent = files.length === 1 ? file.name : "or drag & drop here";
+            input.value = "";
+            next.textContent = "Next";
+            next.disabled = true;
+            output.className = "error";
+            if (files.length !== 1 || !/\.vil$/i.test(file.name)) {
+                output.textContent = files.length !== 1
+                    ? "Vial can check only one backup at a time." : "Vial backups must be .vil files.";
+                return;
+            }
+            if (file.size > 1024 * 1024) {
+                output.textContent = "The backup exceeds the 1 MB limit.";
+                return;
+            }
+            output.className = "";
+            output.textContent = "Checking backup…";
+            try {
+                const bytes = new Uint8Array(await file.arrayBuffer());
+                if (!current() || next.hidden || dialog.sequence !== id) return;
+                const hex = Array.from(bytes, value => value.toString(16).padStart(2, "0")).join("");
+                input.disabled = cancel.disabled = true;
+                send("check", hex);
+            } catch {
+                if (!current() || next.hidden || dialog.sequence !== id) return;
+                input.disabled = cancel.disabled = false;
+                output.className = "error";
+                output.textContent = "Vial could not open this backup file.";
+            }
+        }
+        input.value = output.textContent = output.className = "";
+        input.disabled = cancel.disabled = false;
+        name.textContent = "or drag & drop here";
+        next.textContent = "Next";
+        next.disabled = true;
+        // FileList is live. Snapshot it before clearing the input for a same-file retry.
+        input.onchange = () => choose(Array.from(input.files));
+        const inside = event => !input.disabled && label.contains(event.target);
+        const clear = () => label.classList.remove("dragging");
+        clear();
+        dialog.ondragover = event => {
+            event.preventDefault();
+            const allowed = inside(event) && Array.from(event.dataTransfer.types).includes("Files");
+            event.dataTransfer.dropEffect = allowed ? "copy" : "none";
+            label.classList.toggle("dragging", allowed);
+        };
+        dialog.ondragleave = event => { if (!label.contains(event.relatedTarget)) clear(); };
+        dialog.ondrop = event => {
+            event.preventDefault();
+            clear();
+            if (inside(event)) choose(event.dataTransfer.files);
+        };
+        next.onclick = () => {
+            if (!current() || next.disabled) return;
+            next.disabled = input.disabled = cancel.disabled = true;
+            send("next");
+        };
+        cancel.onclick = dialog.oncancel = event => {
+            event.preventDefault();
+            if (!current() || cancel.disabled) return;
+            dialog.close();
+            send("cancel");
+        };
+        dialog.showModal();
+    }
 
     async function loadLayout() {
         if (!window.showOpenFilePicker) {
@@ -792,12 +944,35 @@ body {
         });
     }
 
-    async function saveLayout(layout) {
+    async function saveBackup(layout, token) {
+        if (!Number.isSafeInteger(token)) return;
+        const worker = PThread.runningWorkers[0];
+        let result;
+        try {
+            result = await saveLayout(layout, true);
+        } catch {
+            result = "error";
+        }
+        // The keyboard or dialog may have changed while the system picker was open.
+        if (worker && worker === PThread.runningWorkers[0]) {
+            worker.postMessage({cmd: "py", payload:
+                `from editor.minimi_restore import save_event; save_event(webmain.window, ${token}, "${result}")`});
+        }
+    }
+
+    async function saveLayout(layout, backup = false) {
         if (window.showSaveFilePicker) {
             // This shows a file chooser dialog. It's a nicer experience
             // if available, allowing the user to select a target
             // filename and directory.
-            const handle = await window.showSaveFilePicker(FILE_OPTIONS);
+            let handle;
+            try {
+                handle = await window.showSaveFilePicker(backup ? {...FILE_OPTIONS, suggestedName: "layout.vil"} : FILE_OPTIONS);
+            } catch (error) {
+                if (backup && error?.name === "AbortError") return "cancel";
+                throw error;
+            }
+            if (backup && !handle.name.toLowerCase().endsWith(".vil")) return "extension";
             const stream = await handle.createWritable();
             await stream.write(layout);
             await stream.close();
@@ -815,7 +990,10 @@ body {
             } else {
                 download.click();
             }
+            // A browser download has no file-write confirmation.
+            if (backup) return "download";
         }
+        return "saved";
     }
 
     async function reconnectTrial({id, started, vendorId, productId}) {

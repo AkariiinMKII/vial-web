@@ -25,9 +25,11 @@ def reference_png(widget):
     return data.toBase64().data().decode("ascii")
 
 
-def challenge_reference(keyboard):
-    # Use the verified AKT matrix positions without starting a Vial unlock.
+def challenge_reference(keyboard, positions=None):
+    # DFU uses the AKT definition. Vial security reports its own physical keys.
     profile = keyboard.akt_profile
+    if positions is not None:
+        profile = profile._replace(unlock=tuple(positions))
     if compact_chord(profile):
         return None
     widget = KeyboardWidget(Unlocker.global_layout_editor)

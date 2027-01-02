@@ -19,6 +19,16 @@ def install_unlock_cancellation(root):
         cls = unlock_dialog(cls, keyboard)
         cls.dlg_retval = None""")
 
+    # An AKT restore authorizes before the first write. Never open a second
+    # challenge inside a partially applied restore if the device relocks.
+    replace(root / "unlocker.py", "        if keyboard.get_unlock_status() == 1:",
+            """        if getattr(keyboard, "restoring_akt_layout", False):
+            from editor.minimi_protocol import unlock_flags
+            if unlock_flags(keyboard.dev, keyboard.usb_send) != bytes((1, 0)):
+                raise RuntimeError("Keyboard locked during restore.")
+            return True
+        if keyboard.get_unlock_status() == 1:""")
+
     # Upstream assumes the modal dialog can only succeed. Never commit the
     # pending change to either the keyboard or the local cache on rejection.
     for module in ("keyboard_comm", "tap_dance", "key_override", "alt_repeat_key", "combo", "macro"):

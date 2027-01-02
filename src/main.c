@@ -222,24 +222,38 @@ static PyObject* vialglue_get_device_desc(PyObject *self, PyObject *args) {
 }
 
 static PyObject * vialglue_load_layout(PyObject *self, PyObject *args) {
+    const char *restore = NULL;
+    if (!PyArg_ParseTuple(args, "|s", &restore)) return NULL;
     EM_ASM({
-        postMessage({cmd: "load_layout"});
-    });
+        postMessage({cmd: "load_layout", restore: $0 ? JSON.parse(UTF8ToString($0)) : null});
+    }, restore);
 
     return PyLong_FromLong(0);
 }
 
 static PyObject * vialglue_save_layout(PyObject *self, PyObject *args) {
     const uint8_t *data;
+    int token = 0;
 
-    if (!PyArg_ParseTuple(args, "y", &data))
+    if (!PyArg_ParseTuple(args, "y|i", &data, &token))
         return NULL;
 
     EM_ASM({
-        postMessage({cmd: "save_layout", layout: UTF8ToString($0)});
-    }, data);
+        postMessage({cmd: "save_layout", layout: UTF8ToString($0), token: $1});
+    }, data, token);
 
     return PyLong_FromLong(0);
+}
+
+static PyObject *vialglue_save_restore_report(PyObject *self, PyObject *args) {
+    const char *report;
+    if (!PyArg_ParseTuple(args, "s", &report))
+        return NULL;
+
+    EM_ASM({
+        postMessage({cmd: "save_restore_report", report: UTF8ToString($0)});
+    }, report);
+    Py_RETURN_NONE;
 }
 
 static PyObject* vialglue_fatal_error(PyObject *self, PyObject *args) {
@@ -273,6 +287,7 @@ static PyMethodDef VialglueMethods[] = {
     {"get_device_desc",  vialglue_get_device_desc, METH_VARARGS, ""},
     {"load_layout",  vialglue_load_layout, METH_VARARGS, ""},
     {"save_layout",  vialglue_save_layout, METH_VARARGS, ""},
+    {"save_restore_report", vialglue_save_restore_report, METH_VARARGS, ""},
     {"fatal_error",  vialglue_fatal_error, METH_VARARGS, ""},
     {NULL, NULL, 0, NULL}
 };

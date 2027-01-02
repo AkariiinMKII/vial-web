@@ -46,17 +46,20 @@ REASONS = {
 
 UPLOAD_WARNING = "I know the update could fail and leave my keyboard unusable."
 STEPS = {
-    State.READY: (1, "Authorize firmware upload", "Open upload window"),
-    State.RECEIVED: (3, "Restart to test the update", "Restart"),
-    State.TESTING: (4, "Keep this firmware version?", "Keep firmware"),
+    State.READY: (1, "Authorize", "Open upload window"),
+    State.RECEIVED: (3, "Restart", "Restart"),
+    State.TESTING: (4, "Confirm", "Keep firmware"),
 }
 
 
 # Keep icons distinguishable without color, including pending or inapplicable checks.
-CHECK_MARKS = {True: "✓", False: "×", None: "—"}
+PARTIAL = "partial"
+CHECK_MARKS = {True: "✓", False: "×", None: "—", PARTIAL: "!"}
 
 
 def check_colors(passed, dark):
+    if passed == PARTIAL:
+        return ("#ffd082", "#483b25") if dark else ("#895100", "#fff1d5")
     if passed is None:
         return ("#b4bac3", "#393e44") if dark else ("#5d626b", "#edf0f3")
     if passed:
@@ -77,13 +80,15 @@ def draw_check(painter, circle, passed, dark):
 
 
 class UpgradeSteps(QWidget):
-    """Four linked steps beside the current dialog title, matching Vial Web."""
+    """Linked steps beside the current dialog title, matching Vial Web."""
 
-    def __init__(self, step, parent):
+    def __init__(self, step, parent, count=4):
         super().__init__(parent)
+        self.count = count
         self.step = step
-        self.setAccessibleName(f"Step {step} of 4")
-        self.setFixedSize(110, 20)
+        self.skipped_step = None
+        self.setAccessibleName(f"Step {step} of {count}")
+        self.setFixedSize(count * 30 - 10, 20)
 
     def paintEvent(self, event):
         painter = QPainter(self)
@@ -95,13 +100,13 @@ class UpgradeSteps(QWidget):
         dark = self.palette().window().color().lightness() < 128
         done = QColor(check_colors(True, dark)[0])
         pending = QColor("#818992")
-        for number in range(1, 5):
+        for number in range(1, self.count + 1):
             x = (number - 1) * 30
             circle = QRectF(x + .5, .5, 19, 19)
-            if number < 4:
+            if number < self.count:
                 painter.fillRect(x + 20, 9, 10, 2, done if number < self.step else pending)
             if number < self.step:
-                draw_check(painter, circle, True, dark)
+                draw_check(painter, circle, None if number == self.skipped_step else True, dark)
             elif number == self.step:
                 painter.setPen(Qt.NoPen)
                 painter.setBrush(QColor("#80cbff"))
@@ -160,7 +165,7 @@ class DfuUnlock(QDialog):
         self.request = request
         self.operation = "Uf2" if recovery else "DfuAuth"
         self.stage = "uf2_unlock" if recovery else "dfu_unlock"
-        self.title = "Authorize USB bootloader access" if recovery else "Authorize this firmware update"
+        self.title = "Authorize USB bootloader access" if recovery else "Unlock"
         self.reference = challenge_reference(keyboard)
         self.inline_uf2 = recovery and is_akatech_model(keyboard.akt_profile)
         self.decision = None
@@ -566,16 +571,27 @@ class ChecklistLabel(QLabel):
 
     def __init__(self):
         super().__init__()
+        self.running = False
+        self.pending = False
         self.setWordWrap(True)
         self.setMinimumHeight(self.diameter)
         self.setContentsMargins(self.diameter + 8, 0, 0, 0)
         self.passed = None
 
-    def set_result(self, label, passed):
+    def set_result(self, label, passed, *, pending=False):
+        self.running = False
+        self.pending = pending
         self.passed = passed
         self.setText(label)
-        result = "Not evaluated" if passed is None else ("Passed" if passed else "Failed")
-        self.setAccessibleName(f"{label}, {result}")
+        result = {True: "Passed", False: "Failed", None: "Not evaluated", PARTIAL: "Partial"}[passed]
+        self.setAccessibleName(f"{label}, Pending" if pending else f"{label}, {result}")
+        self.update_color()
+
+    def set_running(self, label):
+        self.pending = False
+        self.running = True
+        self.setText(label)
+        self.setAccessibleName(label)
         self.update_color()
 
     def paintEvent(self, event):
@@ -584,7 +600,14 @@ class ChecklistLabel(QLabel):
         painter.setRenderHint(QPainter.Antialiasing)
         y = (self.height() - self.diameter) // 2
         circle = QRectF(.5, y + .5, self.diameter - 1, self.diameter - 1)
-        draw_check(painter, circle, self.passed, self.palette().window().color().lightness() < 128)
+        if self.running or self.pending:
+            painter.setPen(self.palette().windowText().color())
+            painter.drawEllipse(circle)
+            if self.running:
+                painter.setBrush(self.palette().windowText())
+                painter.drawEllipse(circle.adjusted(5, 5, -5, -5))
+        else:
+            draw_check(painter, circle, self.passed, self.palette().window().color().lightness() < 128)
 
     def changeEvent(self, event):
         super().changeEvent(event)
@@ -594,7 +617,7 @@ class ChecklistLabel(QLabel):
     def update_color(self):
         palette = self.palette()
         dark = palette.window().color().lightness() < 128
-        color = QColor(check_colors(self.passed, dark)[0])
+        color = QColor(("#80cbff" if dark else "#165c95") if self.running else check_colors(self.passed, dark)[0])
         if palette.windowText().color() != color:
             palette.setColor(QPalette.WindowText, color)
             self.setPalette(palette)
@@ -618,6 +641,17 @@ class ChecklistTip(QLabel):
         self.setAttribute(Qt.WA_TransparentForMouseEvents)
         self.setWordWrap(True)
         self.hide()
+
+    def icon(self):
+        icon = QLabel("i")
+        icon.setAlignment(Qt.AlignCenter)
+        icon.setFixedSize(16, 16)
+        icon.setStyleSheet("QLabel { border: 1px solid palette(mid); border-radius: 8px; "
+                           "font-size: 12px; font-weight: bold; }")
+        icon.setCursor(Qt.WhatsThisCursor)
+        icon.setMouseTracking(True)
+        icon.installEventFilter(self)
+        return icon
 
     def place(self, icon):
         viewport = self.parentWidget()
@@ -724,14 +758,7 @@ class FirmwareUpgrade(MiniMiPanel):
             row = QHBoxLayout()
             row.setSpacing(6)
             row.addWidget(check)
-            icon = QLabel("i")
-            icon.setAlignment(Qt.AlignCenter)
-            icon.setFixedSize(16, 16)
-            icon.setStyleSheet("QLabel { border: 1px solid palette(mid); border-radius: 8px; "
-                               "font-size: 12px; font-weight: bold; }")
-            icon.setCursor(Qt.WhatsThisCursor)
-            icon.setMouseTracking(True)
-            icon.installEventFilter(self.check_tip)
+            icon = self.check_tip.icon()
             row.addWidget(icon)
             row.addStretch()
             checklist.addLayout(row)
