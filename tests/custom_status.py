@@ -22,7 +22,7 @@ class Keyboard:
     reads = 0
     masks = (0, 0)
     offline = False
-    defaults = bytes((2, 1, 5, 0, 1, 5, 9, 9, 13, 15, 0, 0, 1, 1, 15, 3, 30))
+    defaults = bytes((2, 0x51, 0, 0x51, 0, 0x51, 0x19, 0x29, 0x3d, 15, 0, 0, 1, 1, 15, 3, 30))
     saved = values = defaults
 
     def usb_send(self, dev, request):
@@ -60,7 +60,7 @@ bar = page.panel.verticalScrollBar()
 assert bar.maximum() > 0 and keyboard.reads == 1
 # A wheel gesture crossing a combo or slider must not edit the draft.
 before = page.encode()
-for field in (page.disconnect_scope, page.lock_pairs[0][0], page.layer_colors[0], page.lock_timeout, page.idle_interval):
+for field in (page.disconnect_scope, page.lock_rows[0][1], page.layer_rows[0][2], page.lock_timeout, page.idle_interval):
     for delta in (-120, 120):
         event = QWheelEvent(QPointF(), QPointF(), QPoint(), QPoint(0, delta),
                             Qt.NoButton, Qt.NoModifier, Qt.NoScrollPhase, False)
@@ -146,34 +146,66 @@ app.processEvents()
 assert page.status_panel.isVisible() and page.toggle_swap.isVisible()
 print("Custom status, bounded reads, draft, visibility, disconnect and other keyboards PASS")
 
+assert [label.text() for label, *_ in page.layer_rows] == ["Indicator 1", "Indicator 2", "Indicator 3"]
+assert [row[0].isVisible() for row in page.lock_rows] == [True, True, False]
+for locks in range(1, 4):
+    for layers in range(1, 4):
+        keyboard.akt_profile = PROFILE._replace(lock_indicator_count=locks, layer_indicator_count=layers)
+        page.rebuild(device)
+        for rows, count in ((page.layer_rows, layers), (page.lock_rows, locks)):
+            for i, row in enumerate(rows):
+                assert all(field.isVisible() == (i < count) for field in row)
+        for layer in range(4):
+            page.layer_rows[0][1].setCurrentIndex(layer)
+            assert page.encode()[6] == (layer << 4) | 9
+        page.layer3_output.click()
+        assert page.encode()[8] == 0xbd and not page.layer_rows[0][2].isEnabled()
+        page.layer_rows[0][1].setCurrentIndex(0)
+        assert page.layer_rows[0][2].isEnabled()
+        assert page.encode()[7] == 0x29 and page.encode()[6] == 9
+keyboard.akt_profile = PROFILE
+page.rebuild(device)
+page.layer_rows[0][1].setCurrentIndex(2)
+page.layer_rows[1][1].setCurrentIndex(2)
+page.layer_rows[2][1].setCurrentIndex(0)
+page.buttons["Preview"].click()
+assert keyboard.values[6:9] == bytes([0x29, 0x29, 0x0d]) and keyboard.saved == keyboard.defaults
+page.buttons["Save"].click()
+page.rebuild(device)
+assert [row[1].currentData() for row in page.layer_rows] == [2, 2, 0]
+page.reset_buttons["Layer indicators"].click()
+assert page.encode()[6:9] == keyboard.defaults[6:9]
+page.buttons["Save"].click()
+print("Configured indicator row counts, base and remapped layers, independent output overlay PASS")
+
 # The output override belongs to Layer indicators, independent of lock visibility and host detection.
 channel = page.layer3_output
-picker = page.layer_colors[2]
+picker = page.layer_rows[2][2]
 assert channel.isVisible() and not channel.isChecked() and picker.isEnabled()
 picker.setCurrentIndex(picker.findData(7))
 page.hold_locks_on_layer.setChecked(True)
 channel.click()
-assert page.encode()[8] == 0x87 and not picker.isEnabled() and picker.currentData() == 7
-assert page.layer_colors[0].isEnabled() and page.layer_colors[1].isEnabled()
+assert page.encode()[8] == 0xb7 and not picker.isEnabled() and picker.currentData() == 7
+assert page.layer_rows[0][2].isEnabled() and page.layer_rows[1][2].isEnabled()
 assert page.hold_locks_on_layer.isChecked()
 page.buttons["Preview"].click()
-assert keyboard.values[8] == 0x87 and keyboard.saved[8] == 13
+assert keyboard.values[8] == 0xb7 and keyboard.saved[8] == 0x3d
 page.buttons["Read"].click()
 assert channel.isChecked() and not picker.isEnabled() and picker.currentData() == 7
 page.buttons["Save"].click()
-assert keyboard.saved[8] == 0x87
+assert keyboard.saved[8] == 0xb7
 page.reset_buttons["Lock indicators"].click()
 assert channel.isChecked() and not page.hold_locks_on_layer.isChecked()
 page.hold_locks_on_layer.setChecked(True)
 page.reset_buttons["Layer indicators"].click()
 assert not channel.isChecked() and picker.isEnabled() and picker.currentData() == 13
-assert page.hold_locks_on_layer.isChecked() and keyboard.saved[8] == 0x87
+assert page.hold_locks_on_layer.isChecked() and keyboard.saved[8] == 0xb7
 page.buttons["Read"].click()
 channel.click()
-assert picker.isEnabled() and page.encode()[8] == 7
+assert picker.isEnabled() and page.encode()[8] == 0x37
 keyboard.akt_profile = PROFILE._replace(flags=PROFILE.flags & ~(LAYER_INDICATORS | LOCK_INDICATORS | RGB | OUTPUT_INDICATORS))
 page.rebuild(device)
-assert not channel.isVisible() and page.encode()[8] == 0x87
+assert not channel.isVisible() and page.encode()[8] == 0xb7
 keyboard.akt_profile = PROFILE._replace(flags=PROFILE.flags & ~(OS_DETECTION | LOCK_INDICATORS))
 page.rebuild(device)
 assert channel.isVisible() and channel.isChecked() and not picker.isEnabled()
@@ -184,7 +216,7 @@ for feature, label in ((USB_INDICATOR, "USB"), (BLE_INDICATOR, "Bluetooth"), (0,
     assert picker.isEnabled() and picker.currentData() == 7
     assert channel.isChecked() == bool(feature)
     picker.setCurrentIndex(picker.findData(9))
-    assert page.encode()[8] == 0x89  # Preserve hidden bit even when editing the fallback color.
+    assert page.encode()[8] == 0xb9  # Preserve hidden bit even when editing the fallback color.
 print("Layer 3 output, single or missing groups, preview, read, save, preserved color and resets PASS")
 
 keyboard.akt_profile = PROFILE

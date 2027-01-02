@@ -21,10 +21,19 @@ for seconds in (0, 1, 6, 10, 11):
     candidate = definition()
     candidate["akatech"]["defaults"][7:] = [seconds] * 4
     assert bool(parse_profile(identity(), candidate)) == (1 <= seconds <= 10)
+for invalid in (None, "both", [], 3, {}):
+    candidate = definition()
+    candidate["akatech"]["indicators"] = invalid
+    assert not parse_profile(identity(), candidate)
+for key in ("layers", "locks"):
+    for count in (0, -1, 4, 1.0, True, None):
+        candidate = definition()
+        candidate["akatech"]["indicators"][key] = count
+        assert not parse_profile(identity(), candidate)
 full = akt.KNOWN_CAPABILITIES
 assert identity()[20:24] == bytes((15, 63, 7, 15))
 for flags in (akt.BLE_DFU, akt.USB_UF2, akt.LOCK_INDICATORS, akt.LAYER_INDICATORS, akt.USB_INDICATOR,
-              akt.BLE_INDICATOR | akt.RGB, full | (1 << 31)):
+              akt.BLE_INDICATOR, full | (1 << 31)):
     assert not parse_profile(identity(flags=flags), definition(flags))
 for invalid in ({}, definition(full ^ akt.USB_DFU), definition(full, "<b>spoof</b>"), definition(full, shift=28)):
     assert not parse_profile(identity(), invalid)
@@ -61,7 +70,7 @@ for vid, pid in ((0xa1ca, 0x323e), (0xa1ca, 0xa546), (1, 2)):
 
 # Switch between layouts and a partial-capability device in the same client.
 keyboard.sideload = False
-cases = [akt.COMBOS, akt.SWAP, akt.USB_DFU, akt.CONNECTIVITY, akt.POWER, akt.BATTERY | akt.BLE_DFU,
+cases = [akt.RGB | akt.USB_INDICATOR | akt.POWER, akt.COMBOS, akt.SWAP, akt.USB_DFU, akt.CONNECTIVITY, akt.POWER, akt.BATTERY | akt.BLE_DFU,
          akt.OS_DETECTION, akt.CHANNEL_SEPARATION, akt.DISCONNECT_INACTIVE, akt.RGB | akt.LOCK_INDICATORS, akt.RGB | akt.LAYER_INDICATORS]
 for indicators in (akt.USB_INDICATOR, akt.BLE_INDICATOR, akt.OUTPUT_INDICATORS):
     cases.append(akt.RGB | akt.LAYER_INDICATORS | indicators)
@@ -102,7 +111,7 @@ for index, flags in enumerate(cases):
     for widget, visible in (
         (custom.lock_section, locks), (custom.layer_section, layers),
         (custom.hold_locks_on_layer, locks and layers),
-        (custom.layer3_output, bool(flags & akt.OUTPUT_INDICATORS)),
+        (custom.layer3_output, layers and bool(flags & akt.OUTPUT_INDICATORS)),
         (custom.connectivity_section, bool(flags & akt.CONNECTIVITY)),
         (custom.power_section, bool(flags & akt.POWER)),
         (custom.experimental_section, detect or separate or disconnect),

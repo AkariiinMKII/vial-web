@@ -1,5 +1,5 @@
 """Vial identification and layout fixtures, independent of the device VID/PID."""
-from editor.minimi_protocol import KNOWN_CAPABILITIES, RGB, parse_profile
+from editor.minimi_protocol import KNOWN_CAPABILITIES, LAYER_INDICATORS, LOCK_INDICATORS, RGB, parse_profile
 
 UID = 0x4AAC8091BFB987CF
 
@@ -13,6 +13,8 @@ def definition(flags=KNOWN_CAPABILITIES, model="MiniMi++", shift=36):
     names[25], names[shift] = "Left-Shift", "Right-Shift"
     return {"name": model, "lighting": "qmk_rgblight" if flags & RGB else "none",
             "akatech": dict(protocol="AKT", version=1, capabilities=flags, keys=names,
+                             indicators=dict(locks=2 if flags & LOCK_INDICATORS else 0,
+                                             layers=3 if flags & LAYER_INDICATORS else 0),
                              unlock=[[3, 3], [3, 6]], modifiers=[25, shift, 37, 38, 39, 43], reserved=28,
                              defaults=[25, shift, 30, 5, 19, 4, 8, 3, 3, 5, 5])}
 

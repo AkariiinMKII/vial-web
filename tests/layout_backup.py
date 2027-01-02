@@ -33,8 +33,8 @@ app = QApplication([])
 # Qt may repaint another visible window when a dialog opens. Own each mock
 # main window until its dialogs have closed, as the actual application does.
 windows = []
-DEFAULTS = bytes((2, 1, 5, 0, 1, 5, 9, 9, 13, 15, 0, 0, 1, 1, 15, 1, 30))
-CUSTOM = bytes((4, 3, 8, 16, 7, 1, 8, 4, 142, 30, 1, 1, 0, 0, 188, 15, 251))
+DEFAULTS = bytes((2, 0x51, 0, 0x51, 0, 0x51, 0x19, 0x29, 0x3d, 15, 0, 0, 1, 1, 15, 1, 30))
+CUSTOM = bytes((4, 0x83, 16, 0x17, 0, 0x51, 0x28, 0x04, 0x9e, 30, 1, 1, 0, 0, 188, 15, 251))
 LIGHTING = {128: [127], 129: [36], 130: [240], 131: [107, 178]}
 
 
@@ -271,6 +271,12 @@ def exercise():
     assert {k: v for k, v in data.items() if k != "akatech"} == json.loads(native)
     assert set(extra) == {"model", "version", "protocol", "custom", "mod_combos", "lighting"}
     assert extra["model"] == PROFILE.model and extra["version"] == 1 and extra["protocol"] == "AKT"
+    assert extra["custom"]["layer_indicator_1_layer"] == 2
+    assert extra["custom"]["layer_indicator_2_layer"] == 0
+    assert extra["custom"]["layer_indicator_3_color"] == 14
+    assert extra["custom"]["lock_indicator_1_on"] == 8
+    assert extra["custom"]["lock_indicator_1_off"] == 3
+    assert "lock_indicator_3_source" not in extra["custom"]
     assert extra["custom"]["auto_swap"] == 0 and extra["custom"]["layer_3_output"] == 1
     assert extra["mod_combos"]["travel"] == {"enabled": False, "position": 5, "label": "5", "seconds": 10}
     assert len(board.calls) == 6 and not board.writes
@@ -452,7 +458,7 @@ def exercise():
     assert "battery shortcut" in report(w).report_text and "independent Vial connection" in report(w).report_text
     hover_reason(report(w), "Custom", "Android-only disconnection requires OS detection.")
     assert "other options" in report(w).info_icons["Custom"].toolTip()
-    assert "Layer 3 indicators" in report(w).report_text
+    assert "Layer indicator 3" in report(w).report_text
     assert "Unsupported Custom settings\n" in report(w).report_text
     assert "- Independent Vial connection\n" in report(w).report_text
     assert "Check which settings" not in report(w).info_icons["Custom"].toolTip()
@@ -462,7 +468,7 @@ def exercise():
     assert not any(dialog.isVisible() for dialog in w.findChildren(QDialog))
     reduced = json.loads(snapshot(w.keymap_editor))["akatech"]
     assert "lighting" not in reduced and "battery" not in reduced["mod_combos"]
-    assert "independent_vial" not in reduced["custom"] and "layer_3" not in reduced["custom"]
+    assert "independent_vial" not in reduced["custom"] and "layer_indicator_3_color" not in reduced["custom"]
     labels = list(PROFILE.keys)
     labels[36], labels[38] = labels[38], labels[36]
     b, k, w = setup(PROFILE._replace(keys=tuple(labels)))
@@ -477,7 +483,7 @@ def exercise():
     assert "physical keys" not in message(w)
 
     # Malformed supported data cannot reach even the native keymap writer.
-    for section, key, value in (("custom", "left_lock", 3), ("custom", "idle_code", 124),
+    for section, key, value in (("custom", "lock_indicator_1_source", 3), ("custom", "idle_code", 124),
                                 ("custom", "auto_swap", True), ("lighting", "effect", 37),
                                 ("lighting", "speed", -1), ("mod_combos", "travel", {}),
                                 ("mod_combos", "sleep", extra["mod_combos"]["factory_reset"])):
@@ -616,12 +622,12 @@ def restore_reasons():
     _, _, source = setup()
     raw = snapshot(source.keymap_editor)
     data = json.loads(raw)
-    data["akatech"]["custom"] = dict(independent_vial=1, layer_3=1, PRIVATE_BACKUP_FIELD=1)
+    data["akatech"]["custom"] = dict(independent_vial=1, layer_indicator_3_color=1, PRIVATE_BACKUP_FIELD=1)
     b, k, w = setup(PROFILE._replace(flags=POWER))
     w.on_layout_loaded(encode(data))
     assert rows(w)["Custom"] == backup.UNSUPPORTED and "custom" not in b.writes
     hover_reason(report(w), "Custom",
-                 "This firmware does not support the independent Vial connection or Layer 3 indicators.")
+                 "This firmware does not support the independent Vial connection or layer indicator 3.")
     assert "PRIVATE_BACKUP_FIELD" not in report(w).report_text
 
     # An incomplete local buffer is not proof that the backup exceeded capacity.
@@ -676,6 +682,49 @@ def restore_reasons():
     print("AKT restore causes, Custom labels, macro integrity, lighting replies and flash errors PASS")
 
 
+def indicator_changes():
+    # Deliberately vary every visible byte, including the overlay bit in a hidden row.
+    values = bytearray(CUSTOM)
+    values[4:6] = bytes([8, 0xac])
+    profiles = []
+    for layers, locks in product(range(4), repeat=2):
+        flags = PROFILE.flags
+        if not layers:
+            flags &= ~akt.LAYER_INDICATORS
+        if not locks:
+            flags &= ~akt.LOCK_INDICATORS
+        desc = definition(flags)
+        desc["akatech"]["indicators"] = dict(locks=locks, layers=layers)
+        profile = akt.parse_profile(identity(flags=flags), desc)
+        assert profile
+        exported = backup.export_custom(profile, values)
+        assert ("layer_3_output" in exported) == bool(layers)
+        assert ("hold_locks_on_layer" in exported) == bool(layers and locks)
+        for row in range(1, 4):
+            for field in ("layer", "color"):
+                assert (f"layer_indicator_{row}_{field}" in exported) == (row <= layers)
+            for field in ("source", "off", "on"):
+                assert (f"lock_indicator_{row}_{field}" in exported) == (row <= locks)
+        profiles.append((profile, exported))
+    for (src, exported), (dst, _) in product(profiles, repeat=2):
+        restored = backup.import_custom(dst, exported, DEFAULTS, set())
+        layers = min(src.layer_indicator_count, dst.layer_indicator_count)
+        locks = min(src.lock_indicator_count, dst.lock_indicator_count)
+        assert restored[:2*locks] == values[:2*locks] and restored[2*locks:6] == DEFAULTS[2*locks:6]
+        for i in range(3):
+            assert restored[6+i] & 0x3f == (values if i < layers else DEFAULTS)[6+i] & 0x3f
+        assert bool(restored[8] & 0x80) == bool(layers)
+        assert restored[10] == bool(layers and locks)
+    for key, value in (("layer_indicator_1_layer", 4), ("layer_indicator_2_color", 15),
+                       ("lock_indicator_1_source", 3), ("lock_indicator_2_on", 0)):
+        try:
+            backup.import_custom(PROFILE, {key: value}, DEFAULTS, set())
+        except backup.BackupError:
+            continue
+        raise AssertionError(key)
+    print("256 indicator layout transitions, per-row restores and malformed fields PASS")
+
+
 def feature_changes():
     # Both directions, including restoring onto a build with more features
     # than the backup. Hidden fields share bytes with visible controls.
@@ -710,7 +759,7 @@ def feature_changes():
             assert all(state is not False for state, _ in results.values())
             assert not w.minimi.end_connection.called
             common = target.flags & source.flags
-            expected = bytearray(akt.merge_options(DEFAULTS, CUSTOM, akt.custom_mask(common)))
+            expected = bytearray(akt.merge_options(DEFAULTS, CUSTOM, akt.custom_mask(target._replace(flags=common))))
             if source.flags & akt.OS_DETECTION and not target.flags & akt.OS_DETECTION:
                 expected[15] &= ~akt.DISCONNECT_ENABLED  # No Android-only → all hosts.
             assert b.custom == expected, (source.flags, target.flags)
@@ -1761,7 +1810,8 @@ def lighting():
 if __name__ == "__main__":
     with patch.object(QMessageBox, "warning") as warning, patch.object(QMessageBox, "information") as information, \
             patch.object(QMessageBox, "question") as question:
-        for scenario in (exercise, restore_reasons, feature_changes, preview_settings, file_picker, macro_capacity,
+        for scenario in (exercise, restore_reasons, indicator_changes, feature_changes, preview_settings,
+                         file_picker, macro_capacity,
                          macro_boundaries, backup_dialog, backup_errors, restore_flow, conflicts, user_key_metadata,
                          excluded_user_keys):
             question.return_value = QMessageBox.Yes
