@@ -11,10 +11,13 @@ from editor.minimi_panel import MiniMiPanel, PanelComboBox, PanelSlider, caption
 from editor.minimi_protocol import (
     ALT_GUI, ALT_GUI_LEFT, ALT_GUI_RIGHT, decode_mapping, host_label,
     AUTO_USB, HOST, INDEPENDENT_VIAL, OPTIONS, REVISION, TIMEOUT_DISABLED,
-    BATTERY, CHANNEL_SEPARATION, CONNECTIVITY, LAYER_INDICATORS, LOCK_INDICATORS,
-    DISCONNECT_INACTIVE, DISCONNECT_ENABLED, ANDROID_ONLY, EXPERIMENTAL_FLAGS,
-    CONNECTION_FLAGS, RELEASE_ON_EXIT, exit_release_report,
-    INDICATOR_SLOTS, LAYER_START, OVERLAY_BYTE, LAYER3_OUTPUT, USB_INDICATOR, BLE_INDICATOR, OUTPUT_INDICATORS,
+    BATTERY, CHANNEL_SEPARATION, CONNECTIVITY, LAYER_INDICATORS, STATUS_INDICATORS,
+    DISCONNECT_INACTIVE, DISCONNECT_ENABLED, ANDROID_ONLY, AUTO_SWAP, HIDE_STATUS_INDICATORS_ON_APPLE,
+    SWITCHES, RELEASE_ON_EXIT, exit_release_report,
+    STATUS_SLOTS, STATUS_TIMEOUT, STATUS_FIELDS, STATUS_SOURCE_TABLE, STATUS_SOURCES,
+    HIDE_STATUS_INDICATORS, HOLD_STATUS_INDICATORS_ON_LAYER, LAYER_SLOTS, validate_custom,
+    IDLE_SECONDS, SLEEP_MINUTES, STATUS_TICKS,
+    SLEEP, IDLE, LAYER_START, OVERLAY_BYTE, LAYER3_OUTPUT, USB_INDICATOR, BLE_INDICATOR, OUTPUT_INDICATORS,
     OS_DETECTION, POWER, RGB, SWAP, custom_mask, merge_options, supports_akt, reset_section, write_payload,
 )
 
@@ -26,8 +29,6 @@ if WEB:
 STATUS_INTERVAL_MS = 2000
 STATUS_FOLLOWUPS = 5
 
-LOCKS = [(0, "Disabled"), (1, "Num Lock"), (2, "Caps Lock"), (4, "Scroll Lock"),
-         (8, "Compose"), (16, "Kana")]
 COLORS = ["Red", "Orange", "Yellow", "Lime", "Green", "Teal", "Cyan", "Azure",
           "Blue", "Purple", "Magenta", "Rose", "White", "Black (off)"]
 
@@ -66,19 +67,62 @@ def color_picker():
     return picker
 
 
+def position_grid(group):
+    grid = indicator_grid(group)
+    margins = grid.contentsMargins()
+    grid.setContentsMargins(6, margins.top(), 6, margins.bottom())
+    grid.setHorizontalSpacing(6)
+    grid.setColumnMinimumWidth(0, 82)
+    grid.setColumnStretch(1, 0)
+    grid.setColumnMinimumWidth(1, 64)
+    grid.setColumnStretch(4, 1)
+    return grid
+
+
+def show_positions(label, count, mask):
+    # One dot per logical LED, independent of electrical order and current brightness.
+    columns = min(count, 8)
+    pitch = min(13, 64 // columns)
+    dots = QPixmap(2 * columns * pitch, 2 * ((count + columns - 1) // columns) * pitch)
+    dots.setDevicePixelRatio(2)
+    dots.fill(Qt.transparent)
+    painter = QPainter(dots)
+    painter.setRenderHint(QPainter.Antialiasing)
+    selected = []
+    for i in range(count):
+        member = mask & (1 << i)
+        if member:
+            selected.append(str(i))
+        color = QColor("#14a879" if member else "#89939e")
+        painter.setPen(color)
+        painter.setBrush(color if member else Qt.NoBrush)
+        size = min(9, pitch - 2)
+        inset = (pitch - size) // 2
+        painter.drawEllipse(i % columns * pitch + inset, i // columns * pitch + inset, size, size)
+    painter.end()
+    label.setPixmap(dots)
+    description = "Logical LEDs: " + ", ".join(selected)
+    label.setAccessibleName(description)
+    label.setToolTip(description + "\nRead left to right from LED 0, then continue on the next line.")
+
+
 class MiniMi(MiniMiPanel):
     transport_changed = pyqtSignal(str)
     mapping_changed = pyqtSignal(object, int)
 
     def __init__(self, device_list=None):
         super().__init__()
+        margins = self.sections.contentsMargins()
+        self.sections.setContentsMargins(4, margins.top(), 4, margins.bottom())
         self.device_list = device_list
         self.transport = None
         self.release_routes = None
         self.exit_pin = 0
         self.loading = False
-        self.lock_rows = []
+        self.status_rows = []
         self.layer_rows = []
+        self.status_positions = [QLabel() for _ in range(STATUS_SLOTS)]
+        self.layer_positions = [QLabel() for _ in range(LAYER_SLOTS)]
         self.reset_buttons = {}
 
         def reset(group):
@@ -97,61 +141,69 @@ class MiniMi(MiniMiPanel):
             row.addWidget(reset(group))
             return row
 
-        locks = self.lock_section = self.section("Lock indicators")
-        grid = indicator_grid(locks)
-        self.show_locks = QCheckBox("Show lock indicators")
-        grid.addLayout(first_row(locks, self.show_locks), 0, 0, 1, 4)
-        for col, title in enumerate(["Indicator", "Watch for", "When on", "When off"]):
-            grid.addWidget(caption(title), 1, col)
-        for i in range(INDICATOR_SLOTS):
+        status_group = self.status_section = self.section("Status indicators")
+        grid = position_grid(status_group)
+        self.show_status_indicators = QCheckBox("Show status indicators")
+        grid.addLayout(first_row(status_group, self.show_status_indicators), 0, 0, 1, 5)
+        for col, title in enumerate(["Indicator", "Position", "Watch for", "When on", "When off"]):
+            grid.addWidget(caption(title), 1, col, Qt.AlignCenter if col == 1 else Qt.AlignLeft)
+        for i in range(STATUS_SLOTS):
             row = i + 2
             label = QLabel(f"Indicator {i + 1}")
+            label.setToolTip("Use Preview and change the selected status to see its LEDs.\n"
+                             "On shared LEDs, the higher-numbered active status indicator takes priority.")
             grid.addWidget(label, row, 0)
+            grid.addWidget(self.status_positions[i], row, 1, Qt.AlignCenter)
             source = PanelComboBox()
-            for value, name in LOCKS:
+            for value, name in STATUS_SOURCE_TABLE:
                 source.addItem(name, value)
+            source.setMinimumWidth(source.minimumSizeHint().width() + 2)
             off, on = color_picker(), color_picker()
-            self.lock_rows.append((label, source, off, on))
-            for col, (field, name) in enumerate(((source, "lock"), (on, "on color"), (off, "off color")), 1):
-                field.setAccessibleName(f"Lock indicator {i + 1} {name}")
+            self.status_rows.append((label, source, off, on))
+            for col, (field, name) in enumerate(((source, "source"), (on, "on color"), (off, "off color")), 2):
+                field.setAccessibleName(f"Status indicator {i + 1} {name}")
                 grid.addWidget(field, row, col)
         duration = PanelSlider(Qt.Horizontal)
-        duration.setRange(2, 30)  # Firmware units are 100 ms.
+        duration.setRange(STATUS_TICKS.start, STATUS_TICKS.stop - 1)  # Firmware units are 100 ms.
         duration.setPageStep(5)
-        duration.setAccessibleName("Lock indicator timeout")
+        duration.setAccessibleName("Status indicator timeout")
         duration.setToolTip("Time before the layer color or RGB effect returns")
-        self.lock_timeout = duration
-        self.lock_timeout_label = QLabel()
-        duration.valueChanged.connect(self.show_lock_timeout)
-        self.show_lock_timeout(duration.value())
-        timeout_row = INDICATOR_SLOTS + 2
+        self.status_timeout = duration
+        self.status_timeout_label = QLabel()
+        duration.valueChanged.connect(self.show_status_timeout)
+        self.show_status_timeout(duration.value())
+        timeout_row = STATUS_SLOTS + 2
         grid.addWidget(QLabel("Timeout"), timeout_row, 0)
-        grid.addWidget(duration, timeout_row, 1)
-        grid.addWidget(self.lock_timeout_label, timeout_row, 2, Qt.AlignLeft | Qt.AlignVCenter)
-        self.hold_locks_on_layer = QCheckBox("Keep lock indicators visible while a layer key is held")
-        grid.addWidget(self.hold_locks_on_layer, timeout_row + 1, 0, 1, 4)
+        grid.addWidget(duration, timeout_row, 1, 1, 2)
+        grid.addWidget(self.status_timeout_label, timeout_row, 3, Qt.AlignLeft | Qt.AlignVCenter)
+        self.hold_status_indicators_on_layer = QCheckBox("Keep status indicators visible while a layer key is held")
+        grid.addWidget(self.hold_status_indicators_on_layer, timeout_row + 1, 0, 1, 5)
 
         layers = self.layer_section = self.section("Layer indicators")
-        grid = indicator_grid(layers)
-        grid.addWidget(reset(layers), 0, 3, Qt.AlignRight)
-        for col, title in enumerate(("Indicator", "Layer", "Color")):
-            grid.addWidget(caption(title), 0, col)
-        for i in range(INDICATOR_SLOTS):
+        grid = position_grid(layers)
+        grid.addWidget(reset(layers), 0, 4, Qt.AlignRight)
+        for col, title in enumerate(("Indicator", "Position", "Layer", "Color")):
+            grid.addWidget(caption(title), 0, col, Qt.AlignCenter if col == 1 else Qt.AlignLeft)
+        for i in range(LAYER_SLOTS):
             label = QLabel(f"Indicator {i + 1}")
+            label.setToolTip("Use Preview and activate this layer to see its LEDs.\n"
+                             "On shared LEDs, the higher-numbered active layer indicator takes priority.")
             target, picker = PanelComboBox(), color_picker()
             target.setAccessibleName(f"Layer indicator {i + 1} layer")
             picker.setAccessibleName(f"Layer indicator {i + 1} color")
             for layer in range(4):
                 target.addItem(f"Layer {layer}", layer)
-            target.setCurrentIndex(i + 1)
+            target.setCurrentIndex((i + 1) % 4)
             target.setToolTip("Layer 0 is shown only when no other layer is active.")
             self.layer_rows.append((label, target, picker))
-            for col, field in enumerate(self.layer_rows[-1]):
-                grid.addWidget(field, i + 1, col)
+            grid.addWidget(label, i + 1, 0)
+            grid.addWidget(self.layer_positions[i], i + 1, 1, Qt.AlignCenter)
+            grid.addWidget(target, i + 1, 2)
+            grid.addWidget(picker, i + 1, 3)
 
         self.layer3_output = QCheckBox()
         self.output_indicators = 0
-        grid.addWidget(self.layer3_output, INDICATOR_SLOTS + 1, 0, 1, 4)
+        grid.addWidget(self.layer3_output, LAYER_SLOTS + 1, 0, 1, 5)
 
         connectivity = self.connectivity_section = self.section("Connectivity")
         layout = QVBoxLayout(connectivity)
@@ -184,22 +236,22 @@ class MiniMi(MiniMiPanel):
 
         # AKT v1 stores seconds through 120 and reserves codes 121–123 for longer delays.
         self.idle_enabled, self.idle_interval = timer(0, "idle mode", [
-            (3, "3 s"), (5, "5 s"), (10, "10 s"), (15, "15 s"), (30, "30 s"),
-            (60, "1 min"), (120, "2 min"), (121, "3 min"), (122, "5 min"), (123, "10 min")])
+            (code, f"{seconds} s" if seconds < 60 else f"{seconds // 60} min")
+            for code, seconds in IDLE_SECONDS.items()])
         self.deep_sleep_enabled, self.deep_sleep_interval = timer(1, "deep sleep", [
-            (n, "1 h" if n == 60 else f"{n} min") for n in (5, 10, 15, 20, 30, 60)])
+            (n, "1 h" if n == 60 else f"{n} min") for n in SLEEP_MINUTES])
         self.power_note = note("")
         grid.addWidget(self.power_note, 2, 0, 1, 4)
 
         experimental = self.experimental_section = self.section("Experimental")
         layout = QVBoxLayout(experimental)
         self.auto_swap = QCheckBox("Auto-swap Alt and GUI on Apple devices")
-        self.hide_locks_on_apple = QCheckBox("Auto-disable lock indicators on Apple devices")
+        self.hide_status_indicators_on_apple = QCheckBox("Auto-disable status indicators on Apple devices")
         self.independent_vial = QCheckBox("Independent Vial connection")
         # Keep Reset aligned with the first supported option.
         choices = QVBoxLayout()
         choices.addWidget(self.auto_swap)
-        choices.addWidget(self.hide_locks_on_apple)
+        choices.addWidget(self.hide_status_indicators_on_apple)
         self.disconnect_row = QWidget()
         disconnect = QHBoxLayout(self.disconnect_row)
         disconnect.setContentsMargins(0, 0, 0, 0)
@@ -311,19 +363,19 @@ class MiniMi(MiniMiPanel):
             button.clicked.connect(lambda checked, a=action: self.exchange(a))
             actions.addWidget(button)
             self.buttons[action] = button
-        self.indicators = [field for row in self.lock_rows + self.layer_rows for field in row[1:]]
+        self.indicators = [field for row in self.status_rows + self.layer_rows for field in row[1:]]
         for picker in (*self.indicators, self.idle_interval, self.deep_sleep_interval, self.disconnect_scope):
             picker.currentIndexChanged.connect(self.changed)
-        for toggle in (self.show_locks, self.hold_locks_on_layer, self.layer3_output,
-                       self.auto_swap, self.hide_locks_on_apple, self.disconnect_inactive,
+        for toggle in (self.show_status_indicators, self.hold_status_indicators_on_layer, self.layer3_output,
+                       self.auto_swap, self.hide_status_indicators_on_apple, self.disconnect_inactive,
                        self.idle_enabled, self.deep_sleep_enabled, self.auto_switch_to_usb, self.independent_vial):
             toggle.toggled.connect(self.changed)
-        self.lock_timeout.valueChanged.connect(self.changed)
+        self.status_timeout.valueChanged.connect(self.changed)
         self.neutral_options = self.widget_values()
 
-    def show_lock_timeout(self, ticks):
-        self.lock_timeout_label.setText(f"{ticks * 100} ms")
-        self.lock_timeout.setAccessibleDescription(self.lock_timeout_label.text())
+    def show_status_timeout(self, ticks):
+        self.status_timeout_label.setText(f"{ticks * 100} ms")
+        self.status_timeout.setAccessibleDescription(self.status_timeout_label.text())
 
     def update_connection_notes(self):
         independent = supports_akt(self.device, CHANNEL_SEPARATION) and self.independent_vial.isChecked()
@@ -363,16 +415,16 @@ class MiniMi(MiniMiPanel):
         overlay = self.output_indicators == OUTPUT_INDICATORS and self.layer3_output.isChecked()
         for _, target, color in self.layer_rows:
             color.setEnabled(not overlay or target.currentData() != 3)
-        enabled = self.show_locks.isChecked()
-        self.hide_locks_on_apple.setEnabled(enabled)
+        enabled = self.show_status_indicators.isChecked()
+        self.hide_status_indicators_on_apple.setEnabled(enabled)
         active = False
-        for label, source, off, on in self.lock_rows:
+        for label, source, off, on in self.status_rows:
             source.setEnabled(enabled)
             watched = enabled and source.currentData() != 0
             off.setEnabled(watched)
             on.setEnabled(watched)
             active |= watched and not label.isHidden()
-        for field in (self.lock_timeout, self.lock_timeout_label, self.hold_locks_on_layer):
+        for field in (self.status_timeout, self.status_timeout_label, self.hold_status_indicators_on_layer):
             field.setEnabled(active)
 
     def changed(self):
@@ -394,7 +446,7 @@ class MiniMi(MiniMiPanel):
         return f"{device.title()} [{link}]" if link else device.title()
 
     def configure_sections(self, device):
-        locks = supports_akt(device, LOCK_INDICATORS)
+        has_status = supports_akt(device, STATUS_INDICATORS)
         layers = supports_akt(device, LAYER_INDICATORS)
         detect = supports_akt(device, OS_DETECTION)
         separate = supports_akt(device, CHANNEL_SEPARATION)
@@ -404,29 +456,33 @@ class MiniMi(MiniMiPanel):
         profile = device.keyboard.akt_profile if self.valid() else None
         flags = profile.flags if profile else 0
         self.option_mask = custom_mask(profile)
-        for rows, count in ((self.lock_rows, profile.lock_indicator_count if locks else 0),
-                            (self.layer_rows, profile.layer_indicator_count if layers else 0)):
+        for rows, positions, masks in (
+                (self.status_rows, self.status_positions, profile.status_masks if has_status else ()),
+                (self.layer_rows, self.layer_positions, profile.layer_masks if layers else ())):
             for i, row in enumerate(rows):
-                for field in row:
-                    field.setVisible(i < count)
+                visible = i < len(masks)
+                for field in (*row, positions[i]):
+                    field.setVisible(visible)
+                if visible:
+                    show_positions(positions[i], profile.pixel_count, masks[i])
         self.output_indicators = flags & OUTPUT_INDICATORS
         self.layer3_output.setVisible(layers and bool(self.output_indicators))
         channel = {USB_INDICATOR: "USB output", BLE_INDICATOR: "the Bluetooth channel"}.get(
             self.output_indicators, "the typing channel"
         )
         self.layer3_output.setText(f"Show {channel} on Layer 3")
-        hint = "The typing channel overrides both layer and lock colors while Layer 3 is active."
+        hint = "The typing channel overrides both layer and status colors while Layer 3 is active."
         if self.output_indicators == USB_INDICATOR:
-            hint += " Bluetooth keeps its usual layer and lock colors."
+            hint += " Bluetooth keeps its usual layer and status colors."
         elif self.output_indicators == BLE_INDICATOR:
-            hint += " USB keeps its usual layer and lock colors."
+            hint += " USB keeps its usual layer and status colors."
         self.layer3_output.setToolTip(hint)
         self.raw_options = self.neutral_options
-        self.lock_section.setVisible(locks)
+        self.status_section.setVisible(has_status)
         self.layer_section.setVisible(layers)
-        self.hold_locks_on_layer.setVisible(locks and layers)
+        self.hold_status_indicators_on_layer.setVisible(has_status and layers)
         self.auto_swap.setVisible(detect and swap)
-        self.hide_locks_on_apple.setVisible(detect and locks)
+        self.hide_status_indicators_on_apple.setVisible(detect and has_status)
         self.independent_vial.setVisible(separate)
         self.separation_hint.setVisible(separate)
         self.disconnect_row.setVisible(disconnect)
@@ -436,7 +492,7 @@ class MiniMi(MiniMiPanel):
         elif not detect and self.disconnect_scope.count() == 2:
             self.disconnect_scope.removeItem(1)
         self.experimental_section.setVisible(detect or separate or disconnect)
-        self.reset_buttons["Experimental"].setVisible(disconnect or separate or (detect and (swap or locks)))
+        self.reset_buttons["Experimental"].setVisible(disconnect or separate or (detect and (swap or has_status)))
         self.connectivity_section.setVisible(connectivity)
         self.power_section.setVisible(supports_akt(device, POWER))
         paused = []
@@ -448,7 +504,7 @@ class MiniMi(MiniMiPanel):
         self.power_note.setText(f"On battery, {idle}. USB power wakes Idle.\n"
                                 "Deep sleep also requires battery power. Travel mode has its own 5 s timer.")
         self.status_panel.setVisible(detect)
-        self.divider.setVisible(disconnect or separate or swap or locks)
+        self.divider.setVisible(disconnect or separate or swap or has_status)
         values = (self.configuration, self.output, self.host, self.mapping)
         for i, available in enumerate((separate, True, True, swap)):
             visible = detect and available
@@ -491,59 +547,62 @@ class MiniMi(MiniMiPanel):
         def timer(enabled, interval):
             return interval.currentData() | (0 if enabled.isChecked() else TIMEOUT_DISABLED)
 
-        indicators = bytearray()
-        for _, source, off, on in self.lock_rows:
-            indicators.extend((source.currentData(), off.currentData() | (on.currentData() << 4)))
-        for _, target, color in self.layer_rows:
-            indicators.append((target.currentData() << 4) | color.currentData())
+        values = bytearray(OPTIONS.stop - OPTIONS.start)
+        for (_, source, off, on), (index, bits, color) in zip(self.status_rows, STATUS_FIELDS):
+            values[index] |= STATUS_SOURCES.index(source.currentData()) * (bits & -bits)
+            values[color] = off.currentData() | (on.currentData() << 4)
+        values[STATUS_TIMEOUT] = self.status_timeout.value()
+        for index, (_, target, color) in enumerate(self.layer_rows, LAYER_START):
+            values[index] = (target.currentData() << 4) | color.currentData()
         if self.layer3_output.isChecked():
-            indicators[OVERLAY_BYTE] |= LAYER3_OUTPUT
-        return bytes(indicators) + bytes((
-            self.lock_timeout.value(), self.hold_locks_on_layer.isChecked(),
-            not self.show_locks.isChecked(),
-            self.auto_swap.isChecked(), self.hide_locks_on_apple.isChecked(),
-            timer(self.deep_sleep_enabled, self.deep_sleep_interval),
-            (AUTO_USB if self.auto_switch_to_usb.isChecked() else 0)
+            values[OVERLAY_BYTE] |= LAYER3_OUTPUT
+        values[SLEEP] = timer(self.deep_sleep_enabled, self.deep_sleep_interval)
+        values[IDLE] = timer(self.idle_enabled, self.idle_interval)
+        values[SWITCHES] = (
+            (HIDE_STATUS_INDICATORS if not self.show_status_indicators.isChecked() else 0)
+            | (HOLD_STATUS_INDICATORS_ON_LAYER if self.hold_status_indicators_on_layer.isChecked() else 0)
+            | (AUTO_SWAP if self.auto_swap.isChecked() else 0)
+            | (HIDE_STATUS_INDICATORS_ON_APPLE if self.hide_status_indicators_on_apple.isChecked() else 0)
+            | (AUTO_USB if self.auto_switch_to_usb.isChecked() else 0)
             | (INDEPENDENT_VIAL if self.independent_vial.isChecked() else 0)
             | (DISCONNECT_ENABLED if self.disconnect_inactive.isChecked() else 0)
-            | self.disconnect_scope.currentData(),
-            timer(self.idle_enabled, self.idle_interval),
-        ))
+            | self.disconnect_scope.currentData()
+        )
+        return bytes(values)
 
-    def display(self, values):
-        values = merge_options(self.neutral_options, values, self.option_mask)
+    def display(self, raw):
+        validate_custom(raw)
+        values = merge_options(self.neutral_options, raw, self.option_mask)
         layer3_output = bool(values[OVERLAY_BYTE] & LAYER3_OUTPUT)
         indicator_values = []
-        for i in range(0, LAYER_START, 2):
-            indicator_values.extend((values[i], values[i + 1] & 15, values[i + 1] >> 4))
-        for i in range(LAYER_START, OVERLAY_BYTE + 1):
+        for index, bits, color in STATUS_FIELDS:
+            code = (values[index] & bits) // (bits & -bits)
+            indicator_values.extend((STATUS_SOURCES[code], values[color] & 15, values[color] >> 4))
+        for i in range(LAYER_START, LAYER_START + LAYER_SLOTS):
             style = values[i] & ~LAYER3_OUTPUT if i == OVERLAY_BYTE else values[i]
             indicator_values.extend((style >> 4, style & 15))
-        settings = values[9:]
-        (lock_timeout_ticks, hold_locks_on_layer, hide_locks, auto_swap, hide_locks_on_apple,
-         deep_sleep_setting, connection_flags, idle_setting) = settings
+        status_timeout_ticks = values[STATUS_TIMEOUT]
+        deep_sleep_setting, switches, idle_setting = values[SLEEP], values[SWITCHES], values[IDLE]
         indices = [field.findData(value) for field, value in zip(self.indicators, indicator_values)]
         idle_index = self.idle_interval.findData(idle_setting & ~TIMEOUT_DISABLED)
         deep_sleep_index = self.deep_sleep_interval.findData(deep_sleep_setting & ~TIMEOUT_DISABLED)
         if (len(indicator_values) != len(self.indicators) or -1 in indices or min(deep_sleep_index, idle_index) < 0
-                or not self.lock_timeout.minimum() <= lock_timeout_ticks <= self.lock_timeout.maximum()
-                or max(hold_locks_on_layer, hide_locks, auto_swap, hide_locks_on_apple) > 1
-                or connection_flags & ~(AUTO_USB | EXPERIMENTAL_FLAGS)):
+                or not self.status_timeout.minimum() <= status_timeout_ticks <= self.status_timeout.maximum()):
             raise ValueError("Invalid settings received. Check the keyboard firmware.")
         self.loading = True
         try:
             for field, index in zip(self.indicators, indices):
                 field.setCurrentIndex(index)
             self.layer3_output.setChecked(layer3_output)
-            self.lock_timeout.setValue(lock_timeout_ticks)
-            self.hold_locks_on_layer.setChecked(bool(hold_locks_on_layer))
-            self.show_locks.setChecked(not hide_locks)
-            self.auto_swap.setChecked(bool(auto_swap))
-            self.hide_locks_on_apple.setChecked(bool(hide_locks_on_apple))
-            self.auto_switch_to_usb.setChecked(bool(connection_flags & AUTO_USB))
-            self.independent_vial.setChecked(bool(connection_flags & INDEPENDENT_VIAL))
-            self.disconnect_inactive.setChecked(bool(connection_flags & DISCONNECT_ENABLED))
-            self.disconnect_scope.setCurrentIndex(self.disconnect_scope.findData(connection_flags & ANDROID_ONLY))
+            self.status_timeout.setValue(status_timeout_ticks)
+            self.hold_status_indicators_on_layer.setChecked(bool(switches & HOLD_STATUS_INDICATORS_ON_LAYER))
+            self.show_status_indicators.setChecked(not (switches & HIDE_STATUS_INDICATORS))
+            self.auto_swap.setChecked(bool(switches & AUTO_SWAP))
+            self.hide_status_indicators_on_apple.setChecked(bool(switches & HIDE_STATUS_INDICATORS_ON_APPLE))
+            self.auto_switch_to_usb.setChecked(bool(switches & AUTO_USB))
+            self.independent_vial.setChecked(bool(switches & INDEPENDENT_VIAL))
+            self.disconnect_inactive.setChecked(bool(switches & DISCONNECT_ENABLED))
+            self.disconnect_scope.setCurrentIndex(self.disconnect_scope.findData(switches & ANDROID_ONLY))
             self.idle_enabled.setChecked(not (idle_setting & TIMEOUT_DISABLED))
             self.idle_interval.setCurrentIndex(idle_index)
             self.deep_sleep_enabled.setChecked(not (deep_sleep_setting & TIMEOUT_DISABLED))
@@ -746,7 +805,7 @@ class MiniMi(MiniMiPanel):
             if action != "Defaults":
                 # Only live keyboard flags can arm exit release. Draft edits,
                 # including a section reset, must not change close behavior.
-                flags = reply[OPTIONS][CONNECTION_FLAGS]
+                flags = reply[OPTIONS][SWITCHES]
                 enabled = (self.release_routes and supports_akt(self.device, CHANNEL_SEPARATION)
                            and supports_akt(self.device, DISCONNECT_INACTIVE)
                            and flags & INDEPENDENT_VIAL and flags & DISCONNECT_ENABLED)
