@@ -147,7 +147,10 @@ def format_restore_report(plan, rows, title, *, failure, started, cancelled, rec
 
     results = plan.results.values()
     if MISSING_USER_KEY in results:
-        actions.append("Check the User keys before retrying. Vial left each affected group unchanged.")
+        if plan.akt_excluded:
+            actions.append("Use a matching AKT backup to restore groups that contain User keys.")
+        else:
+            actions.append("Check the User keys before retrying. Vial left each affected group unchanged.")
     if INCOMPLETE in results:
         actions.append("Check which settings were applied before retrying.")
     if SKIPPED in results:

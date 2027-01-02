@@ -1032,6 +1032,60 @@ def user_key_metadata():
     print("AKT missing, truncated, ambiguous and malformed User key tables PASS")
 
 
+def excluded_user_keys():
+    # The two keyboards define the same User keys in different slots.
+    # Even a matching name in an excluded extension is not a trusted mapping.
+    for mismatch in ("model", "uid", "version"):
+        b, k, w = setup()
+        k.cols = 2
+        k.encoder_count = 1
+        k.encoder_layout = {(0, 0, 0): "KC_B", (0, 0, 1): "KC_C"}
+        k.layout = {(0, 0, 0): "KC_A", (0, 0, 1): "KC_B"}
+        k.custom_keycodes = [{"name": "TD_BT_CLR"}, {"name": "TD_USB_BLE"}]
+        recreate_keyboard_keycodes(k)
+        data = json.loads(snapshot(w.keymap_editor))
+        data["akatech"]["user_keys"].reverse()
+        if mismatch == "uid":
+            data["uid"] += 1
+        elif mismatch == "model":
+            data["akatech"]["model"] = "Another"
+        else:
+            data["akatech"]["version"] += 1
+        data["layout"][0][0] = ["USER00", "KC_Z"]
+        data["encoder_layout"][0][0][0] = 0x7e00
+        data["macro"] = [[["down", "KC_A", "USER00"], ["up", "USER00", "KC_A"]]]
+        data["tap_dance"] = [["0x7e00", "KC_NO", "KC_NO", "KC_NO", 300]]
+        data["combo"] = [["KC_A", "KC_B", "KC_NO", "KC_NO", "TD_USB_BLE"]]
+        plan = backup.prepare_layout(k, encode(data))
+        assert plan.akt_excluded and "akatech" not in plan.data
+        assert plan.data["layout"][0][0] == ["KC_A", "KC_Z"]
+        assert not plan.protected and not b.writes
+        w.on_layout_loaded(encode(data))
+        assert b.writes == ["keymap"] and k.layout == {(0, 0, 0): "KC_A", (0, 0, 1): "KC_Z"}
+        assert k.encoder_layout[0, 0, 0] == "KC_B"
+        dialog = report(w)
+        check_report(dialog)
+        for name in ("Macros", "Tap Dance", "Combos"):
+            assert dialog.plan.results[name] == backup.MISSING_USER_KEY
+        for name in ("Keymap", "Macros", "Tap Dance", "Combos"):
+            hover_reason(dialog, name, "Standard layout restore skips device-specific User keys.")
+        assert dialog.report_text.count("Standard layout restore skips") == 1
+
+    # Literal macro text is unrelated to a keycode. The timeout is not a key either.
+    data["macro"] = [[["text", "USER00"]]]
+    data["tap_dance"] = [["KC_A", "KC_NO", "KC_NO", "KC_NO", 0x7e00]]
+    k.tap_dance_count = 1
+    plan = backup.prepare_layout(k, encode(data))
+    assert plan.data["macro"] == data["macro"] and plan.data["tap_dance"] == data["tap_dance"]
+
+    # A native Vial file has no AKT name table. Keep its usual slot semantics.
+    del data["akatech"]
+    plain = backup.prepare_layout(k, encode(data))
+    assert not plain.akt_excluded and plain.data["layout"][0][0][0] == "USER00"
+    assert plain.data["encoder_layout"][0][0][0] == 0x7e00
+    print("AKT excluded User keys, mixed layouts, grouped actions and native files PASS")
+
+
 def file_picker():
     from editor.minimi_restore import file_event, MAX_BACKUP
     from PyQt5.QtCore import QMimeData, QUrl
@@ -1708,7 +1762,8 @@ if __name__ == "__main__":
     with patch.object(QMessageBox, "warning") as warning, patch.object(QMessageBox, "information") as information, \
             patch.object(QMessageBox, "question") as question:
         for scenario in (exercise, restore_reasons, feature_changes, preview_settings, file_picker, macro_capacity,
-                         macro_boundaries, backup_dialog, backup_errors, restore_flow, conflicts, user_key_metadata):
+                         macro_boundaries, backup_dialog, backup_errors, restore_flow, conflicts, user_key_metadata,
+                         excluded_user_keys):
             question.return_value = QMessageBox.Yes
             scenario()
             for window in windows:

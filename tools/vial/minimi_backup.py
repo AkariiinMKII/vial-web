@@ -342,6 +342,7 @@ INCOMPLETE = (PARTIAL, "Some settings skipped")
 SKIPPED = (PARTIAL, "Skipped · not authorized")
 DESELECTED = (None, "Skipped · not selected")
 MISSING_USER_KEY = (PARTIAL, "Skipped · missing User key")
+EXCLUDED_USER_KEYS = "Standard layout restore skips device-specific User keys."
 ERRORS = (ValueError, TypeError, KeyError, IndexError, AttributeError, OverflowError,
           struct.error, RuntimeError, OSError)
 
@@ -435,7 +436,8 @@ class RestorePlan:
         self.active = None
 
     def prepare_user_keys(self, data):
-        source = data["akatech"].get("user_keys")
+        # An excluded extension cannot identify User keys, even if the slot numbers match.
+        source = None if self.akt_excluded else data["akatech"].get("user_keys")
         target = user_key_names(self.kb)
         if source is None:
             source = []
@@ -467,7 +469,8 @@ class RestorePlan:
                     for col, key in enumerate(keys):
                         replacement = remap(key)
                         if replacement is None:
-                            self.mark_partial("Keymap", "Some User keys could not be matched.")
+                            reason = EXCLUDED_USER_KEYS if self.akt_excluded else "Some User keys could not be matched."
+                            self.mark_partial("Keymap", reason)
                             self.skipped.add("unavailable User keys")
                             replacement = current.get((layer, row, col), -1)
                         keys[col] = replacement
@@ -624,6 +627,8 @@ class RestorePlan:
             return ("Changing macros requires unlock." if name == "Macros" else
                     "Changing a bootloader binding requires unlock.")
         if result == MISSING_USER_KEY:
+            if self.akt_excluded:
+                return EXCLUDED_USER_KEYS
             return "A required User key could not be matched on this keyboard."
         if result[0] == PARTIAL:
             return result[1]
@@ -791,7 +796,7 @@ def prepare_layout(kb, raw):
         problem = macro_problem(data["macro"])
         if problem:
             plan.skip_macros(data, problem)
-    if "akatech" in data:
+    if has_akt:
         plan.prepare_user_keys(data)
     plan.prepare_native(data)
     return plan
